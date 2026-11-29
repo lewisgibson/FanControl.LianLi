@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -20,10 +21,13 @@ public class HidDeviceLocatorTests {
     private const string UniInstance = @"HID\VID_0CF2&PID_A102&MI_01\7&1&0&0000";
     private const string CommandPath = @"\\?\hid#vid_0416&pid_7372&mi_01#command";
     private const string KeyboardPath = @"\\?\hid#vid_0416&pid_7372&mi_00#keyboard";
+    private const string CoolerScreenPath = @"\\?\hid#vid_0416&pid_7398&col01#screen";
+    private const string CoolerMediaPath = @"\\?\hid#vid_0416&pid_7398&col02#media";
     private const string OtherVendorPath = @"\\?\hid#vid_046d&pid_c52b&mi_00#mouse";
     private const string BluetoothPath = @"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002046d_pid&b01a#headset";
     private static readonly IReadOnlyList<int> Vendors = new[] { 0x0CF2, 0x0416 };
     private static readonly IReadOnlyList<int> Products = new[] { 0xA102, 0x7372 };
+    private static readonly IReadOnlyList<int> CommandProducts = new[] { 0x7371, 0x7372, 0x7373, 0x7391, 0x7395, 0x7398, 0x7399, 0x739A };
 
     private readonly FakeHidApi _hid = new FakeHidApi();
     private readonly FakeConfigurationManagerApi _configurationManager = new FakeConfigurationManagerApi();
@@ -35,6 +39,9 @@ public class HidDeviceLocatorTests {
     private void List(params string[] paths) => _configurationManager.Interfaces[(FakeHidApi.HidClass, null)] = paths;
 
     private void Present(string path, int vendorId, int productId) => _hid.Attributes[path] = (vendorId, productId);
+
+    private static string CommandPacketPath(int productId)
+        => string.Format(CultureInfo.InvariantCulture, @"\\?\hid#vid_0416&pid_{0:x4}#device", productId);
 
     [Fact]
     public void Locate_ListsThePresentHidInterfaces_AndReadsEachOneThePathNames() {
@@ -206,6 +213,70 @@ public class HidDeviceLocatorTests {
         _hid.Capabilities[KeyboardPath] = new HidCapabilities(0x0001, 9, 2, 0);
 
         Assert.Equal(CommandPath, Assert.Single(Locator().Locate(Vendors, Products, CancellationToken.None)).DevicePath);
+    }
+
+    // The LCD coolers expose one collection, on usage page 0xFF1A, with 512-byte input and 1024-byte
+    // output reports and no feature report, and no 0xFF1B interface at all.
+    [Theory]
+    [InlineData(0x7391)]
+    [InlineData(0x7395)]
+    [InlineData(0x7398)]
+    [InlineData(0x7399)]
+    [InlineData(0x739A)]
+    public void Locate_FindsAnLcdCoolerOnItsOnlyHidUsagePage(int productId) {
+        string path = CommandPacketPath(productId);
+        List(path);
+        Present(path, 0x0416, productId);
+        _hid.Capabilities[path] = new HidCapabilities(0xFF1A, 512, 1024, 0);
+
+        LocatedDevice located = Assert.Single(Locator().Locate(Vendors, CommandProducts, CancellationToken.None));
+
+        Assert.Equal((0x0416, productId, path), (located.VendorId, located.ProductId, located.DevicePath));
+        Assert.Equal(1024, located.MaxOutputReportLength);
+    }
+
+    // The TL and the Trinity keep the 0xFF1B rule: an interface on the LCD coolers' page, or the
+    // consumer-control page, is still dropped.
+    [Theory]
+    [InlineData(0x7372, 0xFF1A)]
+    [InlineData(0x7372, 0x000C)]
+    [InlineData(0x7371, 0xFF1A)]
+    [InlineData(0x7371, 0x000C)]
+    [InlineData(0x7373, 0xFF1A)]
+    [InlineData(0x7373, 0x000C)]
+    public void Locate_DropsANonCommandPageOfATlOrATrinity(int productId, int usagePage) {
+        string path = CommandPacketPath(productId);
+        List(path);
+        Present(path, 0x0416, productId);
+        _hid.Capabilities[path] = new HidCapabilities(usagePage, 512, 1024, 0);
+
+        Assert.Empty(Locator().Locate(Vendors, CommandProducts, CancellationToken.None));
+    }
+
+    // An LCD cooler that exposes a second collection has both located, and the de-duplicator keeps
+    // the one taking the larger output report, as L-Connect writes 64-, 512- and 1024-byte packets
+    // to the one handle.
+    [Fact]
+    public void Locate_AnLcdCoolerWithTwoCollections_EndsUpOnTheLargerOutputReport() {
+        const string screenInstance = @"HID\VID_0416&PID_7398&COL01\7&2&0&0000";
+        const string mediaInstance = @"HID\VID_0416&PID_7398&COL02\7&2&0&0001";
+        List(CoolerMediaPath, CoolerScreenPath);
+        Present(CoolerMediaPath, 0x0416, 0x7398);
+        Present(CoolerScreenPath, 0x0416, 0x7398);
+        _hid.Capabilities[CoolerMediaPath] = new HidCapabilities(0x000C, 3, 64, 0);
+        _hid.Capabilities[CoolerScreenPath] = new HidCapabilities(0xFF1A, 512, 1024, 0);
+        _configurationManager.InterfaceInstances[CoolerMediaPath] = mediaInstance;
+        _configurationManager.InterfaceInstances[CoolerScreenPath] = screenInstance;
+        _configurationManager.DeviceNodes[mediaInstance] = 11;
+        _configurationManager.DeviceNodes[screenInstance] = 12;
+        byte[] container = new Guid("12345678-1234-1234-1234-123456789abc").ToByteArray();
+        _configurationManager.ContainerIds[11] = container;
+        _configurationManager.ContainerIds[12] = container;
+
+        IReadOnlyList<LocatedDevice> located = Locator().Locate(Vendors, CommandProducts, CancellationToken.None);
+
+        Assert.Equal(2, located.Count);
+        Assert.Equal(CoolerScreenPath, Assert.Single(HidDeviceDeduplicator.Deduplicate(located)).DevicePath);
     }
 
     [Fact]

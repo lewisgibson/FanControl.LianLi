@@ -1119,7 +1119,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             transport = _enumerator.Open(info);
             IFanDevice controller;
             if (kind == DeviceKind.Galahad2) {
-                controller = new Galahad2Controller(index, transport, _clock, _log);
+                controller = new Galahad2Controller(index, transport, info.ProductId, _clock, _log);
             } else {
                 var hub = new TlFanController(index, transport, _clock, _log);
                 hub.TopologyChanged += (_, _) => OnSensorsReported(plan, index, hub, "a TL fan answered after the scan");
@@ -1369,11 +1369,6 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private const int TlFanProductId = 0x7372;
     private const int Galahad2PerformanceProductId = 0x7371;
     private const int Galahad2RegularProductId = 0x7373;
-    private const int Galahad2VisionProductId = 0x7391;
-    private const int Galahad2VisionAlternateProductId = 0x7395;
-    private const int HydroShiftLcdProductId = 0x7398;
-    private const int HydroShiftLcdSecondProductId = 0x7399;
-    private const int HydroShiftLcdThirdProductId = 0x739A;
 
     // Read L-Connect's saved look directly from its own config directory. Opt-in and
     // optional: if L-Connect is not installed the directory is absent and no lighting is
@@ -1508,8 +1503,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
                 transfers = Galahad2LightingEncoder.Encode(match.GalahadFan, match.GalahadPumps);
                 break;
-            case Galahad2VisionProductId:
-            case Galahad2VisionAlternateProductId:
+            case Galahad2Protocol.VisionProductId:
+            case Galahad2Protocol.VisionV2ProductId:
                 Galahad2ScreenLightingState? screen = match.GalahadScreen;
                 if (screen != null && screen.IsDynamicMode)
                 {
@@ -1529,9 +1524,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
                 transfers = Galahad2LightingEncoder.EncodeVision(match.GalahadFan, screen);
                 break;
-            case HydroShiftLcdProductId:
-            case HydroShiftLcdSecondProductId:
-            case HydroShiftLcdThirdProductId:
+            case Galahad2Protocol.HydroShiftLcdProductId:
+            case Galahad2Protocol.HydroShiftLcdRgbProductId:
+            case Galahad2Protocol.HydroShiftLcdTlProductId:
                 if (match.GalahadFan is null)
                 {
                     _log.Write(string.Format(

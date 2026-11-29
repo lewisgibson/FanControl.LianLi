@@ -31,13 +31,15 @@ internal sealed class DeviceCatalog {
     // Galahad II Vision (0x7391/0x7395) and HydroShift LCD (0x7398/0x7399/0x739A) are AIOs that speak
     // the SAME 64-byte command packet as the Galahad II Trinity: handshake 0x81, SetPump 0x8A, SetFan
     // 0x8B, fan+pump RPM at the same handshake-reply offsets (verified against the decompile). Under
-    // host (manual) control their fan/pump write payload is byte-identical to Trinity's, so they reuse
-    // Galahad2Protocol/Galahad2Controller unchanged - only the LCD screen (out of scope) differs.
+    // host (manual) control their fan/pump writes are framed exactly as Trinity's, so they reuse
+    // Galahad2Protocol/Galahad2Controller. What differs is the LCD screen (out of scope), the single HID
+    // collection they expose, the coolant temperature in their handshake reply, and the HydroShift LCD
+    // RGB's rescaled fan duty, each decided on the product id (Galahad2Protocol.IsLcdCooler, FanDuty).
     private static readonly int[] Galahad2ProductIds =
     {
         Galahad2PerformanceProductId, Galahad2RegularProductId,
-        0x7391, 0x7395,                 // Galahad II Vision LCD
-        0x7398, 0x7399, 0x739A,         // HydroShift LCD
+        Galahad2Protocol.VisionProductId, Galahad2Protocol.VisionV2ProductId,
+        Galahad2Protocol.HydroShiftLcdProductId, Galahad2Protocol.HydroShiftLcdRgbProductId, Galahad2Protocol.HydroShiftLcdTlProductId,
     };
 
     private readonly Dictionary<int, IFanProtocol> _byProductId;
