@@ -17,13 +17,19 @@ public class CommandInterfaceFilterTests {
     }
 
     [Theory]
-    [InlineData(0x0CF2, 0x000C, true)]  // Uni interface is always kept, any page
-    [InlineData(0x0CF2, null, true)]
-    [InlineData(0x0416, 0xFF1B, true)]  // the command page is kept
-    [InlineData(0x0416, 0x000C, false)] // a non-command 0x0416 interface is dropped
-    [InlineData(0x0416, 0x0001, false)]
-    [InlineData(0x0416, null, true)]    // unknown page -> kept, falls back to output-report dedup
-    public void Keep_FiltersOnlyKnownNonCommandPagesOfTheCommandVendor(int vendorId, int? usagePage, bool expected) {
-        Assert.Equal(expected, CommandInterfaceFilter.Keep(vendorId, usagePage));
+    [InlineData(0x0CF2, 0xA102, 0x000C, true)]  // Uni interface is always kept, any page
+    [InlineData(0x0CF2, 0xA102, null, true)]
+    [InlineData(0x0416, 0x7372, 0xFF1B, true)]  // the command page is kept
+    [InlineData(0x0416, 0x7372, 0x000C, false)] // a non-command 0x0416 interface is dropped
+    [InlineData(0x0416, 0x7372, 0x0001, false)]
+    [InlineData(0x0416, 0x7372, null, true)]    // unknown page -> kept, falls back to output-report dedup
+    [InlineData(0x0416, 0x7398, 0xFF1A, true)]  // HydroShift LCD v1.3
+    [InlineData(0x0416, 0x7398, 0xFF1B, true)]
+    [InlineData(0x0416, 0x7398, 0x000C, false)]
+    [InlineData(0x0416, 0x7399, 0xFF1A, false)]
+    [InlineData(0x0416, 0x739A, 0xFF1A, false)]
+    [InlineData(0x0416, 0x7372, 0xFF1A, false)]
+    public void Keep_FiltersOnlyKnownNonCommandPagesOfTheCommandVendor(int vendorId, int productId, int? usagePage, bool expected) {
+        Assert.Equal(expected, CommandInterfaceFilter.Keep(vendorId, productId, usagePage));
     }
 }

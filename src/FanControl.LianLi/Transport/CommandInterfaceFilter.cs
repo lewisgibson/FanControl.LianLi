@@ -1,11 +1,9 @@
 namespace FanControl.LianLi.Transport;
 
 /// <summary>
-/// Decides which HID interface of a device to keep during location. The 0x0416 command-packet
-/// family (Uni Fan TL, Galahad II) exposes several interfaces but accepts its command packets only
-/// on the vendor-defined usage page 0xFF1B; binding a controller to any other interface would give
-/// a device that never answers a handshake. The Uni 0x0CF2 family needs no usage filtering and is
-/// always kept. Pure decision logic so the rule is testable without real hardware.
+/// Decides which HID interface of a device to keep during location. Most 0x0416 controllers accept
+/// command packets on usage page 0xFF1B. Other interfaces can enumerate successfully and never
+/// answer a handshake. The Uni 0x0CF2 family needs no usage filtering.
 /// </summary>
 internal static class CommandInterfaceFilter {
     // Vendor and usage page of the command-packet family. Duplicated from the device catalog
@@ -14,19 +12,23 @@ internal static class CommandInterfaceFilter {
     private const int CommandPacketVendorId = 0x0416;
     private const int CommandUsagePage = 0xFF1B;
 
+    // The HydroShift LCD v1.3 exposes one HID collection, on page 0xFF1A, usage 0x93.
+    private const int HydroShiftLcdProductId = 0x7398;
+    private const int SingleCollectionUsagePage = 0xFF1A;
+
     /// <summary>Whether a device of this vendor needs its interface usage page probed and filtered.</summary>
     public static bool RequiresUsageFilter(int vendorId) => vendorId == CommandPacketVendorId;
 
     /// <summary>
-    /// Whether an interface should be located. A command-packet interface is kept only when its
-    /// usage page is the command page; an unknown page (the probe failed) is kept so location falls
-    /// back to the output-report de-duplication instead of dropping an otherwise usable device.
+    /// Whether an interface uses a command page for this product. An unknown page is kept so
+    /// location can fall back to output-report de-duplication when the probe fails.
     /// </summary>
-    public static bool Keep(int vendorId, int? usagePage) {
+    public static bool Keep(int vendorId, int productId, int? usagePage) {
         if (!RequiresUsageFilter(vendorId)) {
             return true;
         }
 
-        return usagePage is null || usagePage == CommandUsagePage;
+        return usagePage is null || usagePage == CommandUsagePage
+            || (usagePage == SingleCollectionUsagePage && productId == HydroShiftLcdProductId);
     }
 }

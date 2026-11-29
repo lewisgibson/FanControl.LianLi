@@ -209,6 +209,18 @@ public class HidDeviceLocatorTests {
     }
 
     [Fact]
+    public void Locate_FindsTheHydroShiftLcdOnItsOnlyHidUsagePage() {
+        const string hydroShiftPath = @"\\?\hid#vid_0416&pid_7398&mi_01#hydroshift";
+        List(hydroShiftPath);
+        Present(hydroShiftPath, 0x0416, 0x7398);
+        _hid.Capabilities[hydroShiftPath] = new HidCapabilities(0xFF1A, 512, 1024, 0);
+
+        LocatedDevice located = Assert.Single(Locator().Locate(Vendors, new[] { 0x7398 }, CancellationToken.None));
+
+        Assert.Equal(hydroShiftPath, located.DevicePath);
+    }
+
+    [Fact]
     public void Locate_A0416InterfaceWhoseCapabilitiesAreRefused_IsKept() {
         List(CommandPath);
         Present(CommandPath, 0x0416, 0x7372);
