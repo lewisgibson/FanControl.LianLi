@@ -33,6 +33,19 @@ internal static class LConnectConfigurationReader
     // shape, so the reader treats them identically; the encoder is chosen later by device pid.
     private static readonly Regex StrimerPortType = new Regex("^Port[0-9]+$", RegexOptions.CultureInvariant);
 
+    // The five LCD coolers are saved under their ControllerTypeID name instead of a device path:
+    // L-Connect's service keys their settings by DeviceKey, which is TypeID.ToString()
+    // (Galahad2VisionController and HydroShiftLCDController). One look per model, matched to a
+    // located cooler by its product id.
+    private static readonly Dictionary<string, int> FixedDeviceKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Galahad2LCD"] = Galahad2Protocol.VisionProductId,
+        ["Galahad2LCDV2"] = Galahad2Protocol.VisionV2ProductId,
+        ["HydroShiftLCD"] = Galahad2Protocol.HydroShiftLcdProductId,
+        ["HydroShiftLCDRGB"] = Galahad2Protocol.HydroShiftLcdRgbProductId,
+        ["HydroShiftLCDTL"] = Galahad2Protocol.HydroShiftLcdTlProductId,
+    };
+
     /// <summary>
     /// Read every controller's saved look from <paramref name="directory"/>. Returns an empty
     /// list when the directory is absent (L-Connect not installed). Throws on a corrupt file so
@@ -59,15 +72,25 @@ internal static class LConnectConfigurationReader
                     continue;
                 }
 
-                string? token = ExtractInstanceToken(deviceId);
-                if (token is null)
+                int? productId = null;
+                string? token;
+                if (FixedDeviceKeys.TryGetValue(deviceId, out int fixedProductId))
                 {
-                    continue;
+                    productId = fixedProductId;
+                    token = deviceId;
+                }
+                else
+                {
+                    token = ExtractInstanceToken(deviceId);
+                    if (token is null)
+                    {
+                        continue;
+                    }
                 }
 
                 if (!builders.TryGetValue(token, out Builder? builder))
                 {
-                    builder = new Builder(token);
+                    builder = new Builder(token, productId);
                     builders[token] = builder;
                 }
 
@@ -322,6 +345,7 @@ internal static class LConnectConfigurationReader
     private sealed class Builder
     {
         private readonly string _token;
+        private readonly int? _productId;
         private readonly List<LightingPortState> _ports = new List<LightingPortState>();
         private readonly List<TlFanLightingState> _tlFans = new List<TlFanLightingState>();
         private IReadOnlyList<int>? _quantity;
@@ -331,9 +355,10 @@ internal static class LConnectConfigurationReader
         private Galahad2ScreenLightingState? _galahadScreen;
         private bool _motherboardArgbSync;
 
-        public Builder(string token)
+        public Builder(string token, int? productId)
         {
             _token = token;
+            _productId = productId;
         }
 
         public void AddPort(LightingPortState? port)
@@ -402,7 +427,8 @@ internal static class LConnectConfigurationReader
                 _galahadPumps,
                 _motherboardArgbSync,
                 _galahadScreen,
-                _mergeOrder);
+                _mergeOrder,
+                _productId);
         }
     }
 }

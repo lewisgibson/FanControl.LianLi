@@ -15,8 +15,8 @@ The plugin reads L-Connect's **own saved configuration directly** - there is no 
 On startup the Lighting build:
 
 1. Reads L-Connect's per-device settings from `C:\ProgramData\Lian-Li\L-Connect 3\device` (each setting is a gzipped JSON file holding `{ DeviceID, Type, Data }`). It only reads; it never writes to L-Connect's files.
-2. Groups the `LightingPort*`, `FanQuantity` and `MergeOrder` settings (and the other families' equivalents) by the USB instance token in each `DeviceID`, together with that controller's `MotherboardARGBSync` switch (see [Motherboard ARGB sync](#motherboard-argb-sync-the-l-connect-switch)).
-3. For each controller FanControl locates, matches it to a saved look by that instance token, and - for an SL-Infinity controller - encodes the exact HID transfers L-Connect itself would send and writes them to the device before fan setup.
+2. Groups the `LightingPort*`, `FanQuantity` and `MergeOrder` settings (and the other families' equivalents) by the USB instance token in each `DeviceID`, together with that controller's `MotherboardARGBSync` switch (see [Motherboard ARGB sync](#motherboard-argb-sync-the-l-connect-switch)). The five LCD coolers are the exception: L-Connect's service saves their settings under the model name (`Galahad2LCD`, `Galahad2LCDV2`, `HydroShiftLCD`, `HydroShiftLCDRGB` or `HydroShiftLCDTL`, its `DeviceKey`, which is the `ControllerTypeID` name) instead of a device path, so the plugin groups those by that name.
+3. For each controller FanControl locates, matches it to a saved look by that instance token (or, for an LCD cooler, by the product id its model name stands for), and - for an SL-Infinity controller - encodes the exact HID transfers L-Connect itself would send and writes them to the device before fan setup.
 
 All of the translation between L-Connect's saved settings and the controller (mode and colour encoding, fan-quantity, frame latch, apply order) is in a single pure C# encoder, `Protocol/SlInfinityLightingEncoder.cs`, with the test suite asserting its output. Nothing about it is offline or external: build the DLL, drop it in, done.
 

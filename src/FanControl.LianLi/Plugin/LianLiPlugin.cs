@@ -1398,13 +1398,14 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     }
 
     // Re-apply the saved look for one located controller, matched to its L-Connect config by
-    // instance token. No match -> no lighting. A matched controller of an unsupported family
-    // is logged and skipped (its lighting is left as-is), never driven with guessed bytes. A
-    // controller whose L-Connect "sync to motherboard" switch is on gets what L-Connect gives it
-    // instead of its look: the Uni families and the Strimer Plus their ARGB-sync register (the
-    // report the ARGB build sends every Uni controller), the Galahad II Trinity its look with the
-    // motherboard as the signal source, and the TL nothing at all, since L-Connect writes a TL no
-    // lighting then. The Galahad II Vision and the HydroShift LCD have no such switch in L-Connect
+    // instance token, or by product id for an LCD cooler L-Connect saves under its model name (that
+    // look wins over one under the cooler's path, since it is the one L-Connect keeps current). No
+    // match -> no lighting. A matched controller of an unsupported family is logged and skipped
+    // (its lighting is left as-is), never driven with guessed bytes. A controller whose L-Connect
+    // "sync to motherboard" switch is on gets what L-Connect gives it instead of its look: the Uni
+    // families and the Strimer Plus their ARGB-sync register (the report the ARGB build sends every
+    // Uni controller), the Galahad II Trinity its look with the motherboard as the signal source,
+    // and the TL nothing at all, since L-Connect writes a TL no lighting then. The Galahad II Vision and the HydroShift LCD have no such switch in L-Connect
     // and get whichever halves of their look were saved; a Vision screen ring that follows a live
     // sensor in L-Connect is left as found, since the plugin has no sensor reading to colour it
     // from. The same runs on every reconnect, as L-Connect's resume does. Returns true once the
@@ -1413,15 +1414,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private bool ApplyLighting(
         IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations)
     {
-        LConnectControllerConfiguration? match = null;
-        foreach (LConnectControllerConfiguration configuration in configurations)
-        {
-            if (info.DevicePath.IndexOf(configuration.InstanceToken, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                match = configuration;
-                break;
-            }
-        }
+        LConnectControllerConfiguration? match =
+            configurations.FirstOrDefault(configuration => configuration.ProductId == info.ProductId)
+            ?? configurations.FirstOrDefault(configuration => configuration.ProductId is null
+                && info.DevicePath.IndexOf(configuration.InstanceToken, StringComparison.OrdinalIgnoreCase) >= 0);
 
         if (match is null)
         {

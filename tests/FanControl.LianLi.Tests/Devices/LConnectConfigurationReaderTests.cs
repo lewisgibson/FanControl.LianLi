@@ -176,6 +176,41 @@ public sealed class LConnectConfigReaderTests : IDisposable
         Assert.Equal(255, screen.Colors[1].G);
     }
 
+    // Galahad2VisionController and HydroShiftLCDController in L-Connect's service save every setting
+    // under DeviceKey, the ControllerTypeID name, so the folder is md5("galahad2lcdv2") and the
+    // DeviceID carries no device path to take an instance token from.
+    [Theory]
+    [InlineData("Galahad2LCD", 0x7391)]
+    [InlineData("Galahad2LCDV2", 0x7395)]
+    [InlineData("HydroShiftLCD", 0x7398)]
+    [InlineData("HydroShiftLCDRGB", 0x7399)]
+    [InlineData("HydroShiftLCDTL", 0x739A)]
+    public void Read_AnLcdCoolerSavedUnderItsModelName_IsKeyedByItsProductId(string deviceKey, int productId)
+    {
+        string folder = CreateFolder("lcd");
+        WriteGzip(folder, "fan", "{\"DeviceID\":\"" + deviceKey + "\",\"Type\":\"FanLEDLighting\",\"Data\":"
+            + "{\"Mode\":1,\"Brightness\":4,\"Speed\":4,\"Color1\":{\"R\":9,\"G\":8,\"B\":7}}}");
+        WriteGzip(folder, "screen", "{\"DeviceID\":\"" + deviceKey + "\",\"Type\":\"ScreenLEDLighting\",\"Data\":"
+            + "{\"Mode\":1,\"IsDynamicMode\":false}}");
+        WriteGzip(folder, "rotation", "{\"DeviceID\":\"" + deviceKey + "\",\"Type\":\"ScreenRotation\",\"Data\":0}");
+
+        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+
+        Assert.Equal(deviceKey, configuration.InstanceToken);
+        Assert.Equal(productId, configuration.ProductId);
+        Assert.Equal(1, configuration.GalahadFan!.Mode);
+        Assert.Equal(new RgbColor(9, 8, 7), Assert.Single(configuration.GalahadFan.Colors));
+        Assert.NotNull(configuration.GalahadScreen);
+    }
+
+    [Fact]
+    public void Read_ALookSavedUnderADevicePath_HasNoProductId()
+    {
+        WriteGzip(CreateFolder("sli"), "p0", PortJson(0, 46, 2, 0, 4));
+
+        Assert.Null(Assert.Single(LConnectConfigurationReader.Read(_root)).ProductId);
+    }
+
     [Fact]
     public void Read_ADynamicScreenRing_KeepsTheFlag_AndAMissingStaticLookReadsAsUnset()
     {

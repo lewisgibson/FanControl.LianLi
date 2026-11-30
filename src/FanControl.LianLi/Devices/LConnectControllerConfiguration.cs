@@ -7,7 +7,8 @@ namespace FanControl.LianLi.Devices;
 
 /// <summary>
 /// One controller's lighting look as read from L-Connect's saved configuration, matched to a
-/// located device by its USB instance token. A controller carries whichever family's look was
+/// located device by its USB instance token (or, for an LCD cooler saved under its model name, by
+/// <see cref="ProductId"/>). A controller carries whichever family's look was
 /// saved under its token: the Uni family's per-port looks (<see cref="Ports"/> + optional
 /// <see cref="Quantity"/> and <see cref="MergeOrder"/>, consumed by <see cref="SlInfinityLightingEncoder"/> /
 /// <see cref="UniFanLightingEncoder"/> / <see cref="StrimerPlusLightingEncoder"/>), the Uni Fan TL's
@@ -28,7 +29,8 @@ internal sealed class LConnectControllerConfiguration
         IReadOnlyList<Galahad2PumpLightingState>? galahadPumps = null,
         bool motherboardArgbSync = false,
         Galahad2ScreenLightingState? galahadScreen = null,
-        IReadOnlyList<int>? mergeOrder = null)
+        IReadOnlyList<int>? mergeOrder = null,
+        int? productId = null)
     {
         if (string.IsNullOrEmpty(instanceToken))
         {
@@ -44,6 +46,7 @@ internal sealed class LConnectControllerConfiguration
         MotherboardArgbSync = motherboardArgbSync;
         GalahadScreen = galahadScreen;
         MergeOrder = mergeOrder;
+        ProductId = productId;
     }
 
     /// <summary>
@@ -51,6 +54,14 @@ internal sealed class LConnectControllerConfiguration
     /// controller matches when this token appears in its OS device path.
     /// </summary>
     public string InstanceToken { get; }
+
+    /// <summary>
+    /// The product id of the one model this look belongs to, for an LCD cooler that L-Connect saves
+    /// under its model name (<see cref="InstanceToken"/> is then that name, e.g. <c>Galahad2LCDV2</c>)
+    /// instead of a device path. A located controller of that product id matches. Null for a look
+    /// matched by its instance token.
+    /// </summary>
+    public int? ProductId { get; }
 
     /// <summary>The Uni-family per-port looks (one per configured port); empty for other families.</summary>
     public IReadOnlyList<LightingPortState> Ports { get; }
