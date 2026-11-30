@@ -542,4 +542,70 @@ public class Galahad2ControllerTests {
         Assert.Equal(95, transport.Writes[0][7]);
         Assert.Equal(100, transport.Writes[1][7]);
     }
+
+    // Readings refreshed by every answered poll stay current however long the cooler runs; the
+    // thirty-poll lifetime only ever lets go of a reading that has stopped coming.
+    [Fact]
+    public void ReadingsRefreshedEverySecond_StayCurrentPastTheirLifetime() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+
+        for (int second = 0; second < 90; second++) {
+            transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+            controller.PollRpm();
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1200f, controller.GetRpm(FanChannel));
+        Assert.Equal(2800f, controller.GetRpm(PumpChannel));
+        Assert.Equal(30.5f, controller.GetTemperature(0));
+    }
+
+    // A cooler that keeps sending reports but never answers the handshake does not fail a poll, so
+    // the failed-poll count never forgets its readings; they lapse after thirty polls without one,
+    // so a curve on the coolant never follows a frozen value, and come back with the next answer.
+    [Fact]
+    public void ReadingsNotRefreshedForThirtySeconds_ReadNothing_UntilTheCoolerAnswersAgain() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+        controller.PollRpm();
+        transport.ReplyFor = _ => CommandPacket.Build(0x8B, 0x00, 0x32);
+
+        for (int second = 0; second < 30; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            controller.PollRpm();
+        }
+
+        Assert.Equal(30.5f, controller.GetTemperature(0)); // thirty polls old: still shown
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.PollRpm();
+        Assert.Null(controller.GetRpm(FanChannel));
+        Assert.Null(controller.GetRpm(PumpChannel));
+        Assert.Null(controller.GetTemperature(0));
+
+        transport.ReplyFor = null;
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1300, 2900, 1, 31, 0));
+        controller.PollRpm();
+        Assert.Equal(1300f, controller.GetRpm(FanChannel));
+        Assert.Equal(31f, controller.GetTemperature(0));
+    }
+
+    // A reading ages by polls, not by the clock: a sleep makes no polls, so the readings from before it
+    // are still shown through the reopen after the wake, as they always were.
+    [Fact]
+    public void ReadingsAreNotAgedByTimeWithoutPolls_SoASleepKeepsThem() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+        controller.PollRpm();
+
+        clock.Advance(TimeSpan.FromHours(8));
+
+        Assert.Equal(1200f, controller.GetRpm(FanChannel));
+        Assert.Equal(30.5f, controller.GetTemperature(0));
+    }
 }

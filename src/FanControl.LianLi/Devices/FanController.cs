@@ -32,13 +32,14 @@ internal sealed class FanController : IFanDevice {
     private readonly ILog _log;
 
     private readonly object _lock = new object();
+    private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
     private readonly int[] _target = { -1, -1, -1, -1 };         // commanded duty %, -1 = unassigned
     private readonly int[] _lastWritten = { -2, -2, -2, -2 };    // last duty written
     private readonly DateTime[] _lastWriteUtc =
     {
         DateTime.MinValue, DateTime.MinValue, DateTime.MinValue, DateTime.MinValue,
     };
-    private readonly float?[] _rpm = new float?[4];              // last measured RPM, null until one is read
+    private readonly PolledReading[] _rpm = new PolledReading[4];  // last measured RPM and the poll that took it, nothing until one is read
     private readonly bool[] _rpmImplausible = { false, false, false, false }; // last read rejected as garbage
 
     // Which channels have a fan attached. Defaults to all-shown; DetectPopulation() narrows it once
@@ -180,10 +181,10 @@ internal sealed class FanController : IFanDevice {
         }
     }
 
-    /// <summary>Read the last measured RPM for a channel, or null until one is read.</summary>
+    /// <summary>Read the last measured RPM for a channel, or null until one is read or once it has not been refreshed for too many polls (<see cref="PolledReading"/>).</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _rpm[channel];
+            return _rpm[channel].ValueAt(_polls);
         }
     }
 
@@ -234,13 +235,17 @@ internal sealed class FanController : IFanDevice {
     public void ForgetReadings() {
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _rpm[ch] = null;
+                _rpm[ch] = default;
             }
         }
     }
 
     /// <summary>Read every channel's RPM into the cache, ignoring implausible (garbage) readings.</summary>
     public void PollRpm() {
+        lock (_lock) {
+            _polls++;
+        }
+
         byte[] buffer = ReadRpmReport();
 
         // Decode and validate under the lock; collect any state-transition messages and write them
@@ -250,7 +255,7 @@ internal sealed class FanController : IFanDevice {
             for (int ch = 0; ch < Channels; ch++) {
                 float rpm = _protocol.DecodeRpm(buffer, ch);
                 if (ChannelReadDecision.IsPlausible(rpm)) {
-                    _rpm[ch] = rpm;
+                    _rpm[ch] = new PolledReading(rpm, _polls);
                     if (_rpmImplausible[ch]) {
                         _rpmImplausible[ch] = false;
                         (transitions ??= new List<string>()).Add(string.Format(
@@ -261,7 +266,7 @@ internal sealed class FanController : IFanDevice {
                     // log the onset once, so a persistent garbage read is visible without spamming.
                     _rpmImplausible[ch] = true;
                     (transitions ??= new List<string>()).Add(string.Format(
-                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch])));
+                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch].Last)));
                 }
             }
         }

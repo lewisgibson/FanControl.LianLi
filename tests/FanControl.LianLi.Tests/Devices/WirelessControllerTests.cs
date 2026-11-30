@@ -440,12 +440,35 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(3, Controller.FanSpeedCount);
         Assert.Equal(1, topologyChanges);
 
-        // Fewer fans later takes nothing away: the index keeps naming the same fan, which the
-        // device, still heard, reports stopped.
-        _rig.Records[0] = Group(1, fans: 1);
+        // Fewer fans later takes no sensor away, so the index keeps naming the same fan, but a slot
+        // the record no longer counts reads nothing, as L-Connect shows no speed for it, whatever its
+        // speed bytes still hold.
+        FakeWirelessRecord fewer = Group(1, fans: 1);
+        fewer.Rpm = new[] { 900, 910, 920, 930 };
+        _rig.Records[0] = fewer;
         Tick();
         Assert.Equal(3, Controller.FanSpeedCount);
-        Assert.Equal(0f, Controller.GetFanSpeed(2));
+        Assert.Equal(900f, Controller.GetFanSpeed(0));
+        Assert.Null(Controller.GetFanSpeed(1));
+        Assert.Null(Controller.GetFanSpeed(2));
+    }
+
+    [Fact]
+    public void AWaterBlockThatLosesAFan_KeepsItsPumpReading_AndReadsNothingForTheFan() {
+        FakeWirelessRecord block = Device(1, 10, fans: 2);
+        block.FanTypes = B(41, 41, 0, 31);
+        block.Rpm = new[] { 900, 910, 920, 2400 };
+        _rig.Records.Add(block);
+        Assert.Equal(910f, Controller.GetFanSpeed(1));
+
+        FakeWirelessRecord fewer = Device(1, 10, fans: 1);
+        fewer.FanTypes = B(41, 0, 0, 31);
+        fewer.Rpm = new[] { 900, 910, 920, 2400 };
+        _rig.Records[0] = fewer;
+        Tick();
+
+        Assert.Null(Controller.GetFanSpeed(1));
+        Assert.Equal(2400f, Controller.GetFanSpeed(2));
     }
 
     // A late device with no subscriber is adopted all the same.
@@ -516,6 +539,43 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal("LianLi/wa00000000001/f1/fan", Controller.Describe(0).RpmId);
         Assert.Equal(new[] { "LianLi/wa00000000001/f1/fan" }, FanSpeedIds());
         Assert.Equal(720f, Controller.GetRpm(0));
+    }
+
+    [Fact]
+    public void ALancool217FanNoLongerFitted_ReadsNothing() {
+        FakeWirelessRecord lancool = Device(1, 65);
+        lancool.FanTypes = B(1, 1, 0, 0);
+        lancool.Rpm = new[] { 700, 720, 0, 0 };
+        _rig.Records.Add(lancool);
+        Assert.Equal(720f, Controller.GetFanSpeed(1));
+
+        FakeWirelessRecord fewer = Device(1, 65);
+        fewer.FanTypes = B(1, 0, 0, 0);
+        fewer.Rpm = new[] { 700, 720, 0, 0 };
+        _rig.Records[0] = fewer;
+        Tick();
+
+        Assert.Equal(700f, Controller.GetFanSpeed(0));
+        Assert.Null(Controller.GetFanSpeed(1));
+    }
+
+    [Fact]
+    public void AV150ThatReportsFewerFans_ReadsNothingForTheSlotsItNoLongerCounts() {
+        FakeWirelessRecord v150 = Device(1, 66, fans: 4);
+        v150.Rpm = new[] { 800, 810, 820, 830 };
+        _rig.Records.Add(v150);
+        Assert.Equal(830f, Controller.GetFanSpeed(3));
+
+        FakeWirelessRecord fewer = Device(1, 66, fans: 1);
+        fewer.FanTypes = B(0, 0, 1, 0);
+        fewer.Rpm = new[] { 800, 810, 820, 830 };
+        _rig.Records[0] = fewer;
+        Tick();
+
+        Assert.Equal(800f, Controller.GetFanSpeed(0));
+        Assert.Null(Controller.GetFanSpeed(1));
+        Assert.Equal(820f, Controller.GetFanSpeed(2));
+        Assert.Null(Controller.GetFanSpeed(3));
     }
 
     // L-Connect offers the front curve only while a front fan is fitted (HasFrontFan: fans_type[0]

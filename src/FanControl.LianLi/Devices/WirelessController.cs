@@ -1816,6 +1816,24 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         _readings.Add(reading);
     }
 
+    // Whether the record counts a fan (or, on a water block, the pump) in this slot, by the same rules
+    // the readings are registered by above. A reading stays registered once added, so a slot the record
+    // no longer counts - a fan taken off the group - reads nothing, as L-Connect, which shows only the
+    // fans fan_num counts, shows no speed for it, rather than whatever its speed bytes still hold.
+    private static bool IsFitted(WirelessDeviceRecord record, int slot) {
+        switch (record.Kind) {
+            case WirelessDeviceKind.CaseFans:
+                return record.FanTypes[slot] == 1; // only slots 0-2 are registered for a case
+            case WirelessDeviceKind.WaterBlock:
+                return slot == WirelessProtocol.WaterBlockPumpSlot
+                    || slot < Math.Min(record.FanCount, WirelessProtocol.WaterBlockPumpSlot);
+            case WirelessDeviceKind.V150:
+                return (slot < CaseFanSlots && record.FanTypes[slot] == 1) || slot < record.FanCount;
+            default:
+                return slot < record.FanCount;
+        }
+    }
+
     // Caller holds _lock. A fan of a device that is not heard - dropped from the table, or lost on
     // it - reads nothing, as its coolant sensor does, so FanControl sees neither a frozen speed nor
     // a stopped fan, which with a Start % set it would try to start by raising the command of a fan
@@ -1824,7 +1842,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private void PublishReadings() {
         foreach (Reading reading in _readings) {
             WirelessDevice? device = _table.Find(reading.Device);
-            reading.Value = device is null || device.IsLost
+            reading.Value = device is null || device.IsLost || !IsFitted(device.Record, reading.Slot)
                 ? (float?)null
                 : device.Record.Rpm[reading.Slot];
         }

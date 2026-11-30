@@ -111,7 +111,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = Path.Combine(_wirelessDirectory, macText + ".effect");
         try {
-            return File.Exists(path) ? ParseEffect(File.ReadAllText(path)) : null;
+            return File.Exists(path) ? ParseEffect(LConnectFile.ReadPlainText(path)) : null;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("lighting effect for " + macText, path, ex);
             return null;
@@ -163,7 +163,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = Path.Combine(_wirelessDirectory, LockedDevicesFileName);
         try {
-            return File.Exists(path) ? ParseLockedDevices(File.ReadAllText(path), masterMacText) : null;
+            return File.Exists(path) ? ParseLockedDevices(LConnectFile.ReadPlainText(path), masterMacText) : null;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("locked device list", path, ex);
             return null;

@@ -241,7 +241,7 @@ public class HidTransportTests {
         IOException refused = Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
 
         Assert.Equal(
-            "HidD_SetFeature skipped: reopen of " + Path + " failed: reopen on " + Path + " not started: the earlier HidD_SetFeature on " + Path + ", given up on 1200 ms ago, has not returned.",
+            "HidD_SetFeature skipped: reopen of " + Path + " failed: reopen on " + Path + " not started: the earlier HidD_SetFeature on " + Path + " was given up on and has not returned.",
             refused.Message);
         for (int i = 0; i < 10; i++) {
             Assert.Throws<IOException>(() => transport.GetInputReport(0xE0, 65));

@@ -83,7 +83,7 @@ public class DeviceCallGateTests {
             () => _gate.TryRun(Device, "reopen on " + Device, _ => ran = true, 2000, () => cancelled = true));
 
         Assert.Equal(
-            "reopen on " + Device + " not started: the earlier reopen on " + Device + ", given up on 2500 ms ago, has not returned.",
+            "reopen on " + Device + " not started: the earlier reopen on " + Device + " was given up on and has not returned.",
             refused.Message);
         Assert.False(ran);
         Assert.False(cancelled);
@@ -186,7 +186,7 @@ public class DeviceCallGateTests {
         _clock.NowMilliseconds = 1100;
 
         IOException refused = Assert.Throws<IOException>(() => Run("reopen on " + Device));
-        Assert.Contains("the earlier WinUsb_WritePipe on " + Device + ", given up on 1000 ms ago", refused.Message);
+        Assert.Contains("the earlier WinUsb_WritePipe on " + Device + " was given up on", refused.Message);
 
         _calls.Abandoned[0](CancellationToken.None);
         Assert.Throws<IOException>(() => Run("reopen on " + Device));

@@ -57,6 +57,7 @@ internal sealed class TlFanController : IFanDevice {
     private readonly Dictionary<int, int> _channelByAddress = new Dictionary<int, int>();
 
     private readonly object _lock = new object();
+    private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
 
     // How many polls in a row have reported each address that is not a channel yet. Worker only.
     private readonly Dictionary<int, int> _unconfirmed = new Dictionary<int, int>();
@@ -174,10 +175,10 @@ internal sealed class TlFanController : IFanDevice {
         }
     }
 
-    /// <summary>Read the last measured RPM for a channel, or null until a plausible one is read (a fan whose discovery reading was garbage).</summary>
+    /// <summary>Read the last measured RPM for a channel, or null until a plausible one is read (a fan whose discovery reading was garbage) or once it has not been refreshed for too many polls (<see cref="PolledReading"/>).</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _channels[channel].Rpm;
+            return _channels[channel].Rpm.ValueAt(_polls);
         }
     }
 
@@ -231,16 +232,20 @@ internal sealed class TlFanController : IFanDevice {
     public void ForgetReadings() {
         lock (_lock) {
             foreach (Channel channel in _channels) {
-                channel.Rpm = null;
+                channel.Rpm = default;
             }
         }
     }
 
     /// <summary>Write a handshake and match the reply's RPM records back to the fan channels.</summary>
     public void PollRpm() {
+        lock (_lock) {
+            _polls++;
+        }
+
         // A poll the hub did not answer says nothing about which fans exist, so it neither updates a
-        // reading nor restarts a late fan's count (L-Connect's updateFanGroupStatus ignores an invalid
-        // handshake the same way).
+        // reading (each lapses after thirty polls without a fresh one, PolledReading) nor restarts a
+        // late fan's count (L-Connect's updateFanGroupStatus ignores an invalid handshake the same way).
         if (Handshake() is not byte[] reply) {
             return;
         }
@@ -437,7 +442,7 @@ internal sealed class TlFanController : IFanDevice {
     private void UpdateRpm(int index, int rpm, ref List<string>? transitions) {
         Channel channel = _channels[index];
         if (ChannelReadDecision.IsPlausible(rpm)) {
-            channel.Rpm = rpm;
+            channel.Rpm = new PolledReading(rpm, _polls);
             if (channel.RpmImplausible) {
                 channel.RpmImplausible = false;
                 (transitions ??= new List<string>()).Add(string.Format(
@@ -446,7 +451,7 @@ internal sealed class TlFanController : IFanDevice {
         } else if (!channel.RpmImplausible) {
             channel.RpmImplausible = true;
             (transitions ??= new List<string>()).Add(string.Format(
-                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm)));
+                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm.Last)));
         }
     }
 
@@ -467,7 +472,7 @@ internal sealed class TlFanController : IFanDevice {
 
         public DateTime LastWriteUtc { get; set; } = DateTime.MinValue;
 
-        public float? Rpm { get; set; }                // last measured RPM, null until one is read
+        public PolledReading Rpm { get; set; }          // last measured RPM and the poll that took it, nothing until one is read
 
         public bool RpmImplausible { get; set; }       // last read rejected as garbage
     }

@@ -114,7 +114,7 @@ public class WindowsDeviceEnumeratorTests {
 
         IOException refused = Assert.Throws<IOException>(() => enumerator.Locate(Vendors, Products));
 
-        Assert.Equal("device scan not started: the earlier device scan, given up on 5000 ms ago, has not returned.", refused.Message);
+        Assert.Equal("device scan not started: the earlier device scan was given up on and has not returned.", refused.Message);
         Assert.Single(_calls.Operations);
         Assert.Equal(
             "  device scan refused: the earlier device scan, given up on 5000 ms ago, has not returned; every call to the device scan fails fast until it does (logged once until then)",
@@ -245,7 +245,7 @@ public class WindowsDeviceEnumeratorTests {
         IOException refused = Assert.Throws<IOException>(
             () => enumerator.Open(new LocatedDevice(0x0CF2, 0xA102, UniPath.ToUpperInvariant(), Uni)));
 
-        Assert.StartsWith("open of " + UniPath.ToUpperInvariant() + " not started: the earlier open of " + UniPath + ",", refused.Message);
+        Assert.StartsWith("open of " + UniPath.ToUpperInvariant() + " not started: the earlier open of " + UniPath + " was given up on", refused.Message);
         Assert.Empty(_hid.Calls);
         using (IDeviceTransport dongle = enumerator.Open(new LocatedDevice(0x0416, 0x8040, TransmitterPath, null))) {
             Assert.IsType<WinUsbTransport>(Assert.IsType<ClaimedTransport>(dongle).Inner);
@@ -273,7 +273,7 @@ public class WindowsDeviceEnumeratorTests {
             () => enumerator.Open(new LocatedDevice(0x0CF2, 0xA102, UniPath, Uni)));
 
         Assert.Equal(
-            "open of " + UniPath + " not started: the earlier reopen on " + UniPath + ", given up on 0 ms ago, has not returned.",
+            "open of " + UniPath + " not started: the earlier reopen on " + UniPath + " was given up on and has not returned.",
             refused.Message);
     }
 

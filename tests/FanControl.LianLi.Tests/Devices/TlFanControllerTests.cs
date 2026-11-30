@@ -576,4 +576,28 @@ public class TlFanControllerTests {
         Assert.Equal(2, logger.Messages.Count(m => m.Contains("implausible rpm")));
         Assert.Equal(2, logger.Messages.Count(m => m.Contains("rpm recovered")));
     }
+
+    // Every detected fan is in every reply (a frame holds nineteen records, a hub at most sixteen
+    // fans), so a fan answered every second stays current past the lifetime, and one that drops out
+    // of the replies - unplugged from the chain - reads nothing after thirty polls instead of
+    // showing its last speed as if it were still spinning.
+    [Fact]
+    public void AFanMissingFromTheRepliesForThirtySeconds_ReadsNothing_WhileTheOthersStayCurrent() {
+        var (controller, transport, clock) = NewController((0, 0, 1000), (0, 1, 1100));
+        transport.ReadReplies.Enqueue(HandshakeReply((0, 0, 1000), (0, 1, 1100)));
+        controller.PollRpm();
+
+        for (int second = 0; second < 90; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            transport.ReadReplies.Enqueue(HandshakeReply((0, 0, 1000)));
+            controller.PollRpm();
+        }
+
+        Assert.Equal(1000f, controller.GetRpm(0));
+        Assert.Null(controller.GetRpm(1));
+
+        transport.ReadReplies.Enqueue(HandshakeReply((0, 0, 1000), (0, 1, 1150)));
+        controller.PollRpm();
+        Assert.Equal(1150f, controller.GetRpm(1));
+    }
 }

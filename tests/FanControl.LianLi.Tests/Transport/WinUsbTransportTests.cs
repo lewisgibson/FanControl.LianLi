@@ -331,7 +331,7 @@ public class WinUsbTransportTests {
         IOException refused = Assert.Throws<IOException>(() => transport.Write(Packet(2)));
 
         Assert.Equal(
-            "WinUsb_WritePipe skipped: reopen of " + Path + " failed: reopen on " + Path + " not started: the earlier WinUsb_WritePipe on " + Path + ", given up on 3500 ms ago, has not returned.",
+            "WinUsb_WritePipe skipped: reopen of " + Path + " failed: reopen on " + Path + " not started: the earlier WinUsb_WritePipe on " + Path + " was given up on and has not returned.",
             refused.Message);
         Assert.Equal(1, OpenCount);
         Assert.DoesNotContain(_calls.Operations, operation => operation.StartsWith("reopen", StringComparison.Ordinal));

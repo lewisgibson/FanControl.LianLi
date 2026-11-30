@@ -37,12 +37,13 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     private readonly ILog _log;
 
     private readonly object _lock = new object();
+    private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
     private int _target = -1;                  // commanded duty %, -1 = unassigned
     private int _lastWritten = -2;             // last duty written
     private DateTime _lastWriteUtc = DateTime.MinValue;
-    private float? _rpm;                       // last measured RPM, null until one is read
+    private PolledReading _rpm;                 // last measured RPM and the poll that took it, nothing until one is read
     private bool _rpmImplausible;              // last read rejected as garbage
-    private float? _temperature;               // last measured liquid temperature, null until read
+    private PolledReading _temperature;         // last measured liquid temperature and the poll that took it, nothing until read
 
     // Whether the last status reply said the pump follows the motherboard's PWM header, or null
     // before the first. Worker-thread only: it decides the once-per-onset re-assert and its log line.
@@ -122,17 +123,17 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         }
     }
 
-    /// <summary>Read the last measured pump RPM, or null until one is read.</summary>
+    /// <summary>Read the last measured pump RPM, or null until one is read or once it has not been refreshed for too many polls (<see cref="PolledReading"/>).</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _rpm;
+            return _rpm.ValueAt(_polls);
         }
     }
 
     /// <inheritdoc />
     public float? GetTemperature(int index) {
         lock (_lock) {
-            return _temperature;
+            return _temperature.ValueAt(_polls);
         }
     }
 
@@ -191,8 +192,8 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// <inheritdoc />
     public void ForgetReadings() {
         lock (_lock) {
-            _rpm = null;
-            _temperature = null;
+            _rpm = default;
+            _temperature = default;
         }
     }
 
@@ -203,6 +204,10 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// good values instead of taking a tachometer's bytes for a temperature.
     /// </summary>
     public void PollRpm() {
+        lock (_lock) {
+            _polls++;
+        }
+
         byte[] statusReply = Exchange(HydroShiftCurveProtocol.EncodeStatusRequest());
         byte[] speedReply = Exchange(HydroShiftCurveProtocol.EncodePumpSpeedRequest());
         HydroShiftCurveStatus? status = HydroShiftCurveProtocol.DecodeStatus(statusReply);
@@ -213,7 +218,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         string? transition = null;
         lock (_lock) {
             if (status.HasValue) {
-                _temperature = status.Value.LiquidTemperature;
+                _temperature = new PolledReading(status.Value.LiquidTemperature, _polls);
             }
 
             if (rpm.HasValue) {
@@ -350,7 +355,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     // value on a garbage read, and return the onset/recovery transition to log once, or null.
     private string? UpdateRpm(int rpm) {
         if (ChannelReadDecision.IsPlausible(rpm)) {
-            _rpm = rpm;
+            _rpm = new PolledReading(rpm, _polls);
             if (!_rpmImplausible) {
                 return null;
             }
@@ -365,6 +370,6 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
 
         _rpmImplausible = true;
         return string.Format(
-            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm));
+            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm.Last));
     }
 }

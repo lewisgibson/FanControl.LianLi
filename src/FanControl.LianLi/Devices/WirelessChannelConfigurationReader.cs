@@ -34,7 +34,7 @@ internal static class WirelessChannelConfigurationReader {
             return null;
         }
 
-        string text = File.ReadAllText(path);
+        string text = LConnectFile.ReadPlainText(path);
         if (text.Length == 0) {
             return null;
         }

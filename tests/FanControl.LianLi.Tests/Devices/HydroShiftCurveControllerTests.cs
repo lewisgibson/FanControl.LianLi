@@ -489,4 +489,25 @@ public class HydroShiftCurveControllerTests {
         Assert.Throws<ArgumentNullException>(
             () => new HydroShiftCurveController(0, new FakeDeviceTransport(), new FakeClock(), new FakeLogger()).ReplayOnReconnect(null!));
     }
+
+    // A run of status replies echoing another command keeps the last liquid temperature only until it
+    // is thirty polls old, while the tachometer, still answered, stays current.
+    [Fact]
+    public void PollRpm_AStatusUnansweredForThirtySeconds_ReadsNoTemperature_WhileTheRpmStaysCurrent() {
+        var (controller, transport, clock, _) = NewController();
+        Poll(controller, transport, 30, followsMotherboard: false, raw: 1850);
+
+        for (int second = 0; second < 31; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            transport.ReadReplies.Enqueue(SpeedReply(2050)); // a tachometer packet read as the status
+            transport.ReadReplies.Enqueue(SpeedReply(2050));
+            controller.PollRpm();
+        }
+
+        Assert.Null(controller.GetTemperature(0));
+        Assert.Equal(2000f, controller.GetRpm(PumpChannel));
+
+        Poll(controller, transport, 32, followsMotherboard: false, raw: 1850);
+        Assert.Equal(32f, controller.GetTemperature(0));
+    }
 }

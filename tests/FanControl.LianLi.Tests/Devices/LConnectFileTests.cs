@@ -97,7 +97,33 @@ public sealed class LConnectFileTests : IDisposable {
     }
 
     [Fact]
+    public void ReadPlainText_ReadsTheWholeFile()
+        => Assert.Equal("{\"data\":\"AQID\"}", LConnectFile.ReadPlainText(WritePlain("{\"data\":\"AQID\"}")));
+
+    // A plain document is read whole, so one far larger than any L-Connect writes is refused before
+    // a byte of it is read, rather than read into memory.
+    [Fact]
+    public void ReadPlainText_RefusesAFileLargerThanTheCap() {
+        string path = Path.Combine(_dir, "big.effect");
+        using (FileStream file = File.Create(path)) {
+            file.SetLength((1024 * 1024) + 1);
+        }
+
+        InvalidDataException refused = Assert.Throws<InvalidDataException>(() => LConnectFile.ReadPlainText(path));
+        Assert.Contains("big.effect is 1048577 bytes", refused.Message);
+    }
+
+    [Fact]
+    public void ReadPlainText_AcceptsAFileAtTheCap() {
+        string path = Path.Combine(_dir, "edge.effect");
+        File.WriteAllText(path, new string('a', 1024 * 1024));
+
+        Assert.Equal(1024 * 1024, LConnectFile.ReadPlainText(path).Length);
+    }
+
+    [Fact]
     public void NullArgumentsThrow() {
+        Assert.Throws<ArgumentNullException>(() => LConnectFile.ReadPlainText(null!));
         Assert.Throws<ArgumentNullException>(() => LConnectFile.ReadText(null!));
         Assert.Throws<ArgumentNullException>(() => LConnectFile.HashName(null!));
         Assert.Throws<ArgumentNullException>(() => LConnectFile.DeviceSettingPath(null!, "a", "b"));

@@ -539,4 +539,33 @@ public class FanControllerTests {
         Assert.True(controller.IsChannelPopulated(0)); // nothing read plausibly anywhere: all shown
         Assert.True(controller.IsChannelPopulated(1));
     }
+
+    // A good reading refreshed every second stays current past the lifetime; a run of garbage reads
+    // keeps the last good one only for thirty polls, rather than for ever.
+    [Fact]
+    public void PollRpm_ARunOfImplausibleReadsLongerThanTheLifetime_ReadsNothing_ButAGoodRunStaysCurrent() {
+        var (controller, transport, clock) = NewSlController();
+        var good = new byte[65];
+        good[1] = 0x05;
+        good[2] = 0xDC; // ch0 -> 1500
+        transport.InputReport = good;
+        for (int second = 0; second < 90; second++) {
+            controller.PollRpm();
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1500f, controller.GetRpm(0));
+
+        var garbage = new byte[65];
+        garbage[1] = 0xC3;
+        garbage[2] = 0x50; // ch0 -> 50000
+        transport.InputReport = garbage;
+        for (int poll = 0; poll < 30; poll++) {
+            controller.PollRpm();
+        }
+
+        Assert.Equal(1500f, controller.GetRpm(0)); // thirty polls old: still shown
+        controller.PollRpm();
+        Assert.Null(controller.GetRpm(0));
+    }
 }

@@ -18,6 +18,11 @@ internal static class LConnectFile {
     // Generous next to any real L-Connect document and small enough that a zip bomb cannot hurt.
     private const int MaxDecompressedBytes = 8 * 1024 * 1024;
 
+    // A plain document is read whole, so an oversized or damaged one could exhaust memory, which no
+    // settings guard can catch. The largest real one is a wireless effect, at most 55,880 bytes of
+    // frames written as JSON, far below this.
+    private const int MaxPlainTextBytes = 1024 * 1024;
+
     /// <summary>Parse a gzipped JSON document. Throws <see cref="FormatException"/> on a file that is neither.</summary>
     public static JsonValue Read(string path) => JsonValue.Parse(ReadText(path));
 
@@ -46,6 +51,30 @@ internal static class LConnectFile {
         }
 
         return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    /// <summary>
+    /// The text of one of L-Connect's plain (not gzipped) documents - a wireless effect, the locked
+    /// device list, a saved RF channel - refused with <see cref="InvalidDataException"/> before any of
+    /// it is read when the file is larger than <see cref="MaxPlainTextBytes"/>.
+    /// </summary>
+    public static string ReadPlainText(string path) {
+        if (path is null) {
+            throw new ArgumentNullException(nameof(path));
+        }
+
+        using FileStream file = File.OpenRead(path);
+        if (file.Length > MaxPlainTextBytes) {
+            throw new InvalidDataException(string.Format(
+                CultureInfo.InvariantCulture,
+                "L-Connect file {0} is {1} bytes, more than the {2} any real one comes near.",
+                Path.GetFileName(path),
+                file.Length,
+                MaxPlainTextBytes));
+        }
+
+        using var reader = new StreamReader(file, Encoding.UTF8);
+        return reader.ReadToEnd();
     }
 
     /// <summary>

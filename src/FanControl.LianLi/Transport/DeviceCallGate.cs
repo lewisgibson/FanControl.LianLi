@@ -193,12 +193,14 @@ internal sealed class DeviceCallGate {
             PendingCall earliest = stuck.Calls[0];
             long ago = _clock.NowMilliseconds - earliest.AbandonedAt;
             stuck.Refused++;
+            // The refusal carries no elapsed time: it reaches the controller loop's fault log, which
+            // logs each distinct message once per outage, and a figure that changes on every refusal
+            // would log every reopen attempt. The line below, written once, keeps the figure.
             refusal = new IOException(string.Format(
                 CultureInfo.InvariantCulture,
-                "{0} not started: the earlier {1}, given up on {2} ms ago, has not returned.",
+                "{0} not started: the earlier {1} was given up on and has not returned.",
                 operation,
-                earliest.Operation,
-                ago));
+                earliest.Operation));
             if (stuck.Refused == 1) {
                 line = string.Format(
                     CultureInfo.InvariantCulture,
