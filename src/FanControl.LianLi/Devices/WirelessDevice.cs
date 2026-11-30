@@ -106,6 +106,12 @@ internal sealed class WirelessDevice {
 
     /// <summary>The saved lighting effect to replay to the device, when there is one.</summary>
     public WirelessSavedEffect? Effect { get; set; }
+#if ENABLE_LIGHTING
+    /// <summary>The receiver's unmodified report for management while the control record keeps the locked identity.</summary>
+    internal WirelessDeviceRecord? ObservedWhileLocked { get; set; }
+    internal long LightingProfileRevision { get; set; }
+    internal bool LightingPreview { get; set; }
+#endif
 
     /// <summary>The frame interval a Strimer's effect was last re-timed to (<c>MasterDevice.SyncStrimmer_22</c>), which L-Connect keeps on the effect.</summary>
     public double? RetimedInterval { get; set; }
@@ -304,6 +310,14 @@ internal sealed class WirelessDevice {
     /// naming it: remember its receiver slot and start its targets from the PWMs it reports.
     /// </summary>
     public void TakeAsBound() => TakeAsBound(Record.ReceiverType, Record.Pwm);
+
+#if ENABLE_LIGHTING
+    /// <summary>A partially acknowledged manual pair must not trigger a host refresh before its route converges.</summary>
+    internal WirelessBinding? UnconfirmedPair { get; set; }
+
+    /// <summary>Release the remembered slot only after the receiver has reported a user-requested unpair.</summary>
+    internal void ClearConfirmedBinding() => IsBound = false;
+#endif
 
     /// <summary>
     /// Take the device as bound on <paramref name="targetReceiverType"/> with targets

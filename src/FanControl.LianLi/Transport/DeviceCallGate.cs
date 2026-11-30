@@ -80,6 +80,17 @@ internal sealed class DeviceCallGate {
         }
     }
 
+    /// <summary>Release the hardware lease only after any abandoned native calls have returned.</summary>
+    internal void WhenSettled(string device, Action release) {
+        lock (_lock) {
+            if (_stuck.TryGetValue(device, out StuckDevice? stuck)) {
+                stuck.Settled += release;
+                return;
+            }
+        }
+        release();
+    }
+
     /// <summary>
     /// A gate over this process's stuck calls. FanControl makes a new plugin object, and so a new
     /// enumerator, on every refresh, while a call it gave up on stays stuck on its thread; so what is
@@ -191,15 +202,14 @@ internal sealed class DeviceCallGate {
             // The oldest call still out is the one named: it is the one the device has been wedged
             // behind longest, and any later ones are stuck behind the same thing.
             PendingCall earliest = stuck.Calls[0];
-            long ago = _clock.NowMilliseconds - earliest.AbandonedAt;
             stuck.Refused++;
             refusal = new IOException(string.Format(
                 CultureInfo.InvariantCulture,
-                "{0} not started: the earlier {1}, given up on {2} ms ago, has not returned.",
+                "{0} not started: the earlier {1} has not returned.",
                 operation,
-                earliest.Operation,
-                ago));
+                earliest.Operation));
             if (stuck.Refused == 1) {
+                long ago = _clock.NowMilliseconds - earliest.AbandonedAt;
                 line = string.Format(
                     CultureInfo.InvariantCulture,
                     "  {0} refused: the earlier {1}, given up on {2} ms ago, has not returned; every call to {3} fails fast until it does (logged once until then)",
@@ -245,6 +255,7 @@ internal sealed class DeviceCallGate {
     // lock and writes to the log, neither of which throws.
     private void Returned(string device, PendingCall pending) {
         string? line = null;
+        Action? settled = null;
         lock (_lock) {
             pending.Returned = true;
             if (!_stuck.TryGetValue(device, out StuckDevice? stuck) || !stuck.Calls.Remove(pending)) {
@@ -253,6 +264,7 @@ internal sealed class DeviceCallGate {
 
             if (stuck.Calls.Count == 0) {
                 _stuck.Remove(device);
+                settled = stuck.Settled;
                 if (stuck.Refused > 0) {
                     line = string.Format(
                         CultureInfo.InvariantCulture,
@@ -268,6 +280,7 @@ internal sealed class DeviceCallGate {
         if (line != null) {
             _log.Write(line);
         }
+        settled?.Invoke();
     }
 
     // One bounded call's fate, shared between the caller that may register it as abandoned and the
@@ -290,5 +303,7 @@ internal sealed class DeviceCallGate {
         public List<PendingCall> Calls { get; } = new List<PendingCall>();
 
         public int Refused { get; set; }
+
+        internal Action? Settled { get; set; }
     }
 }

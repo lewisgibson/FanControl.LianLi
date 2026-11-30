@@ -40,9 +40,9 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     private int _target = -1;                  // commanded duty %, -1 = unassigned
     private int _lastWritten = -2;             // last duty written
     private DateTime _lastWriteUtc = DateTime.MinValue;
-    private float? _rpm;                       // last measured RPM, null until one is read
+    private WiredReading _rpm;
     private bool _rpmImplausible;              // last read rejected as garbage
-    private float? _temperature;               // last measured liquid temperature, null until read
+    private WiredReading _temperature;
 
     // Whether the last status reply said the pump follows the motherboard's PWM header, or null
     // before the first. Worker-thread only: it decides the once-per-onset re-assert and its log line.
@@ -125,14 +125,14 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// <summary>Read the last measured pump RPM, or null until one is read.</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _rpm;
+            return _rpm.Read(_clock.UtcNow);
         }
     }
 
     /// <inheritdoc />
     public float? GetTemperature(int index) {
         lock (_lock) {
-            return _temperature;
+            return _temperature.Read(_clock.UtcNow);
         }
     }
 
@@ -191,8 +191,8 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// <inheritdoc />
     public void ForgetReadings() {
         lock (_lock) {
-            _rpm = null;
-            _temperature = null;
+            _rpm = default;
+            _temperature = default;
         }
     }
 
@@ -205,15 +205,17 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     public void PollRpm() {
         byte[] statusReply = Exchange(HydroShiftCurveProtocol.EncodeStatusRequest());
         byte[] speedReply = Exchange(HydroShiftCurveProtocol.EncodePumpSpeedRequest());
-        HydroShiftCurveStatus? status = HydroShiftCurveProtocol.DecodeStatus(statusReply);
-        int? rpm = HydroShiftCurveProtocol.DecodePumpSpeed(speedReply);
+        HydroShiftCurveStatus? status = statusReply.Length >= HydroShiftCurveProtocol.MinimumTelemetryLength
+            ? HydroShiftCurveProtocol.DecodeStatus(statusReply) : null;
+        int? rpm = speedReply.Length >= HydroShiftCurveProtocol.MinimumTelemetryLength
+            ? HydroShiftCurveProtocol.DecodePumpSpeed(speedReply) : null;
         RecordEcho("status", statusReply, status.HasValue, ref _statusForeign);
         RecordEcho("tachometer", speedReply, rpm.HasValue, ref _speedForeign);
 
         string? transition = null;
         lock (_lock) {
             if (status.HasValue) {
-                _temperature = status.Value.LiquidTemperature;
+                _temperature = new WiredReading(status.Value.LiquidTemperature, _clock.UtcNow);
             }
 
             if (rpm.HasValue) {
@@ -282,6 +284,11 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         }
 
         foreign = true;
+        if (reply.Length < HydroShiftCurveProtocol.MinimumTelemetryLength) {
+            _log.Write(string.Format(CultureInfo.InvariantCulture, "H{0}: incomplete {1} reply ({2} bytes); ignored", _index, what, reply.Length));
+            return;
+        }
+
         _log.Write(string.Format(
             CultureInfo.InvariantCulture,
             "H{0}: the {1} reply echoes another command (byte 0 = 0x{2:X2}); ignored, keeping the last reading (logged once until it echoes its own)",
@@ -350,7 +357,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     // value on a garbage read, and return the onset/recovery transition to log once, or null.
     private string? UpdateRpm(int rpm) {
         if (ChannelReadDecision.IsPlausible(rpm)) {
-            _rpm = rpm;
+            _rpm = new WiredReading(rpm, _clock.UtcNow);
             if (!_rpmImplausible) {
                 return null;
             }
@@ -365,6 +372,6 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
 
         _rpmImplausible = true;
         return string.Format(
-            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm));
+            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm.Read(_clock.UtcNow)));
     }
 }

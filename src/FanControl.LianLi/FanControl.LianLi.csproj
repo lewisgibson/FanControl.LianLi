@@ -32,4 +32,10 @@
     <InternalsVisibleTo Include="FanControl.LianLi.Tests" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(EnableLighting)' == 'true'">
+    <EmbeddedResource Include="Plugin\LightingEditor.xaml" LogicalName="FanControl.LianLi.LightingEditor.xaml" />
+    <EmbeddedResource Include="..\..\LICENSE" LogicalName="FanControl.LianLi.LICENSE" />
+    <EmbeddedResource Include="..\..\THIRD-PARTY-NOTICES.md" LogicalName="FanControl.LianLi.THIRD-PARTY-NOTICES.md" />
+  </ItemGroup>
+
 </Project>

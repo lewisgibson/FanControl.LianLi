@@ -25,7 +25,11 @@ internal sealed class ControlSensor : IPluginControlSensor2 {
     private readonly string? _chain;
     private float? _commanded;
 
-    public ControlSensor(IFanDevice controller, int channel, Action changed, WirelessProcessState chains, string? pairedFanSensorId) {
+    public ControlSensor(IFanDevice controller, int channel, Action changed, WirelessProcessState chains, string? pairedFanSensorId
+#if ENABLE_LIGHTING
+        , string? displayName = null
+#endif
+        ) {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _channel = channel;
         _changed = changed ?? throw new ArgumentNullException(nameof(changed));
@@ -33,6 +37,9 @@ internal sealed class ControlSensor : IPluginControlSensor2 {
         ChannelDescriptor descriptor = controller.Describe(channel);
         Id = descriptor.ControlId;
         Name = descriptor.ControlName;
+#if ENABLE_LIGHTING
+        Name = displayName ?? Name;
+#endif
         _chain = WirelessSensorIds.TryChainAddress(Id);
         PairedFanSensorId = pairedFanSensorId;
     }

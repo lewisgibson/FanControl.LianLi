@@ -38,7 +38,7 @@ internal sealed class FanController : IFanDevice {
     {
         DateTime.MinValue, DateTime.MinValue, DateTime.MinValue, DateTime.MinValue,
     };
-    private readonly float?[] _rpm = new float?[4];              // last measured RPM, null until one is read
+    private readonly WiredReading[] _rpm = new WiredReading[Channels];
     private readonly bool[] _rpmImplausible = { false, false, false, false }; // last read rejected as garbage
 
     // Which channels have a fan attached. Defaults to all-shown; DetectPopulation() narrows it once
@@ -183,7 +183,7 @@ internal sealed class FanController : IFanDevice {
     /// <summary>Read the last measured RPM for a channel, or null until one is read.</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _rpm[channel];
+            return _rpm[channel].Read(_clock.UtcNow);
         }
     }
 
@@ -234,7 +234,7 @@ internal sealed class FanController : IFanDevice {
     public void ForgetReadings() {
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _rpm[ch] = null;
+                _rpm[ch] = default;
             }
         }
     }
@@ -250,7 +250,7 @@ internal sealed class FanController : IFanDevice {
             for (int ch = 0; ch < Channels; ch++) {
                 float rpm = _protocol.DecodeRpm(buffer, ch);
                 if (ChannelReadDecision.IsPlausible(rpm)) {
-                    _rpm[ch] = rpm;
+                    _rpm[ch] = new WiredReading(rpm, _clock.UtcNow);
                     if (_rpmImplausible[ch]) {
                         _rpmImplausible[ch] = false;
                         (transitions ??= new List<string>()).Add(string.Format(
@@ -261,7 +261,7 @@ internal sealed class FanController : IFanDevice {
                     // log the onset once, so a persistent garbage read is visible without spamming.
                     _rpmImplausible[ch] = true;
                     (transitions ??= new List<string>()).Add(string.Format(
-                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch])));
+                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch].Read(_clock.UtcNow))));
                 }
             }
         }

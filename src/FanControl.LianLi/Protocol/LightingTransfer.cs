@@ -9,11 +9,9 @@ namespace FanControl.LianLi.Protocol;
 /// output report (colour data). Produced by <see cref="SlInfinityLightingEncoder"/> and
 /// written verbatim by the replay; the bytes include the leading report id (0xE0).
 /// </summary>
-internal readonly struct LightingTransfer
-{
+internal readonly struct LightingTransfer {
     /// <summary>Create a transfer of the given kind carrying <paramref name="report"/>.</summary>
-    public LightingTransfer(bool isFeature, byte[] report)
-    {
+    public LightingTransfer(bool isFeature, byte[] report) {
         IsFeature = isFeature;
         Report = report ?? throw new ArgumentNullException(nameof(report));
     }

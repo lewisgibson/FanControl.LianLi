@@ -47,6 +47,17 @@ internal sealed class WirelessProcessState {
     private WirelessSaveSchedule? _saves;
     private int _transmitterLifetime;
 
+#if ENABLE_LIGHTING
+    private WirelessBinding? _pendingBinding;
+
+    // Several local receivers can hear the same unpaired device. Only one radio may claim it at a time.
+    internal bool TryBeginBinding(WirelessBinding request)
+        => System.Threading.Interlocked.CompareExchange(ref _pendingBinding, request, null) is null;
+
+    internal void EndBinding(WirelessBinding request)
+        => _ = System.Threading.Interlocked.CompareExchange(ref _pendingBinding, null, request);
+#endif
+
     /// <summary>The channel last driven on, whichever master it was, or null before any; the first query uses it.</summary>
     public int? Last {
         get {

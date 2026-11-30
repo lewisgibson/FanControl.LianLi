@@ -3,15 +3,15 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Threading;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using FanControl.LianLi.Devices;
-using FanControl.LianLi.Transport;
 using FanControl.LianLi.Plugin;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Plugin;
@@ -19,8 +19,7 @@ namespace FanControl.LianLi.Tests.Plugin;
 // End-to-end coverage of the Lighting build's host wiring: reading L-Connect's config from a
 // fixture directory, matching it to a located controller by instance token, the family gate,
 // the encode+apply path, and the guarantee that a lighting fault never drops fan control.
-public sealed class LianLiPluginLightingTests : IDisposable
-{
+public sealed class LianLiPluginLightingTests : IDisposable {
     // A realistic SL-Infinity device path; the instance token (9c2f7a3) is what the saved
     // config is matched against.
     private const string DevicePath = @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
@@ -34,8 +33,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     // The wired controllers' saved looks live under L-Connect's device directory.
     private readonly string _configDir;
 
-    public LianLiPluginLightingTests()
-    {
+    public LianLiPluginLightingTests() {
         _configDir = _lConnect.Locations.DeviceDirectory;
         Directory.CreateDirectory(_configDir);
     }
@@ -43,8 +41,64 @@ public sealed class LianLiPluginLightingTests : IDisposable
     public void Dispose() => _lConnect.Dispose();
 
     [Fact]
-    public void Initialize_AppliesSavedLook_ToMatchingSlInfinityController()
-    {
+    public void SavedLooksFromDifferentDevicesWithTheSameTokenCannotBeMerged() {
+        WriteSavedLook();
+        string other = Path.Combine(_configDir, "other");
+        Directory.CreateDirectory(other);
+        WriteGzip(other, "port0", SettingFor(DevicePath.Replace("pid_a102", "pid_a101", StringComparison.Ordinal),
+            "LightingPort0", "{\"Port\":0,\"Mode\":26,\"Colors\":[{\"G\":255}]}"));
+        Assert.Equal(2, LConnectConfigurationReader.Read(_configDir).Count);
+        var log = new FakeLogger();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        using var plugin = NewPlugin(enumerator, log);
+        plugin.Initialize();
+        Assert.Contains(log.Messages, m => m.Contains("multiple saved looks", StringComparison.Ordinal));
+        var sensors = new FakeSensorsContainer();
+        plugin.Load(sensors);
+        Assert.Equal(4, sensors.ControlSensors.Count);
+    }
+
+    [Fact]
+    public void PrefixAndInterfaceGuidMatchesCannotAddressAWiredController() {
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        string folder = Path.Combine(_configDir, "controller");
+        Directory.CreateDirectory(folder);
+        foreach (string token in new[] { "9c2f7", "4d1e55b2" }) {
+            WriteGzip(folder, token, SettingFor(DevicePath.Replace("9c2f7a3", token, StringComparison.Ordinal),
+                "LightingPort0", "{\"Port\":0,\"Mode\":26,\"Colors\":[{\"R\":255}]}"));
+        }
+        using var plugin = NewPlugin(enumerator);
+        plugin.Initialize();
+        plugin.Close();
+        var expected = SlInfinityLightingEncoder.Encode(new[] { new LightingPortState(0, 26, 0, 0, 0,
+            new[] { new RgbColor(255, 0, 0) }) }, null);
+        Assert.DoesNotContain(Assert.Single(enumerator.Opened).Transfers, item => item.Value.SequenceEqual(expected[0].Report));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWiredControllerStillGetsItsSavedLookBesideANativeWirelessInventory(bool import) {
+        WriteSavedLook();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        string directory = _lConnect.Locations.DataDirectory;
+        File.WriteAllText(Path.Combine(directory, NativeWirelessConfiguration.InventoryName), Devices.NativeWirelessConfigurationTests.Inventory());
+        if (import) {
+            Assert.Equal(1, new LightingEditorStore(directory).ImportWiredLooks(_lConnect.Locations));
+            Directory.Delete(_configDir, recursive: true);
+        }
+        var clock = new FakeClock();
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), new FakeLogger(),
+            _lConnect.Locations, new PluginRuntime(clock, new FakeRememberedControllerStore()), CopyGuardFixture.Alone(), directory);
+        plugin.Initialize();
+        plugin.Close();
+        var expected = SlInfinityLightingEncoder.Encode(new[] { new LightingPortState(0, 26, 0, 0, 0,
+            new[] { new RgbColor(255, 0, 0) }) }, new[] { 4, 4, 4, 4 });
+        Assert.Equal(expected.Select(frame => frame.Report), Assert.Single(enumerator.Opened).Transfers.Take(expected.Count).Select(frame => frame.Value));
+    }
+
+    [Fact]
+    public void Initialize_AppliesSavedLook_ToMatchingSlInfinityController() {
         WriteSavedLook();
         var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
         using LianLiPlugin plugin = NewPlugin(enumerator);
@@ -60,16 +114,14 @@ public sealed class LianLiPluginLightingTests : IDisposable
         FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
         // Lighting is applied before fan setup, so the look is the prefix of the transfer log.
         Assert.True(transport.Transfers.Count >= expected.Count);
-        for (int i = 0; i < expected.Count; i++)
-        {
+        for (int i = 0; i < expected.Count; i++) {
             Assert.Equal(expected[i].IsFeature, transport.Transfers[i].Key);
             Assert.Equal(expected[i].Report, transport.Transfers[i].Value);
         }
     }
 
     [Fact]
-    public void Reconnect_ReappliesSavedLook_OnTheNextTick()
-    {
+    public void Reconnect_ReappliesSavedLook_OnTheNextTick() {
         WriteSavedLook();
         var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
         using LianLiPlugin plugin = NewPlugin(enumerator);
@@ -85,8 +137,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
             new[] { new LightingPortState(0, 26, 0, 0, 0, new[] { new RgbColor(255, 0, 0) }) },
             new[] { 4, 4, 4, 4 });
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline && IndexOfSequence(transport, expected) < 0)
-        {
+        while (DateTime.UtcNow < deadline && IndexOfSequence(transport, expected) < 0) {
             plugin.Update();
             Thread.Sleep(20);
         }
@@ -103,8 +154,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     // would be refused, and the look then lost - and the saved look, the manual-mode assert and
     // the duty reach the reopened handle once it is back.
     [Fact]
-    public void Reconnect_OverTheRealTransport_ReappliesSavedLook_OnceTheDeviceIsBack()
-    {
+    public void Reconnect_OverTheRealTransport_ReappliesSavedLook_OnceTheDeviceIsBack() {
         WriteSavedLook();
         var hid = new FakeHidApi();
         var logger = new FakeLogger();
@@ -123,15 +173,11 @@ public sealed class LianLiPluginLightingTests : IDisposable
         int reads = 0;
         int featuresAtReopen = -1;
         int writesAtReopen = -1;
-        hid.OnCall = call =>
-        {
-            if (call.StartsWith("HidD_GetInputReport", StringComparison.Ordinal) && ++reads == 9)
-            {
+        hid.OnCall = call => {
+            if (call.StartsWith("HidD_GetInputReport", StringComparison.Ordinal) && ++reads == 9) {
                 hid.TransferResults.Enqueue(1167);
                 hid.StreamOpenErrors.Enqueue(2);
-            }
-            else if (call.StartsWith("OpenStreamHandle", StringComparison.Ordinal) && reads >= 9 && hid.StreamOpenErrors.Count == 0 && featuresAtReopen < 0)
-            {
+            } else if (call.StartsWith("OpenStreamHandle", StringComparison.Ordinal) && reads >= 9 && hid.StreamOpenErrors.Count == 0 && featuresAtReopen < 0) {
                 featuresAtReopen = hid.Features.Count;
                 writesAtReopen = hid.Written.Count;
             }
@@ -154,14 +200,10 @@ public sealed class LianLiPluginLightingTests : IDisposable
         int feature = hid.Features.FindIndex(featuresAtReopen, f => f[0] == 0xE0 && f[1] == 0x10 && f[2] == 0x60);
         int write = writesAtReopen;
         Assert.True(feature >= 0, "no look after the reopen");
-        foreach (LightingTransfer transfer in expected)
-        {
-            if (transfer.IsFeature)
-            {
+        foreach (LightingTransfer transfer in expected) {
+            if (transfer.IsFeature) {
                 Assert.Equal(transfer.Report, hid.Features[feature++].Take(transfer.Report.Length));
-            }
-            else
-            {
+            } else {
                 Assert.Equal(transfer.Report, hid.Written[write++]);
             }
         }
@@ -171,13 +213,11 @@ public sealed class LianLiPluginLightingTests : IDisposable
 
     // An enumerator handing out a transport opened by the test, so the plugin drives a controller
     // over the real HID transport.
-    private sealed class OpenedEnumerator : IDeviceEnumerator
-    {
+    private sealed class OpenedEnumerator : IDeviceEnumerator {
         private readonly LocatedDevice _device;
         private readonly IDeviceTransport _transport;
 
-        public OpenedEnumerator(LocatedDevice device, IDeviceTransport transport)
-        {
+        public OpenedEnumerator(LocatedDevice device, IDeviceTransport transport) {
             _device = device;
             _transport = transport;
         }
@@ -187,20 +227,16 @@ public sealed class LianLiPluginLightingTests : IDisposable
         public IDeviceTransport Open(LocatedDevice info) => _transport;
     }
 
-    private static int IndexOfSequence(FakeDeviceTransport transport, IReadOnlyList<LightingTransfer> expected)
-    {
+    private static int IndexOfSequence(FakeDeviceTransport transport, IReadOnlyList<LightingTransfer> expected) {
         KeyValuePair<bool, byte[]>[] transfers = transport.SnapshotTransfers();
-        for (int start = 0; start + expected.Count <= transfers.Length; start++)
-        {
+        for (int start = 0; start + expected.Count <= transfers.Length; start++) {
             bool match = true;
-            for (int i = 0; i < expected.Count && match; i++)
-            {
+            for (int i = 0; i < expected.Count && match; i++) {
                 match = transfers[start + i].Key == expected[i].IsFeature
                     && expected[i].Report.AsSpan().SequenceEqual(transfers[start + i].Value);
             }
 
-            if (match)
-            {
+            if (match) {
                 return start;
             }
         }
@@ -209,8 +245,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_SkipsLighting_ForUnsupportedFamily()
-    {
+    public void Initialize_SkipsLighting_ForUnsupportedFamily() {
         WriteSavedLook();
         // A legacy Uni Hub (0x7750) matches the saved look by token but has no verified lighting
         // protocol, so it hits the "family not supported" branch and is left untouched.
@@ -232,8 +267,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_DrivesNoLighting_WhenNoSavedLookMatches()
-    {
+    public void Initialize_DrivesNoLighting_WhenNoSavedLookMatches() {
         // Config directory is empty: nothing to apply.
         var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
         using LianLiPlugin plugin = NewPlugin(enumerator);
@@ -247,8 +281,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_LightingWriteFault_DisablesLightingButKeepsFanControl()
-    {
+    public void Initialize_LightingWriteFault_DisablesLightingButKeepsFanControl() {
         WriteSavedLook();
         // The device rejects the lighting output write (the colour report), but feature reports - the
         // fan-control path and the lighting effect - still work, so fan control must be unaffected.
@@ -265,8 +298,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_AppliesStrimerLook_ToMatchingStrimerPlus()
-    {
+    public void Initialize_AppliesStrimerLook_ToMatchingStrimerPlus() {
         WriteStrimerLook();
         var enumerator = new FakeEnumerator(Device(0xA200, StrimerPath));
         using LianLiPlugin plugin = NewPlugin(enumerator);
@@ -280,8 +312,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
             new[] { new LightingPortState(0, 1, 0, 0, 0, new[] { new RgbColor(255, 0, 0) }) });
 
         Assert.Equal(expected.Count, transport.Transfers.Count);
-        for (int i = 0; i < expected.Count; i++)
-        {
+        for (int i = 0; i < expected.Count; i++) {
             Assert.Equal(expected[i].IsFeature, transport.Transfers[i].Key);
             Assert.Equal(expected[i].Report, transport.Transfers[i].Value);
         }
@@ -315,8 +346,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     [InlineData(0xA103, "SlV2")]
     [InlineData(0xA105, "SlV2")]
     [InlineData(0xA104, "AlV2")]
-    public void Initialize_AppliesSavedLook_WithTheControllersOwnFamilyEncoder(int productId, string family)
-    {
+    public void Initialize_AppliesSavedLook_WithTheControllersOwnFamilyEncoder(int productId, string family) {
         WriteSavedLook();
         var enumerator = new FakeEnumerator(Device(productId, DevicePath));
         using LianLiPlugin plugin = NewPlugin(enumerator);
@@ -324,8 +354,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
         plugin.Initialize();
         plugin.Close();
 
-        UniFanLightingProfile profile = family switch
-        {
+        UniFanLightingProfile profile = family switch {
             "Sl" => UniFanLightingProfiles.Sl,
             "Al" => UniFanLightingProfiles.Al,
             "SlV2" => UniFanLightingProfiles.SlV2,
@@ -339,8 +368,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_ReplaysAPerFanTlLook()
-    {
+    public void Initialize_ReplaysAPerFanTlLook() {
         string folder = Path.Combine(_configDir, "tl");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "lighting", SettingFor(TlPath, "Lighting",
@@ -356,8 +384,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_SkipsATlLookWithNoPerFanEntries()
-    {
+    public void Initialize_SkipsATlLookWithNoPerFanEntries() {
         WriteSavedLook(); // ports only: nothing a TL hub can address per fan
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7372, TlPath, null)) { ConfigureTransport = SeedTlHandshake };
@@ -373,18 +400,15 @@ public sealed class LianLiPluginLightingTests : IDisposable
     [InlineData(true, true, "lighting applied for 9c2f7a3")]
     [InlineData(true, false, "lighting skipped for 9c2f7a3: incomplete Galahad look saved")]
     [InlineData(false, true, "lighting skipped for 9c2f7a3: incomplete Galahad look saved")]
-    public void Initialize_ReplaysAGalahadLookOnlyWhenBothHalvesAreSaved(bool withFan, bool withPump, string expected)
-    {
+    public void Initialize_ReplaysAGalahadLookOnlyWhenBothHalvesAreSaved(bool withFan, bool withPump, string expected) {
         string folder = Path.Combine(_configDir, "galahad");
         Directory.CreateDirectory(folder);
-        if (withFan)
-        {
+        if (withFan) {
             WriteGzip(folder, "fan", SettingFor(GalahadPath, "FanLEDLighting",
                 "{\"Mode\":3,\"Brightness\":2,\"Speed\":4,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}],\"Direction\":1}"));
         }
 
-        if (withPump)
-        {
+        if (withPump) {
             WriteGzip(folder, "pump", SettingFor(GalahadPath, "PumpLEDLighting",
                 "[{\"Scope\":2,\"Mode\":2001,\"Brightness\":2,\"Speed\":3,\"Colors\":[{\"R\":0,\"G\":0,\"B\":255}],\"Direction\":5}]"));
         }
@@ -402,8 +426,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     [Theory]
     [InlineData(0x7391)]
     [InlineData(0x7395)]
-    public void Initialize_ReplaysAVisionFanLightAndStaticScreenRing(int productId)
-    {
+    public void Initialize_ReplaysAVisionFanLightAndStaticScreenRing(int productId) {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
@@ -426,8 +449,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_LeavesAVisionScreenRingThatFollowsASensor_AndStillWritesItsFanLight()
-    {
+    public void Initialize_LeavesAVisionScreenRingThatFollowsASensor_AndStillWritesItsFanLight() {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
@@ -447,8 +469,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_ReplaysAVisionFanLightAlone_WhenNoScreenRingWasSaved()
-    {
+    public void Initialize_ReplaysAVisionFanLightAlone_WhenNoScreenRingWasSaved() {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
@@ -466,8 +487,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_ReplaysAVisionScreenRingAlone_WhenNoFanLightWasSaved()
-    {
+    public void Initialize_ReplaysAVisionScreenRingAlone_WhenNoFanLightWasSaved() {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "screen", SettingFor(VisionPath, "ScreenLEDLighting", VisionStaticScreenJson));
@@ -485,8 +505,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_SkipsAVisionWhoseOnlySavedLookIsADynamicScreenRing()
-    {
+    public void Initialize_SkipsAVisionWhoseOnlySavedLookIsADynamicScreenRing() {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "screen", SettingFor(VisionPath, "ScreenLEDLighting", VisionDynamicScreenJson));
@@ -505,8 +524,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     [InlineData(0x7398)]
     [InlineData(0x7399)]
     [InlineData(0x739A)]
-    public void Initialize_ReplaysAHydroShiftLcdFanLight(int productId)
-    {
+    public void Initialize_ReplaysAHydroShiftLcdFanLight(int productId) {
         string folder = Path.Combine(_configDir, "hydroshift");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "fan", SettingFor(HydroShiftPath, "FanLEDLighting",
@@ -527,8 +545,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_SkipsAHydroShiftLcdWithNoFanLookSaved()
-    {
+    public void Initialize_SkipsAHydroShiftLcdWithNoFanLookSaved() {
         string folder = Path.Combine(_configDir, "hydroshift");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "screen", SettingFor(HydroShiftPath, "ScreenLEDLighting", VisionStaticScreenJson)); // not a HydroShift setting, but a look
@@ -544,8 +561,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_HandsTheSavedMergeOrderToTheEncoder()
-    {
+    public void Initialize_HandsTheSavedMergeOrderToTheEncoder() {
         WriteSavedLook();
         string folder = Path.Combine(_configDir, "controller");
         WriteGzip(folder, "order", Setting("MergeOrder", "[3,2,1,0]"));
@@ -562,8 +578,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     // SLInfinityController.ApplyAll applies a saved MergeOrder through setMergeOrder before the
     // merge sequence, so a Runway merge with a saved order gets that order, not the default.
     [Fact]
-    public void Initialize_RestoresTheSavedGroupOrder_InMergeMode()
-    {
+    public void Initialize_RestoresTheSavedGroupOrder_InMergeMode() {
         string folder = Path.Combine(_configDir, "controller");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "port", Setting("LightingPort0", "{\"Port\":0,\"Mode\":107}"));
@@ -581,8 +596,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_MotherboardArgbSync_HandsAUniControllerToTheMotherboardInsteadOfItsLook()
-    {
+    public void Initialize_MotherboardArgbSync_HandsAUniControllerToTheMotherboardInsteadOfItsLook() {
         WriteSavedLook();
         WriteMotherboardArgbSync("controller", DevicePath);
         var logger = new FakeLogger();
@@ -604,8 +618,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_MotherboardArgbSync_WritesATlHubNoLighting()
-    {
+    public void Initialize_MotherboardArgbSync_WritesATlHubNoLighting() {
         string folder = Path.Combine(_configDir, "tl");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "lighting", SettingFor(TlPath, "Lighting",
@@ -626,8 +639,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_MotherboardArgbSync_WritesAGalahadLookWithTheMotherboardAsItsSource()
-    {
+    public void Initialize_MotherboardArgbSync_WritesAGalahadLookWithTheMotherboardAsItsSource() {
         string folder = Path.Combine(_configDir, "galahad");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "fan", SettingFor(GalahadPath, "FanLEDLighting",
@@ -657,17 +669,14 @@ public sealed class LianLiPluginLightingTests : IDisposable
     [InlineData(false, false, "fan and pump")]
     [InlineData(true, false, "pump")]
     [InlineData(false, true, "fan")]
-    public void Initialize_MotherboardArgbSync_HandsAGalahadOverWithLConnectsDefaultForAnUnsavedHalf(bool withFan, bool withPump, string defaulted)
-    {
+    public void Initialize_MotherboardArgbSync_HandsAGalahadOverWithLConnectsDefaultForAnUnsavedHalf(bool withFan, bool withPump, string defaulted) {
         string folder = Path.Combine(_configDir, "galahad");
         Directory.CreateDirectory(folder);
-        if (withFan)
-        {
+        if (withFan) {
             WriteGzip(folder, "fan", SettingFor(GalahadPath, "FanLEDLighting", "{\"Mode\":3,\"Brightness\":2,\"Speed\":4,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}],\"Direction\":1}"));
         }
 
-        if (withPump)
-        {
+        if (withPump) {
             WriteGzip(folder, "pump", SettingFor(GalahadPath, "PumpLEDLighting", "[{\"Scope\":2,\"Mode\":2005,\"Brightness\":2,\"Speed\":3,\"Colors\":[],\"Direction\":5}]"));
         }
 
@@ -695,14 +704,12 @@ public sealed class LianLiPluginLightingTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void Initialize_ReplaysEverySavedGalahadPumpScope(bool motherboardArgbSync)
-    {
+    public void Initialize_ReplaysEverySavedGalahadPumpScope(bool motherboardArgbSync) {
         string folder = Path.Combine(_configDir, "galahad");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "fan", SettingFor(GalahadPath, "FanLEDLighting", "{}"));
         WriteGzip(folder, "pump", SettingFor(GalahadPath, "PumpLEDLighting", "[{\"Scope\":0,\"Mode\":1},{\"Scope\":1,\"Mode\":1}]"));
-        if (motherboardArgbSync)
-        {
+        if (motherboardArgbSync) {
             WriteMotherboardArgbSync("galahad", GalahadPath);
         }
 
@@ -720,8 +727,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_MotherboardArgbSync_HandsAStrimerToTheMotherboardInsteadOfItsLook()
-    {
+    public void Initialize_MotherboardArgbSync_HandsAStrimerToTheMotherboardInsteadOfItsLook() {
         WriteStrimerLook();
         WriteMotherboardArgbSync("strimer", StrimerPath);
         var enumerator = new FakeEnumerator(Device(0xA200, StrimerPath));
@@ -740,8 +746,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_ACorruptSavedLook_DisablesLightingButKeepsFanControl()
-    {
+    public void Initialize_ACorruptSavedLook_DisablesLightingButKeepsFanControl() {
         string folder = Path.Combine(_configDir, "controller");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "port0.0"), "not gzip");
@@ -758,12 +763,36 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_AStrimerThatThrowsOnClose_IsLogged()
-    {
+    public void RefreshesCoalesceWhileALightingOnlyInterfaceIsStillOpening() {
+        WriteStrimerLook();
+        using var firstOpen = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var enumerator = new FakeEnumerator(Device(0xA200, StrimerPath));
+        int opened = 0;
+        enumerator.ConfigureTransport = (_, _) => {
+            if (Interlocked.Increment(ref opened) == 1) {
+                firstOpen.Set();
+                release.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            }
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator);
+        plugin.Initialize();
+        try {
+            Assert.True(firstOpen.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            plugin.Initialize();
+            plugin.Initialize();
+        } finally {
+            release.Set();
+        }
+        Assert.True(SpinWait.SpinUntil(() => enumerator.Opened.Count >= 2 && enumerator.Opened.All(t => t.IsDisposed), TimeSpan.FromSeconds(5)));
+        Assert.Equal(2, Volatile.Read(ref opened));
+    }
+
+    [Fact]
+    public void Initialize_AStrimerThatThrowsOnClose_IsLogged() {
         WriteStrimerLook();
         var logger = new FakeLogger();
-        var enumerator = new FakeEnumerator(Device(0xA200, StrimerPath))
-        {
+        var enumerator = new FakeEnumerator(Device(0xA200, StrimerPath)) {
             ConfigureTransport = (info, transport) => transport.DisposeFault = new IOException("handle gone"),
         };
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -775,8 +804,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_AStrimerThatWillNotOpen_IsLoggedAndSkipped()
-    {
+    public void Initialize_AStrimerThatWillNotOpen_IsLoggedAndSkipped() {
         WriteStrimerLook();
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(Device(0xA200, StrimerPath)) { FailOpen = true };
@@ -803,8 +831,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
 
     // Write one controller's saved look (a StaticColor port and a fan quantity) as L-Connect
     // stores it: gzipped JSON setting files under a per-device folder.
-    private void WriteSavedLook()
-    {
+    private void WriteSavedLook() {
         string folder = Path.Combine(_configDir, "controller");
         Directory.CreateDirectory(folder);
         WriteGzip(
@@ -816,8 +843,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
 
     // Write a Strimer Plus saved look the way L-Connect stores it: a "Port0" setting holding a
     // StaticColor_Individual (mode 1) red look under a per-device folder, keyed to the Strimer path.
-    private void WriteStrimerLook()
-    {
+    private void WriteStrimerLook() {
         string folder = Path.Combine(_configDir, "strimer");
         Directory.CreateDirectory(folder);
         WriteGzip(
@@ -834,8 +860,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     // which the middle controller will not open, and a new runtime restored from the saved store,
     // and every reachable one gets its own look.
     [Fact]
-    public void ThreeSlInfinityControllers_KeepTheirIdsAndOwnSavedLooksAcrossRefreshAndRestart()
-    {
+    public void ThreeSlInfinityControllers_KeepTheirIdsAndOwnSavedLooksAcrossRefreshAndRestart() {
         var store = new FakeRememberedControllerStore();
         var clock = new FakeClock();
         var runtime = new PluginRuntime(clock, store);
@@ -843,8 +868,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
             0x0CF2, 0xA102,
             @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a" + i.ToString(CultureInfo.InvariantCulture) + @"&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
             null)).ToArray();
-        for (int i = 0; i < devices.Length; i++)
-        {
+        for (int i = 0; i < devices.Length; i++) {
             string folder = Path.Combine(_configDir, "controller" + i.ToString(CultureInfo.InvariantCulture));
             Directory.CreateDirectory(folder);
             string color = "{\"R\":" + (i + 1).ToString(CultureInfo.InvariantCulture) + ",\"G\":0,\"B\":0}";
@@ -853,15 +877,12 @@ public sealed class LianLiPluginLightingTests : IDisposable
         }
 
         string[]? original = null;
-        for (int scan = 0; scan < 3; scan++)
-        {
-            if (scan == 2)
-            {
+        for (int scan = 0; scan < 3; scan++) {
+            if (scan == 2) {
                 runtime = new PluginRuntime(clock, store);
             }
 
-            var enumerator = new FakeEnumerator(devices.Reverse().ToArray())
-            {
+            var enumerator = new FakeEnumerator(devices.Reverse().ToArray()) {
                 FailOpenWhen = device => scan == 1 && device.DevicePath == devices[1].DevicePath,
             };
             using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), new FakeLogger(), _lConnect.Locations, runtime, CopyGuardFixture.Alone());
@@ -873,26 +894,21 @@ public sealed class LianLiPluginLightingTests : IDisposable
             Assert.Equal(12, controls.Length);
             Assert.Equal(12, controls.Distinct(StringComparer.Ordinal).Count());
             Assert.Equal(12, fans.Length);
-            for (int i = 0; i < 3; i++)
-            {
-                for (int channel = 0; channel < 4; channel++)
-                {
+            for (int i = 0; i < 3; i++) {
+                for (int channel = 0; channel < 4; channel++) {
                     Assert.Contains($"LianLi/{i}/ch{channel}/ctl", controls);
                     Assert.Contains($"LianLi/{i}/ch{channel}/fan", fans);
                 }
             }
 
-            if (original != null)
-            {
+            if (original != null) {
                 Assert.Equal(original, controls);
             }
 
             original = controls;
             plugin.Close();
-            for (int i = 0; i < 3; i++)
-            {
-                if (scan == 1 && i == 1)
-                {
+            for (int i = 0; i < 3; i++) {
+                if (scan == 1 && i == 1) {
                     continue;
                 }
 
@@ -900,8 +916,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
                 var expected = SlInfinityLightingEncoder.Encode(
                     new[] { new LightingPortState(0, 26, 0, 0, 0, new[] { new RgbColor((byte)(i + 1), 0, 0) }) },
                     new[] { 4, 4, 4, 4 });
-                for (int write = 0; write < expected.Count; write++)
-                {
+                for (int write = 0; write < expected.Count; write++) {
                     Assert.Equal(expected[write].IsFeature, transport.Transfers[write].Key);
                     Assert.Equal(expected[write].Report, transport.Transfers[write].Value);
                 }
@@ -918,14 +933,12 @@ public sealed class LianLiPluginLightingTests : IDisposable
     // the effect report, the frame, and the merge-order report last, after the look and its frame
     // as L-Connect's Init and ResumeSuspend send it (setFanQuantity, then setMergeOrder).
     [Fact]
-    public void ThreeSlInfinityControllers_WithLotteryInnerSaved_ReceiveTheseBytesInThisOrder()
-    {
+    public void ThreeSlInfinityControllers_WithLotteryInnerSaved_ReceiveTheseBytesInThisOrder() {
         LocatedDevice[] devices = Enumerable.Range(0, 3).Select(i => new LocatedDevice(
             0x0CF2, 0xA102,
             @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7b" + i.ToString(CultureInfo.InvariantCulture) + @"&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
             null)).ToArray();
-        for (int i = 0; i < 3; i++)
-        {
+        for (int i = 0; i < 3; i++) {
             string folder = Path.Combine(_configDir, "lottery" + i.ToString(CultureInfo.InvariantCulture));
             Directory.CreateDirectory(folder);
             WriteGzip(folder, "look", SettingFor(devices[i].DevicePath, "LightingPort0",
@@ -943,12 +956,10 @@ public sealed class LianLiPluginLightingTests : IDisposable
 
         Assert.Equal(12, sensors.ControlSensors.Count);
         Assert.Equal(12, sensors.FanSensors.Count);
-        for (int i = 0; i < 3; i++)
-        {
+        for (int i = 0; i < 3; i++) {
             List<KeyValuePair<bool, byte[]>> transfers = enumerator.TransportFor(devices[i].DevicePath).Transfers;
             Assert.Single(transfers, t => t.Value.Length == 8 && t.Value[2] == 0x63); // the lighting comes first; the fan setup follows it
-            for (int group = 0; group < 4; group++)
-            {
+            for (int group = 0; group < 4; group++) {
                 Assert.True(transfers[group].Key);
                 Assert.Equal(new byte[] { 0xE0, 0x10, 0x60, (byte)(group + 1), 4, 0, 0 }, transfers[group].Value);
             }
@@ -956,8 +967,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
             var colors = new byte[353];
             colors[0] = 0xE0;
             colors[1] = 0x30;
-            for (int fan = 0; fan < 4; fan++)
-            {
+            for (int fan = 0; fan < 4; fan++) {
                 colors[2 + (fan * 12)] = (byte)(i + 1);
                 colors[3 + (fan * 12)] = 9;
                 colors[4 + (fan * 12)] = 7;
@@ -975,8 +985,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     // Write L-Connect's per-controller "sync to motherboard" switch, on, beside a look.
-    private void WriteMotherboardArgbSync(string folderName, string devicePath)
-    {
+    private void WriteMotherboardArgbSync(string folderName, string devicePath) {
         string folder = Path.Combine(_configDir, folderName);
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "sync", SettingFor(devicePath, "MotherboardARGBSync", "true"));
@@ -987,8 +996,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     private static string SettingFor(string devicePath, string type, string dataJson)
         => "{\"DeviceID\":\"" + devicePath.Replace("\\", "\\\\") + "\",\"Type\":\"" + type + "\",\"Data\":" + dataJson + "}";
 
-    private static void WriteGzip(string folder, string name, string json)
-    {
+    private static void WriteGzip(string folder, string name, string json) {
         using FileStream file = File.Create(Path.Combine(folder, name + ".0"));
         using var gzip = new GZipStream(file, CompressionMode.Compress);
         byte[] bytes = Encoding.UTF8.GetBytes(json);

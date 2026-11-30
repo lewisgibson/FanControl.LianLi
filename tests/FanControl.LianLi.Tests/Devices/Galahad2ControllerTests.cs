@@ -382,6 +382,22 @@ public class Galahad2ControllerTests {
     }
 
     [Fact]
+    public void CorruptPumpReadingsDoNotConcealACurrentFanOrAnActualStoppedPump() {
+        var (controller, transport, clock) = NewController();
+        transport.ReadReplies.Enqueue(HandshakeReply(1500, 2800));
+        controller.PollRpm();
+        clock.Advance(TimeSpan.FromSeconds(30));
+        transport.ReadReplies.Enqueue(HandshakeReply(1400, 50000));
+        controller.PollRpm();
+        Assert.Equal(1400f, controller.GetRpm(FanChannel));
+        Assert.Null(controller.GetRpm(PumpChannel));
+
+        transport.ReadReplies.Enqueue(HandshakeReply(1400, 0));
+        controller.PollRpm();
+        Assert.Equal(0f, controller.GetRpm(PumpChannel));
+    }
+
+    [Fact]
     public void Describe_NamesFanAndPumpDistinctly() {
         var (controller, _, _) = NewController();
 
@@ -493,6 +509,23 @@ public class Galahad2ControllerTests {
 
         Assert.Null(controller.GetTemperature(0));
         Assert.Equal(1440f, controller.GetRpm(FanChannel));
+    }
+
+    [Fact]
+    public void AnLcdCooler_ExpiresCoolantAfterMissingReplies_AndPublishesTheNextReading() {
+        var clock = new FakeClock();
+        var transport = new FakeDeviceTransport();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2910, 1, 21, 6));
+        controller.PollRpm();
+        clock.Advance(TimeSpan.FromSeconds(29));
+        controller.PollRpm();
+        Assert.Equal(21.6f, controller.GetTemperature(0));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(controller.GetTemperature(0));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2910, 1, 22, 5));
+        controller.PollRpm();
+        Assert.Equal(22.5f, controller.GetTemperature(0));
     }
 
     // A handshake that goes unanswered leaves the coolant as it was, as it does the RPM; forgetting

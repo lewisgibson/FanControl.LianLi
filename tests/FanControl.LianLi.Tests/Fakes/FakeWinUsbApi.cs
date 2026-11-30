@@ -59,7 +59,7 @@ internal sealed class FakeWinUsbApi : IWinUsbApi {
 
     public Action<string>? OnCall { get; set; }
 
-    public SafeHandle? OpenDevice(string devicePath, out int error) {
+    public SafeHandle? OpenDevice(string devicePath, bool exclusive, out int error) {
         Record("OpenDevice " + devicePath);
         if (OpenDeviceErrors.Count > 0) {
             error = OpenDeviceErrors.Dequeue();

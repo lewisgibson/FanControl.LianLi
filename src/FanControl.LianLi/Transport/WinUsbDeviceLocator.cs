@@ -79,7 +79,11 @@ internal sealed class WinUsbDeviceLocator {
     public static bool IsWinUsbDevice(int vendorId, int productId)
         => WirelessProtocol.IsDongle(vendorId, productId)
             || HydroShiftCurveProtocol.IsPump(vendorId, productId)
-            || FlexReceiverProtocol.IsReceiver(vendorId, productId);
+            || FlexReceiverProtocol.IsReceiver(vendorId, productId)
+#if ENABLE_LIGHTING
+            || WirelessLcdProtocol.IsPanel(vendorId, productId)
+#endif
+            ;
 
     /// <summary>
     /// Every present WinUSB device of the plugin's whose vendor and product id appear in both
@@ -120,6 +124,11 @@ internal sealed class WinUsbDeviceLocator {
     // How a device is named in the log, so a line about the pump MCU or a receiver does not call it
     // a dongle.
     private static string Role(int vendorId, int productId) {
+#if ENABLE_LIGHTING
+        if (WirelessLcdProtocol.IsPanel(vendorId, productId)) {
+            return "TL Wireless LCD";
+        }
+#endif
         if (WirelessProtocol.IsDongle(vendorId, productId)) {
             return "wireless dongle";
         }

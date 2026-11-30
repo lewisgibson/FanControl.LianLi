@@ -32,8 +32,113 @@ public class WindowsDeviceEnumeratorTests {
     private readonly FakeLogger _log = new FakeLogger();
     private readonly DeviceCallGate _gate;
 
-    private WindowsDeviceEnumerator Enumerator()
-        => new WindowsDeviceEnumerator(_log, _hid, _winUsb, _configurationManager, _gate, _delay);
+    private WindowsDeviceEnumerator Enumerator(HardwareSession? hardware = null)
+        => new WindowsDeviceEnumerator(_log, _hid, _winUsb, _configurationManager, _gate, _delay, hardware);
+
+    [Fact]
+    public void FanControlRegistersAWaitingSensorAndRetriesOnlyWhenTheOtherHostReleases() {
+        var lease = new FakeLease();
+        bool available = false;
+        var enumerator = Enumerator(new HardwareSession(() => available ? lease : throw new UnauthorizedAccessException()));
+        var clock = new FakeClock();
+        var runtime = new FanControl.LianLi.Plugin.PluginRuntime(clock, new FakeRememberedControllerStore());
+        using var plugin = new FanControl.LianLi.Plugin.LianLiPlugin(enumerator, new FanControl.LianLi.Devices.DeviceCatalog(), clock,
+            new FakeDelay(), _log, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
+        int requests = 0;
+        plugin.Initialize();
+        var sensors = new FakeSensorsContainer();
+        plugin.Load(sensors);
+        Assert.Single(sensors.TempSensors);
+        Assert.Empty(_calls.Operations);
+        plugin.Update();
+        clock.Advance(TimeSpan.FromSeconds(2));
+        plugin.Update();
+        Assert.Equal(0, requests);
+        available = true;
+        clock.Advance(TimeSpan.FromSeconds(2));
+        plugin.Update();
+        plugin.RefreshRequested += () => requests++;
+        clock.Advance(TimeSpan.FromSeconds(2));
+        plugin.Update();
+        Assert.Equal(1, requests);
+        // UTC may be corrected backwards during a suspended desktop/service handover.
+        // A newly available owner must be discovered without waiting for wall time to catch up.
+        clock.Advance(TimeSpan.FromHours(-1));
+        plugin.Update();
+        Assert.Equal(2, requests);
+        plugin.Update();
+        Assert.Equal(2, requests);
+        plugin.Close();
+        plugin.Initialize();
+        Assert.Contains("device scan", _calls.Operations);
+    }
+
+    [Fact]
+    public void AFailedInitializationAndARefreshWithoutCloseBothReleaseOwnership() {
+        var oldLease = new FakeLease();
+        var newLease = new FakeLease();
+        var original = Enumerator(new HardwareSession(() => oldLease));
+        var replacement = Enumerator(new HardwareSession(() => newLease));
+        var nativeReadFixture = Enumerator();
+        Assert.True(nativeReadFixture.TryStart());
+        nativeReadFixture.Stop();
+        var clock = new FakeClock();
+        var guard = CopyGuardFixture.Alone();
+        var store = new FakeRememberedControllerStore { DuringLoad = () => throw new IOException("cache error") };
+        var runtime = new FanControl.LianLi.Plugin.PluginRuntime(clock, store);
+        using var first = new FanControl.LianLi.Plugin.LianLiPlugin(original, new FanControl.LianLi.Devices.DeviceCatalog(), clock,
+            new FakeDelay(), _log, LConnectDirectory.Absent, runtime, guard);
+        using var next = new FanControl.LianLi.Plugin.LianLiPlugin(replacement, new FanControl.LianLi.Devices.DeviceCatalog(), clock,
+            new FakeDelay(), _log, LConnectDirectory.Absent, runtime, guard);
+        Assert.Throws<IOException>(first.Initialize);
+        Assert.True(oldLease.Released);
+        store.DuringLoad = null;
+        first.Initialize();
+        next.Initialize();
+        first.Close();
+        Assert.False(newLease.Released);
+        next.Close();
+        Assert.True(newLease.Released);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HardwareHandoverWaitsForAnAbandonedOpenOrScan(bool scan) {
+        var lease = new FakeLease();
+        var enumerator = Enumerator(new HardwareSession(() => lease));
+        Assert.True(enumerator.TryStart());
+        _calls.TimesOut = operation => scan ? operation == "device scan" : operation.StartsWith("open of", StringComparison.Ordinal);
+        if (scan) {
+            Assert.Throws<IOException>(() => enumerator.Locate(Vendors, Products));
+        } else {
+            Assert.Throws<IOException>(() => enumerator.Open(new LocatedDevice(0x0CF2, 0xA102, UniPath, Uni)));
+        }
+        enumerator.Stop();
+        Assert.False(lease.Released);
+        Assert.Single(_calls.Abandoned)(CancellationToken.None);
+        Assert.True(lease.Released);
+    }
+
+    [Fact]
+    public void HardwareHandoverWaitsForAnOwnedHandleAndRejectsNewOpensAfterClose() {
+        var lease = new FakeLease();
+        var enumerator = Enumerator(new HardwareSession(() => lease));
+        Assert.True(enumerator.TryStart());
+        var device = new LocatedDevice(0x0CF2, 0xA102, UniPath, Uni);
+        Assert.Empty(enumerator.Locate(Vendors, Products));
+        using IDeviceTransport transport = enumerator.Open(device);
+        enumerator.Stop();
+        Assert.False(lease.Released);
+        Assert.Throws<IOException>(() => enumerator.Open(new LocatedDevice(0x0416, 0x8040, TransmitterPath, null)));
+        transport.Dispose();
+        Assert.True(lease.Released);
+    }
+
+    private sealed class FakeLease : IDisposable {
+        public bool Released { get; private set; }
+        public void Dispose() => Released = true;
+    }
 
     public WindowsDeviceEnumeratorTests() {
         _gate = new DeviceCallGate(_calls, _clock, _log);
@@ -114,7 +219,7 @@ public class WindowsDeviceEnumeratorTests {
 
         IOException refused = Assert.Throws<IOException>(() => enumerator.Locate(Vendors, Products));
 
-        Assert.Equal("device scan not started: the earlier device scan, given up on 5000 ms ago, has not returned.", refused.Message);
+        Assert.Equal("device scan not started: the earlier device scan has not returned.", refused.Message);
         Assert.Single(_calls.Operations);
         Assert.Equal(
             "  device scan refused: the earlier device scan, given up on 5000 ms ago, has not returned; every call to the device scan fails fast until it does (logged once until then)",
@@ -245,7 +350,7 @@ public class WindowsDeviceEnumeratorTests {
         IOException refused = Assert.Throws<IOException>(
             () => enumerator.Open(new LocatedDevice(0x0CF2, 0xA102, UniPath.ToUpperInvariant(), Uni)));
 
-        Assert.StartsWith("open of " + UniPath.ToUpperInvariant() + " not started: the earlier open of " + UniPath + ",", refused.Message);
+        Assert.Equal("open of " + UniPath.ToUpperInvariant() + " not started: the earlier open of " + UniPath + " has not returned.", refused.Message);
         Assert.Empty(_hid.Calls);
         using (IDeviceTransport dongle = enumerator.Open(new LocatedDevice(0x0416, 0x8040, TransmitterPath, null))) {
             Assert.IsType<WinUsbTransport>(Assert.IsType<ClaimedTransport>(dongle).Inner);
@@ -273,7 +378,7 @@ public class WindowsDeviceEnumeratorTests {
             () => enumerator.Open(new LocatedDevice(0x0CF2, 0xA102, UniPath, Uni)));
 
         Assert.Equal(
-            "open of " + UniPath + " not started: the earlier reopen on " + UniPath + ", given up on 0 ms ago, has not returned.",
+            "open of " + UniPath + " not started: the earlier reopen on " + UniPath + " has not returned.",
             refused.Message);
     }
 

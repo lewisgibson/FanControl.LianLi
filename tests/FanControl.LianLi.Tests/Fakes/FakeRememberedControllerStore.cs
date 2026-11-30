@@ -15,7 +15,10 @@ internal sealed class FakeRememberedControllerStore : IRememberedControllerStore
     /// <summary>How many loads report the store unreadable before one succeeds.</summary>
     public int UnreadableLoads { get; set; }
 
+    public Action? DuringLoad { get; set; }
+
     public IReadOnlyList<StoredController>? Load(ILog log) {
+        DuringLoad?.Invoke();
         if (UnreadableLoads > 0) {
             UnreadableLoads--;
             return null;

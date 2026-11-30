@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
@@ -331,7 +332,7 @@ public class WinUsbTransportTests {
         IOException refused = Assert.Throws<IOException>(() => transport.Write(Packet(2)));
 
         Assert.Equal(
-            "WinUsb_WritePipe skipped: reopen of " + Path + " failed: reopen on " + Path + " not started: the earlier WinUsb_WritePipe on " + Path + ", given up on 3500 ms ago, has not returned.",
+            "WinUsb_WritePipe skipped: reopen of " + Path + " failed: reopen on " + Path + " not started: the earlier WinUsb_WritePipe on " + Path + " has not returned.",
             refused.Message);
         Assert.Equal(1, OpenCount);
         Assert.DoesNotContain(_calls.Operations, operation => operation.StartsWith("reopen", StringComparison.Ordinal));
@@ -548,6 +549,39 @@ public class WinUsbTransportTests {
 
     // The pump MCU answers every command with one packet (lcd207's WinUsb.Read makes one transfer),
     // so its read takes the packet asked for and does not wait a whole timeout for a second one.
+    [Fact]
+    public void PumpTelemetryUsesOnlyPayloadActuallyReceivedAndExpiresReadingsSeparately() {
+        var clock = new FakeClock();
+        using var controller = new HydroShiftCurveController(0, OpenPump(), clock, _log);
+        void Poll(byte[] status, byte[] speed) {
+            _api.Replies.Enqueue((status, 0));
+            _api.Replies.Enqueue((speed, 0));
+            controller.PollRpm();
+        }
+
+        byte[] fullStatus = Packet(0x60);
+        fullStatus[1] = 35;
+        fullStatus[2] = 1;
+        byte[] validSpeed = { 0x62, 8, 1 };
+        Poll(fullStatus, validSpeed);
+        clock.Advance(TimeSpan.FromSeconds(29));
+        Poll(new byte[] { 0x60 }, new byte[] { 0x62, 7 });
+        Assert.Equal(35f, controller.GetTemperature(0));
+        Assert.Equal(1999f, controller.GetRpm(0));
+        Assert.Equal(4, _api.Written.Count); // a missing status byte must not trigger motherboard handoff
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Poll(new byte[] { 0x63, 1, 2 }, validSpeed);
+        Assert.Null(controller.GetTemperature(0));
+        Assert.Equal(1999f, controller.GetRpm(0));
+        clock.Advance(TimeSpan.FromSeconds(30));
+        Poll(new byte[] { 0x60, 38, 1 }, new byte[] { 0x62 });
+        Assert.Equal(38f, controller.GetTemperature(0));
+        Assert.Null(controller.GetRpm(0));
+        Poll(fullStatus, new byte[] { 0x62, 0, 0 });
+        Assert.Equal(0f, controller.GetRpm(0));
+    }
+
     [Fact]
     public void Read_UnderThePumpMcuPolicy_TakesOnePacket_AndDoesNotWaitForAnother() {
         using WinUsbTransport transport = OpenPump();

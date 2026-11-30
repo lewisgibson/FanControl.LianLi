@@ -472,8 +472,8 @@ public sealed class ControllerReconnectTests {
     // fails. A later cycle enters with the transmitter still faulted, so the tick's reconnect
     // replay waits, and the cycle's own master query reopens the handle on the backoff: the clock
     // that then completes is the first on the reopened handle, and the colours wait 1.2 s from it
-    // rather than running from the table sent before the loss. The tick after replays the
-    // reconnect, and the wait runs from the clock that sends.
+    // rather than running from the table sent before the loss. Reconnect replay happens as
+    // soon as the reopened transmitter confirms its identity.
     [Fact]
     public void Wireless_TransmitterReopenedInsideACycle_TheColoursWaitForTheClockSentOnTheReopenedHandle() {
         var rig = new FakeWirelessRig();
@@ -490,7 +490,7 @@ public sealed class ControllerReconnectTests {
         Tick(controller); // the first table; the colours are due 1.2 s on
         transmitter.WriteResults.Enqueue((false, 0, 31));
         transmitter.OpenDeviceErrors.Enqueue(ErrorFileNotFound);
-        Tick(controller); // the master query faults; the clock's first packet tries to reopen and fails
+        Tick(controller); // the master query faults, suspending RF sends
         Assert.True(transmitterTransport.IsFaulted);
         Assert.Contains(_log.Messages, m => m.StartsWith("W0 master failed: WinUsb_WritePipe failed", StringComparison.Ordinal));
 
@@ -525,11 +525,11 @@ public sealed class ControllerReconnectTests {
 
         Assert.False(transmitterTransport.IsFaulted);
         Assert.Contains(_log.Messages, m => m.StartsWith("W0: the transmitter was lost (generation 1)", StringComparison.Ordinal));
-        Assert.DoesNotContain(_log.Messages, m => m.Contains("W0 reconnected"));
+        Assert.Contains("W0 reconnected (transmitter generation 1, receiver generation 0)", _log.Messages);
         Assert.NotNull(clockCompleted);
         Assert.Null(firstColours); // more than 1.2 s since the table before the loss, and none sent: that table went out on the handle since lost
-        Tick(controller); // the reconnect replay, and the clock it sends
-        Assert.Contains("W0 reconnected (transmitter generation 1, receiver generation 0)", _log.Messages);
+        Tick(controller);
+        Assert.Single(_log.Messages, m => m.Contains("W0 reconnected"));
         Assert.Null(firstColours);
         Tick(controller);
         Tick(controller);

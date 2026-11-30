@@ -62,9 +62,17 @@ public sealed class LianLiPluginLifecycleTests {
         Load(first);
         first.Close();
 
+        // The background rebuild opens the remembered path directly, even when a scan fails.
+        // Keep that open failing for the whole test so it cannot publish an actual RPM reading.
         enumerator.FailLocate = true;
-        using LianLiPlugin second = NewPlugin(enumerator, runtime);
+        enumerator.FailOpen = true;
+        var logger = new FakeLogger();
+        using LianLiPlugin second = NewPlugin(enumerator, runtime, logger);
         FakeSensorsContainer container = Load(second);
+        Assert.True(SpinWait.SpinUntil(
+            () => logger.Messages.Any(message => message.Contains("simulated open failure for a", StringComparison.Ordinal)),
+            TimeSpan.FromSeconds(5)));
+
         foreach (IPluginSensor fan in container.FanSensors) {
             fan.Update(); // as FanControl reads every sensor each tick
         }

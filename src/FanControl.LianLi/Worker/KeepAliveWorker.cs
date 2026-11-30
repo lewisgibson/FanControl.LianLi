@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
@@ -86,22 +87,23 @@ internal sealed class KeepAliveWorker : IDisposable {
             loop.SignalStop();
         }
 
-        // Waiting for them in turn happens on a thread of its own, so the caller's one bounded wait
-        // covers them all without reading a clock to share a budget out.
+        // Keep the caller bounded even if a never-started loop has to release its controller here.
+        // A started loop owns its cleanup, so the waiter itself need not outlive the deadline.
+        var elapsed = Stopwatch.StartNew();
         var joiner = new Thread(() => {
             foreach (ControllerLoop loop in _loops) {
-                _ = loop.Join(Timeout.Infinite);
+                int remaining = (int)Math.Max(0, JoinTimeoutMs - elapsed.ElapsedMilliseconds);
+                _ = loop.Join(remaining);
             }
         }) {
             IsBackground = true,
             Name = "LianLiWorkerStop",
         };
         joiner.Start();
-        if (!joiner.Join(JoinTimeoutMs)) {
-            foreach (ControllerLoop loop in _loops) {
-                if (!loop.HasStopped) {
-                    loop.LogStillRunning();
-                }
+        _ = joiner.Join(JoinTimeoutMs);
+        foreach (ControllerLoop loop in _loops) {
+            if (!loop.HasStopped) {
+                loop.LogStillRunning();
             }
         }
     }

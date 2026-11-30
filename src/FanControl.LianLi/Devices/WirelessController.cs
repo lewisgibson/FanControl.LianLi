@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using FanControl.LianLi.Logging;
@@ -25,11 +26,11 @@ namespace FanControl.LianLi.Devices;
 /// heard again, whether the table has dropped it meanwhile, as L-Connect's does, or not.</para>
 ///
 /// <para>Once a second (<see cref="ApplyPending"/>, the one-second block of <c>MasterDevice.Run</c>)
-/// the controller resends each driven device's speed whenever what it reports is more than 5 off
+/// the controller queries the master to confirm its identity and re-assert its RF channel,
+/// resends each driven device's speed whenever what it reports is more than 5 off
 /// its target (<c>SyncPwm</c>), hands a device whose L-Connect sync switch is saved on its lighting
-/// to the motherboard (<c>SyncControlInfo</c>'s 0x27), checks the periodic save, re-sends the
-/// master query - which also re-asserts the master's RF channel and is how a master that has not
-/// answered yet is found -, sends each driven water block its parameter block (<c>SendAioInfo</c>),
+/// to the motherboard (<c>SyncControlInfo</c>'s 0x27), checks the periodic save,
+/// sends each driven water block its parameter block (<c>SendAioInfo</c>),
 /// broadcasts the clock pulse with the LCD FLEX screen table (<c>SyncMasterClock</c>), sends each
 /// LCD FLEX screen its theme's colours (0x28) and switches the screens that are off their wireless
 /// theme back onto it (0x29). The commands sent under a command sequence go one at a time per
@@ -103,11 +104,14 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
     private readonly int _index;
     private readonly WirelessDonglePair _dongles;
-    private readonly IWirelessConfigurationSource _configuration;
+    private IWirelessConfigurationSource _configuration;
+#if ENABLE_LIGHTING
+    private readonly NativeWirelessConfiguration? _nativeInventory;
+#endif
     private readonly IClock _clock;
     private readonly IDelay _delay;
     private readonly ILog _log;
-    private readonly WirelessDeviceTable _table;
+    private WirelessDeviceTable _table;
     private readonly WirelessSaveSchedule _saves;
     private readonly FaultLog _faults;
 
@@ -126,14 +130,19 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private string? _masterMacText;
     private int _channel;
     private readonly WirelessProcessState _processState;
+    private readonly WirelessProcessState _sharedChains;
 
     // Worker-thread only. The master is null until the transmitter reports one, and again while it
     // reports an all-zero address, as MasterDevice.QuerryMasterMac leaves it.
     private byte[]? _masterMac;
+    private int _masterGeneration;
+    private bool _masterAnswered;
+    // A missed identity reply can leave the receiver reporting valid telemetry on the known
+    // handle. RF commands wait for a fresh reply, and a handle loss invalidates both paths.
+    private byte[]? MasterOnCurrentHandle => _masterGeneration == _dongles.TransmitterGeneration ? _masterMac : null;
+    private byte[]? RadioMaster => _masterAnswered ? MasterOnCurrentHandle : null;
     private string? _learnedMasterText;
 
-    // RFController.Init checks for a locked device list once, for the first master it queries.
-    private bool _lockChecked;
     private long _masterClock;
     private int _pages = 1;
     private DateTime _lastCycleUtc = DateTime.MinValue;
@@ -144,6 +153,16 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // reads about three times a second, takes about ten (docs/wireless.md).
     private DateTime _lastReadUtc = DateTime.MinValue;
     private bool _heardDevices;
+#if ENABLE_LIGHTING
+    private volatile WirelessDeviceOverview[] _managementDevices = Array.Empty<WirelessDeviceOverview>();
+    private readonly bool _allowOwnershipChanges;
+    private WirelessBinding? _binding;
+    private string? _bindingAddress;
+    private WirelessBinding.Result? _bindingResult;
+    private DateTime _masterConfirmedUtc = DateTime.MinValue;
+    private int? _transmitterFirmware;
+    private int? _receiverFirmware;
+#endif
     private int _disposed;
     private bool _listRead;
     private int _setUpTransmitterGeneration;
@@ -166,9 +185,20 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         IClock clock,
         IDelay delay,
         ILog log,
-        WirelessProcessState processState) {
+        WirelessProcessState processState,
+        WirelessProcessState? sharedChains = null,
+        bool allowOwnershipChanges = true) {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+#if ENABLE_LIGHTING
+        _nativeInventory = configuration as NativeWirelessConfiguration;
+#endif
         _processState = processState ?? throw new ArgumentNullException(nameof(processState));
+#if ENABLE_LIGHTING
+        _sharedChains = sharedChains ?? processState;
+        _allowOwnershipChanges = allowOwnershipChanges;
+#else
+        _sharedChains = processState;
+#endif
         _channel = processState.Last ?? WirelessProtocol.DefaultChannel;
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _delay = delay ?? throw new ArgumentNullException(nameof(delay));
@@ -352,7 +382,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         if (group != null) {
-            _processState.SetChainTarget(group, duty);
+            _sharedChains.SetChainTarget(group, duty);
         }
     }
 
@@ -366,7 +396,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         if (group != null) {
-            _processState.ReleaseChainTarget(group);
+            _sharedChains.ReleaseChainTarget(group);
         }
     }
 
@@ -403,18 +433,36 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         ReplaySetupIfReconnected();
 
         DateTime now = _clock.UtcNow;
-        if (ClockSpan.Since(now, _lastCycleUtc) >= CycleInterval) {
+        bool cycleDue = ClockSpan.Since(now, _lastCycleUtc) >= CycleInterval;
+        if (cycleDue) {
             _lastCycleUtc = now;
+#if ENABLE_LIGHTING
+            if (_configuration is NativeWirelessConfiguration native) {
+                native.Refresh(now);
+                foreach (WirelessDevice device in _table.Devices) {
+                    _ = EffectOf(device);
+                }
+            }
+#endif
             RunCycle();
         }
 
-        byte[]? master = _masterMac;
+        byte[]? master = RadioMaster;
         if (master is null) {
             return;
         }
 
+#if ENABLE_LIGHTING
+        SyncEffects(master, cycleDue);
+#else
         SyncEffects(master);
-        if (_saves.TakeDebouncedSave(_clock.UtcNow)) {
+#endif
+
+        if (
+#if ENABLE_LIGHTING
+            CanSaveRadio &&
+#endif
+            _saves.TakeDebouncedSave(_clock.UtcNow)) {
             SaveConfiguration(master);
         }
     }
@@ -450,13 +498,26 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         if (Interlocked.Exchange(ref _disposed, 1) == 1) {
             return;
         }
+#if ENABLE_LIGHTING
+        bool skipClosingSave = false;
+        lock (_lock) {
+            if (Interlocked.Exchange(ref _binding, null) is WirelessBinding canceled) {
+                skipClosingSave = canceled.AwaitingReadback;
+                _sharedChains.EndBinding(canceled);
+            }
+        }
+#endif
 
         // L-Connect's service asks every device to save when it stops (MainService's stop calls
         // RFController.SaveCfg). The plugin's close also runs on every FanControl refresh - every
         // wake, logon and unlock - so it saves only when a streamed look is still waiting for its
         // debounced save, instead of writing the devices' flash on every refresh.
-        byte[]? master = _masterMac;
-        if (master != null && _saves.HasPendingSave) {
+        byte[]? master = RadioMaster;
+        if (master != null && _saves.HasPendingSave
+#if ENABLE_LIGHTING
+            && !skipClosingSave
+#endif
+        ) {
             SaveConfiguration(master);
         }
 
@@ -464,7 +525,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         // dongles are let go, so the controller built in this one's place finds the looks owed.
         CountTransmitterLoss();
         _dongles.Dispose();
-        _processState.ForgetBoundDevices(this);
+        _sharedChains.ForgetBoundDevices(this);
     }
 
     // MainService.usbDeviceWatcher_Removed disposes L-Connect's LWirelessController when the
@@ -567,24 +628,35 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // for the startup wait. Construction calls this , not PollRpm, so what it finds is part of
     // the first load and raises no TopologyChanged.
     private bool Refresh() {
-        byte[]? master = _masterMac;
+        byte[]? master = MasterOnCurrentHandle;
         if (master is null) {
             // No master, no list to read (RefreshList); but the readings stop being live, and
             // nothing is driven over the radio for another controller to leave alone.
             _listRead = false;
             _table.MissRead();
+#if ENABLE_LIGHTING
+            AdvanceBinding(null);
+            PublishManagementDevices(null);
+#endif
             lock (_lock) {
                 _drivenMacs.Clear();
                 PublishReadings();
             }
 
-            _processState.RecordBoundDevices(this, Array.Empty<string>());
+            _sharedChains.RecordBoundDevices(this, Array.Empty<string>());
             return false;
         }
 
         WirelessDeviceList? list = ReadList();
         _listRead = list != null;
         _table.Apply(list, master, _masterClock);
+#if ENABLE_LIGHTING
+        if (list?.ReceiverFirmware is int firmware) {
+            _receiverFirmware = firmware;
+        }
+        AdvanceBinding(list);
+        PublishManagementDevices(_learnedMasterText);
+#endif
         // Only a device this pair drives and has heard ends the wait: an entry from L-Connect's locked
         // list stays unheard until it answers, and a device of another master never registers here.
         if (_table.Devices.Any(device => IsDriven(device, master))) {
@@ -594,10 +666,76 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         return UpdateSensors(master);
     }
 
+#if ENABLE_LIGHTING
+    /// <summary>Read a snapshot from the worker without opening or polling the dongle.</summary>
+    internal IReadOnlyList<WirelessDeviceOverview> ManagementDevices => Volatile.Read(ref _disposed) == 0
+        ? _managementDevices : Array.Empty<WirelessDeviceOverview>();
+
+    private void PublishManagementDevices(string? master) {
+        var devices = new WirelessDeviceOverview[_table.Devices.Count];
+        for (int index = 0; index < devices.Length; index++) {
+            WirelessDevice device = _table.Devices[index];
+            if (device.Heard && device.UnconfirmedPair is WirelessBinding pending && pending.MatchesPairRoute(device.Record)) {
+                device.TakeAsBound();
+                device.UnconfirmedPair = null;
+            }
+            bool eligible = _allowOwnershipChanges && MasterConfirmed && !_table.IsLocked && MasterOnCurrentHandle is byte[] confirmedMaster && device.Heard
+                && WirelessBinding.IsIndividual(confirmedMaster) && WirelessBinding.IsIndividual(device.Mac) && device.MacText != master
+                && device.Kind == WirelessDeviceKind.FanGroup && device.Record.FanCount > 0 && !device.Record.PwmInferred
+                && device.Record.Channel <= 39 && !device.ChangingEffect && (device.Record.IsUnbound ? !device.IsBound
+                    : device.IsBound && device.Record.IsBoundTo(confirmedMaster));
+            devices[index] = new WirelessDeviceOverview(device, master, eligible ? QueueBinding : null,
+                device.MacText == _bindingAddress ? _bindingResult : null, _transmitterFirmware, _receiverFirmware,
+                _allowOwnershipChanges && MasterConfirmed && device.Heard, device.LightingProfileRevision, device.LightingPreview);
+        }
+        _managementDevices = devices;
+    }
+
+    private bool QueueBinding(WirelessDeviceOverview selected, bool pair) {
+        if (selected.ControllerAddress is not string master || pair != selected.Unpaired) {
+            return false;
+        }
+        var request = new WirelessBinding(selected.Address, master, pair, _clock.UtcNow);
+        lock (_lock) {
+            if (Volatile.Read(ref _disposed) != 0 || !_sharedChains.TryBeginBinding(request)) {
+                return false;
+            }
+            Volatile.Write(ref _binding, request);
+            return true;
+        }
+    }
+
+    private bool MasterConfirmed => ClockSpan.Since(_clock.UtcNow, _masterConfirmedUtc) < TimeSpan.FromSeconds(2);
+
+    private void AdvanceBinding(WirelessDeviceList? list) {
+        WirelessBinding? request = Volatile.Read(ref _binding);
+        if (request is null) {
+            return;
+        }
+        _bindingAddress = request.Address;
+        byte[]? master = MasterOnCurrentHandle;
+        _bindingResult = request.Advance(_clock.UtcNow, master, Channel, list, _table,
+            MasterConfirmed && !_dongles.IsFaulted && !IsRgbPreview && Volatile.Read(ref _disposed) == 0,
+            (_configuration as NativeWirelessConfiguration)?.InventoryRoutes(request.Master), SendBinding, SaveBinding);
+        if (_bindingResult != WirelessBinding.Result.Waiting) {
+            _log.Write("Wireless ownership request for " + request.Address + ": " + _bindingResult);
+            _ = Interlocked.Exchange(ref _binding, null);
+            _sharedChains.EndBinding(request);
+        }
+    }
+
+    private bool SendBinding(int channel, byte[] payload) => Isolated("pair", () => SendRadio(channel, WirelessProtocol.BroadcastReceiverType, payload));
+
+    private bool SaveBinding(byte[] confirmedMaster) => Isolated("pair/save", () => {
+        Broadcast(WirelessProtocol.EncodeSaveConfigurationPayload(confirmedMaster));
+        _saves.Saved(_clock.UtcNow);
+    });
+#endif
+
     // Ask for the master until it answers, then read the list until two reads agree - both bounded
     // by count, not by the clock, so a clock that does not move cannot hold construction.
     private void Discover() {
-        for (int attempt = 0; attempt < StartupMasterQueries && _masterMac is null; attempt++) {
+        for (int attempt = 0; attempt < StartupMasterQueries && MasterOnCurrentHandle is null; attempt++) {
             if (attempt > 0) {
                 _delay.Wait(StartupInterval);
             }
@@ -605,7 +743,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             QueryMaster();
         }
 
-        if (_masterMac is null) {
+        if (MasterOnCurrentHandle is null) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: the transmitter has not reported its master yet; asking again every second",
@@ -653,26 +791,33 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
     }
 
-    // MasterDevice.Run's one-second block, in its order: SyncPwm, CheckSaveConfig, QuerryMasterMac,
-    // SendAioInfo, SyncMasterClock. The commands SyncControlInfo sends under a sequence are begun
+    // Confirm the master before sending anything from the saved routes. A speed packet also
+    // restates the pairing. The commands SyncControlInfo sends under a sequence are begun
     // beside the work they belong to (the lighting source with the speeds, the screens after the
     // table that goes out in the clock), and every round already under way is serviced first, as
     // SyncControlInfo services every pending command in one place.
     private void RunCycle() {
-        byte[]? master = _masterMac;
-        if (master != null) {
-            ServiceRounds(master);
-            SyncSpeeds(master);
-            SyncLightingSources(master);
-            if (_saves.TakePeriodicSave(_clock.UtcNow)) {
-                SaveConfiguration(master);
-            }
-        }
-
         QueryMaster();
-        master = _masterMac;
+        byte[]? master = RadioMaster;
         if (master is null) {
             return;
+        }
+
+        // The query itself can reopen the transmitter. Reset old command rounds before servicing
+        // the confirmed handle, even if it was still closed at the beginning of this tick.
+        if (_setUpTransmitterGeneration != _masterGeneration) {
+            ReplaySetupIfReconnected();
+            _lastCycleUtc = _clock.UtcNow;
+        }
+        ServiceRounds(master);
+        SyncSpeeds(master);
+        SyncLightingSources(master);
+        if (
+#if ENABLE_LIGHTING
+            CanSaveRadio &&
+#endif
+            _saves.TakePeriodicSave(_clock.UtcNow)) {
+            SaveConfiguration(master);
         }
 
         SendAioInfo(master);
@@ -777,6 +922,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // not save it, and it is made once, not again on every read until it shows. Run skips
     // the check while the list is locked.
     private void CheckChannelConflict() {
+#if ENABLE_LIGHTING
+        if (_configuration is NativeWirelessConfiguration { UsePreferredChannel: true } preferred
+            && _learnedMasterText != null && preferred.FindChannel(_learnedMasterText).HasValue) {
+            return;
+        }
+#endif
         if (_table.IsLocked) {
             return;
         }
@@ -812,6 +963,10 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // MasterDevice.QuerryMasterMac: the query goes out on the master channel, which is what keeps
     // the transmitter on it; the reply's clock is always taken, its address only once the clock runs.
     private void QueryMaster() {
+        _masterAnswered = false;
+#if ENABLE_LIGHTING
+        _masterConfirmedUtc = DateTime.MinValue;
+#endif
         WirelessMasterReply? reply;
         try {
             _dongles.WriteTransmitter(WirelessProtocol.EncodeMasterQuery(Channel));
@@ -841,18 +996,39 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
-        _faults.Recovered("master");
-        _masterMac = reply.Mac;
         string text = WirelessDeviceRecord.FormatMac(reply.Mac);
         if (text != _learnedMasterText) {
+            _masterMac = null;
+#if ENABLE_LIGHTING
+            if (_nativeInventory != null) {
+                _configuration = _nativeInventory.ForMaster(text);
+            }
+#endif
             LearnMaster(text);
         }
+        _masterMac = reply.Mac;
+        _masterGeneration = _dongles.TransmitterGeneration;
+        _masterAnswered = true;
+#if ENABLE_LIGHTING
+        _masterConfirmedUtc = _clock.UtcNow;
+        _transmitterFirmware = reply.Firmware;
+#endif
+        _faults.Recovered("master");
     }
 
     // RFController.Init reads the channel file for the master it just queried (GetChannel); a
     // master without one stays on the default channel.
     private void LearnMaster(string masterMacText) {
-        _learnedMasterText = masterMacText;
+        if (_learnedMasterText != null) {
+            // A different master can appear on the same USB path. Its routes, conflicts and lock
+            // start from its own inventory. The host's sensor IDs and assigned targets stay in place.
+            _table = new WirelessDeviceTable(_index, _log);
+            _pages = 1;
+        }
+        _saves.SelectMaster(masterMacText, _clock.UtcNow);
+#if ENABLE_LIGHTING
+        _receiverFirmware = null;
+#endif
         // L-Connect's saved channel wins; otherwise the one this process last drove the master on
         // (moved there by the conflict check, say), which the controller before this refresh kept.
         int? saved = _configuration.FindChannel(masterMacText);
@@ -871,11 +1047,6 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             Channel,
             saved.HasValue ? "saved by L-Connect" : earlier.HasValue ? "kept from before FanControl's refresh" : "default"));
 
-        if (_lockChecked) {
-            return;
-        }
-
-        _lockChecked = true;
         IReadOnlyList<WirelessLockedDevice>? locked = _configuration.FindLockedDevices(masterMacText);
         if (locked != null) {
             _table.Lock(locked);
@@ -885,6 +1056,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
                 _index,
                 locked.Count));
         }
+        _learnedMasterText = masterMacText;
     }
 
     // MasterDevice.Run's one-second block, after the clock: a locked list none of whose devices names
@@ -954,6 +1126,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     }
 
     private void SyncSpeed(WirelessDevice device, byte[] master, int bindIndex) {
+#if ENABLE_LIGHTING
+        if (Volatile.Read(ref _binding) is { AwaitingReadback: true } binding && binding.Address == device.MacText) {
+            // A speed packet also carries ownership. Do not undo a manual change between its transmission and readback.
+            return;
+        }
+#endif
         if (!IsDriven(device, master)) {
             return;
         }
@@ -1020,7 +1198,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
                 // is driven to that.
                 int duty = control.Duty;
                 if (duty < 0 && control.Kind == ControlKind.Group) {
-                    duty = _processState.ChainTarget(device.MacText);
+                    duty = _sharedChains.ChainTarget(device.MacText);
                 }
 
                 LogDutyChange(device, control, duty, messages);
@@ -1141,7 +1319,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // or its dongle comes back, and never sends the switch off.
     private void SyncLightingSources(byte[] master) {
         foreach (WirelessDevice device in _table.Devices) {
-            if (!IsDriven(device, master) || !device.FollowsMotherboard) {
+            if (!IsDriven(device, master) || (!device.FollowsMotherboard
+#if ENABLE_LIGHTING
+                && !(UsesNativeRgb(device) && device.Effect != null
+                    && (device.Record.LightingFollowsMotherboard || (device.LightingSync.Rounds > 0 && !device.LightingSync.Done)))
+#endif
+                )) {
                 continue;
             }
 
@@ -1159,12 +1342,18 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
-        switch (StepOf(command, command.Rounds > 0 && device.Record.LightingFollowsMotherboard)) {
+        switch (StepOf(command, command.Rounds > 0 && device.Record.LightingFollowsMotherboard == device.FollowsMotherboard)) {
             case RoundStep.Confirmed:
                 command.Done = true;
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
+#if ENABLE_LIGHTING
+                    device.FollowsMotherboard
+                        ? "W{0}:{1} handed its lighting to the motherboard's ARGB header, as L-Connect's sync switch for it says; it reports following the header"
+                        : "W{0}:{1} resumed its wireless lighting effect",
+#else
                     "W{0}:{1} handed its lighting to the motherboard's ARGB header, as L-Connect's sync switch for it says; it reports following the header",
+#endif
                     _index,
                     device.MacText));
                 return;
@@ -1174,7 +1363,13 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
                 command.Done = true;
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
+#if ENABLE_LIGHTING
+                    device.FollowsMotherboard
+                        ? "W{0}:{1} still reports its lighting not following the motherboard's ARGB header after {2} rounds of the handover; left as it is"
+                        : "W{0}:{1} did not resume its wireless lighting effect after {2} rounds; left as it is",
+#else
                     "W{0}:{1} still reports its lighting not following the motherboard's ARGB header after {2} rounds of the handover; left as it is",
+#endif
                     _index,
                     device.MacText,
                     command.Rounds));
@@ -1182,7 +1377,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         CommandOutcome outcome = ServiceCommand(device, command, sequence => WirelessProtocol.EncodeLightingSyncPayload(
-            device.Mac, master, device.TargetReceiverType, Channel, CountedBefore(device), sequence, followMotherboard: true));
+            device.Mac, master, device.TargetReceiverType, Channel, CountedBefore(device), sequence, device.FollowsMotherboard));
         if (outcome == CommandOutcome.Sent || outcome == CommandOutcome.Waiting) {
             return;
         }
@@ -1484,14 +1679,26 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
     // MasterDevice.SyncRgbData: a bound device of this master with a saved effect it does not report
     // running is streamed it and marked as changing effect; one that reports it is not.
-    private void SyncEffects(byte[] master) {
+    private void SyncEffects(byte[] master
+#if ENABLE_LIGHTING
+        , bool cycleDue
+#endif
+        ) {
         foreach (WirelessDevice device in _table.Devices) {
-            if (!IsDriven(device, master)) {
+            if (!IsDriven(device, master)
+#if ENABLE_LIGHTING
+                || (!cycleDue && UsesNativeRgb(device))
+#endif
+                ) {
                 continue;
             }
 
             WirelessSavedEffect? effect = EffectOf(device);
-            if (effect is null || device.EffectAbandoned) {
+            if (effect is null || device.EffectAbandoned
+#if ENABLE_LIGHTING
+                || (UsesNativeRgb(device) && device.Record.LightingFollowsMotherboard && !device.FollowsMotherboard)
+#endif
+                ) {
                 continue;
             }
 
@@ -1544,7 +1751,11 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         _delay.Wait(EffectSettle);
-        _saves.EffectStreamed(_clock.UtcNow);
+        _saves.EffectStreamed(_clock.UtcNow
+#if ENABLE_LIGHTING
+            , persist: !IsRgbPreview
+#endif
+            );
         if (!device.EffectStreamLogged) {
             device.EffectStreamLogged = true;
             _log.Write(string.Format(
@@ -1581,6 +1792,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
     // MasterDevice.SaveConfig(1): one broadcast and no pause after it, then the save is stamped.
     private void SaveConfiguration(byte[] master) {
+#if ENABLE_LIGHTING
+        if (!CanSaveRadio) {
+            return;
+        }
+#endif
+
         Isolated("save", () => {
             Broadcast(WirelessProtocol.EncodeSaveConfigurationPayload(master));
             _saves.Saved(_clock.UtcNow);
@@ -1590,15 +1807,18 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
     // Addressed to one device: the transmit header carries the channel and receiver slot the device
     // reports now (MasterDevice.SendRfData(rf.channel, rf.rx_type, ...)).
-    private void Transmit(WirelessDevice device, byte[] payload) {
-        foreach (byte[] packet in WirelessProtocol.EncodeTransmitPackets(device.Record.Channel, device.Record.ReceiverType, payload)) {
-            _dongles.WriteTransmitter(packet);
-        }
-    }
+    private void Transmit(WirelessDevice device, byte[] payload) => SendRadio(device.Record.Channel, device.Record.ReceiverType, payload);
 
     // To every device: the master channel and every receiver slot.
-    private void Broadcast(byte[] payload) {
-        foreach (byte[] packet in WirelessProtocol.EncodeTransmitPackets(Channel, WirelessProtocol.BroadcastReceiverType, payload)) {
+    private void Broadcast(byte[] payload) => SendRadio(Channel, WirelessProtocol.BroadcastReceiverType, payload);
+
+    private void SendRadio(int channel, int receiver, byte[] payload) {
+        foreach (byte[] packet in WirelessProtocol.EncodeTransmitPackets(channel, receiver, payload)) {
+            // A failed transfer can invalidate the handle part-way through the cycle. Only a
+            // master query may resume RF traffic on the next handle.
+            if (_masterGeneration != _dongles.TransmitterGeneration) {
+                throw new IOException("the replacement transmitter has not confirmed its identity");
+            }
             _dongles.WriteTransmitter(packet);
         }
     }
@@ -1698,7 +1918,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         // What the radio drives now, for a controller that could reach the same device another way.
-        _processState.RecordBoundDevices(this, drivenDevices);
+        _sharedChains.RecordBoundDevices(this, drivenDevices);
         return changed;
     }
 
@@ -1723,20 +1943,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             if (record.FanTypes[CaseRearSlot] == 1) {
                 AddControl(sensors, ControlKind.CaseRear);
             }
-
-            for (int slot = 0; slot < CaseFanSlots; slot++) {
-                if (record.FanTypes[slot] == 1) {
-                    AddReading(sensors, slot);
-                }
-            }
         } else if (record.Kind == WirelessDeviceKind.WaterBlock) {
             if (record.FanCount > 0) {
                 AddControl(sensors, ControlKind.Group);
             }
 
-            AddFanReadings(sensors, Math.Min(record.FanCount, WirelessProtocol.WaterBlockPumpSlot));
             AddControl(sensors, ControlKind.Pump);
-            AddReading(sensors, WirelessProtocol.WaterBlockPumpSlot);
             if (sensors.Coolant is null) {
                 sensors.Coolant = new Temperature(device.MacText, sensors.Label);
                 _temperatures.Add(sensors.Coolant);
@@ -1755,22 +1967,16 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             if (record.FanTypes[CaseRearSlot] == 1) {
                 AddControl(sensors, ControlKind.CaseRear);
             }
-
-            for (int slot = 0; slot < CaseFanSlots; slot++) {
-                if (record.FanTypes[slot] == 1 || slot < record.FanCount) {
-                    AddReading(sensors, slot);
-                }
-            }
-
-            AddFanReadings(sensors, record.FanCount);
-        } else if (record.Kind != WirelessDeviceKind.Strimer) {
+        } else if (record.Kind != WirelessDeviceKind.Strimer && record.FanCount > 0) {
             // A fan group, or a type L-Connect has no name for. NeedSyncPwm never writes a device
             // without fans.
-            if (record.FanCount > 0) {
-                AddControl(sensors, ControlKind.Group);
-            }
+            AddControl(sensors, ControlKind.Group);
+        }
 
-            AddFanReadings(sensors, record.FanCount);
+        for (int slot = 0; slot < WirelessProtocol.SlotsPerGroup; slot++) {
+            if (HasSpeedReading(record, slot)) {
+                AddReading(sensors, slot);
+            }
         }
 
         return _controls.Count + _readings.Count + _temperatures.Count != before;
@@ -1800,9 +2006,20 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         return control;
     }
 
-    private void AddFanReadings(DeviceSensors sensors, int fanCount) {
-        for (int slot = 0; slot < fanCount; slot++) {
-            AddReading(sensors, slot);
+    // The same fitted-slot decision registers an ID and validates each later reading.
+    // A removed fan keeps its ID for when it returns, but unused tach fields can contain old data.
+    private static bool HasSpeedReading(WirelessDeviceRecord record, int slot) {
+        switch (record.Kind) {
+            case WirelessDeviceKind.CaseFans:
+                return slot < CaseFanSlots && record.FanTypes[slot] == 1;
+            case WirelessDeviceKind.V150:
+                return slot < record.FanCount || (slot < CaseFanSlots && record.FanTypes[slot] == 1);
+            case WirelessDeviceKind.WaterBlock:
+                return slot == WirelessProtocol.WaterBlockPumpSlot || slot < record.FanCount;
+            case WirelessDeviceKind.Strimer:
+                return false;
+            default:
+                return slot < record.FanCount;
         }
     }
 
@@ -1824,7 +2041,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private void PublishReadings() {
         foreach (Reading reading in _readings) {
             WirelessDevice? device = _table.Find(reading.Device);
-            reading.Value = device is null || device.IsLost
+            reading.Value = device is null || device.IsLost || !HasSpeedReading(device.Record, reading.Slot)
                 ? (float?)null
                 : device.Record.Rpm[reading.Slot];
         }
@@ -1866,6 +2083,31 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // families are different: their controllers' setLightingConfig is guarded by the switch, so no
     // look is written to them.
     private WirelessSavedEffect? EffectOf(WirelessDevice device) {
+#if ENABLE_LIGHTING
+        if (_configuration is NativeWirelessConfiguration native && native.OwnsGroup(device.MacText)) {
+            device.LightingProfileRevision = native.ProfileRevision;
+            device.LightingPreview = native.IsPreview;
+            WirelessSavedEffect? wanted = native.HasGroup(device.MacText, device.Record.FanCount)
+                && device.Record.IsTlWirelessGroup
+                ? native.FindEffect(device.MacText) : null;
+            bool follows = wanted != null && native.FindMotherboardArgbSync(device.MacText);
+            if (follows != device.FollowsMotherboard) {
+                device.LightingSync.Reset();
+                device.FollowsMotherboard = follows;
+            }
+
+            if (!ReferenceEquals(wanted, device.Effect)
+                && (wanted is null || device.Effect is null || !SameBytes(wanted.EffectIndex, device.Effect.EffectIndex))) {
+                device.ChangingEffect = false;
+                device.EffectAbandoned = false;
+                device.UntakenStreams = 0;
+                device.EffectStreamLogged = false;
+            }
+
+            device.Effect = wanted;
+            return wanted;
+        }
+#endif
         if (!device.EffectLoaded) {
             device.EffectLoaded = true;
             device.FollowsMotherboard = _configuration.FindMotherboardArgbSync(device.MacText);
@@ -1882,12 +2124,24 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         return device.Effect;
     }
 
+#if ENABLE_LIGHTING
+    private bool UsesNativeRgb(WirelessDevice device) => _configuration is NativeWirelessConfiguration native && native.OwnsGroup(device.MacText);
+
+    private bool IsRgbPreview => _configuration is NativeWirelessConfiguration { IsPreview: true };
+
+    private bool CanSaveRadio => !IsRgbPreview && Volatile.Read(ref _binding) is null;
+#endif
+
     // Driven: bound to this master, as its latest record says, and heard by this controller at least
     // once. A device that has moved to another master is never sent anything - its speed command
     // would bind it back. A lost device is still driven (see WirelessDevice.IsLost); one known only from L-Connect's
     // locked list is not, until it is heard.
     private static bool IsDriven(WirelessDevice device, byte[] master)
-        => device.IsBound && device.Record.IsBoundTo(master) && device.EverHeard;
+        => device.IsBound && device.Record.IsBoundTo(master) && device.EverHeard
+#if ENABLE_LIGHTING
+            && device.UnconfirmedPair is null
+#endif
+        ;
 
     private static bool SameBytes(byte[] a, byte[] b) {
         for (int i = 0; i < a.Length; i++) {

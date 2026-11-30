@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net8.0-windows</TargetFramework>
     <!-- Declared explicitly rather than left to the xunit.v3 build targets: on a cold
          NuGet cache restore evaluates the project before any package targets exist, so
          without this it never requests the app-host pack the Exe build needs and a
@@ -32,6 +33,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\FanControl.LianLi\FanControl.LianLi.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
   </ItemGroup>
 
   <ItemGroup>

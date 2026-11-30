@@ -390,6 +390,30 @@ public sealed class PluginRuntimeTests {
     }
 
     [Fact]
+    public void CloseDuringARefreshNeverStartsTheReleasedWorker() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = new FakeFanDevice("first") { OnDispose = () => { entered.Set(); release.Wait(); } };
+        var second = new FakeFanDevice("second");
+        var log = new FakeLogger();
+        object replacement = new object();
+        runtime.Start(new object(), new[] { first }, log);
+        var refresh = new Thread(() => runtime.Start(replacement, new[] { second }, log)) { IsBackground = true };
+        refresh.Start();
+        try {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            runtime.StopIfOwnedBy(replacement);
+            Assert.True(second.IsDisposed);
+        } finally {
+            release.Set();
+            Assert.True(refresh.Join(TimeSpan.FromSeconds(5)));
+        }
+        Assert.Contains("controller startup superseded during shutdown of the previous worker", log.Messages);
+        Assert.Equal(0, second.ApplyCount);
+    }
+
+    [Fact]
     public void StopIfOwnedBy_LeavesAnotherInstancesWorkerRunning() {
         var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
         var device = new FakeFanDevice(new[] { "c0" }, Array.Empty<string>());

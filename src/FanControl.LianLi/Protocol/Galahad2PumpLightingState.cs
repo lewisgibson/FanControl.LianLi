@@ -11,11 +11,9 @@ namespace FanControl.LianLi.Protocol;
 /// <see cref="Speed"/>, <see cref="Direction"/>, and <see cref="Brightness"/> are raw L-Connect enum
 /// values; colours are written R,G,B.
 /// </summary>
-internal sealed class Galahad2PumpLightingState
-{
+internal sealed class Galahad2PumpLightingState {
     /// <summary>Create the saved pump-light state.</summary>
-    public Galahad2PumpLightingState(int scope, int mode, int speed, int direction, int brightness, IReadOnlyList<RgbColor> colors)
-    {
+    public Galahad2PumpLightingState(int scope, int mode, int speed, int direction, int brightness, IReadOnlyList<RgbColor> colors) {
         Scope = scope;
         Mode = mode;
         Speed = speed;

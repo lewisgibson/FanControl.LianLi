@@ -36,6 +36,18 @@ public class WinUsbPipePolicyTests {
         Assert.False(policy.ReadsWholeReply);
     }
 
+#if ENABLE_LIGHTING
+    [Fact]
+    public void WirelessLcdUsesExclusiveAccessAndOne512ByteRead() {
+        WinUsbPipePolicy policy = WinUsbPipePolicy.For(0x1CBE, 0x0006);
+        Assert.Same(WinUsbPipePolicy.WirelessLcd, policy);
+        Assert.True(policy.Exclusive);
+        Assert.Equal(512, policy.ReadTransferSize);
+        Assert.False(policy.ReadsWholeReply);
+        Assert.False(WinUsbPipePolicy.Dongle.Exclusive);
+    }
+#endif
+
     [Theory]
     [InlineData(0x0416, 0x8040, "Dongle")]
     [InlineData(0x0416, 0x8041, "Dongle")]

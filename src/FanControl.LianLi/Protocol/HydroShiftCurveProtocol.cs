@@ -29,6 +29,9 @@ internal static class HydroShiftCurveProtocol {
     /// </summary>
     public const int ReplyLength = 64;
 
+    // Both telemetry replies contain a command echo and two payload bytes.
+    internal const int MinimumTelemetryLength = 3;
+
     /// <summary>The slowest speed L-Connect asks the pump for (<c>MinPumpSpeedRPM</c>), which is what 0% asks for.</summary>
     public const int PumpRpmMinimum = 1600;
 
@@ -119,7 +122,7 @@ internal static class HydroShiftCurveProtocol {
     /// <see cref="ArgumentException"/> for a reply too short to hold both values.
     /// </summary>
     public static HydroShiftCurveStatus? DecodeStatus(byte[] reply) {
-        RequireBytes(reply, 3);
+        RequireBytes(reply, MinimumTelemetryLength);
         if (reply[0] != StatusCommand) {
             return null;
         }
@@ -135,7 +138,7 @@ internal static class HydroShiftCurveProtocol {
     /// for a reply too short to hold the pair.
     /// </summary>
     public static int? DecodePumpSpeed(byte[] reply) {
-        RequireBytes(reply, 3);
+        RequireBytes(reply, MinimumTelemetryLength);
         if (reply[0] != PumpSpeedCommand) {
             return null;
         }

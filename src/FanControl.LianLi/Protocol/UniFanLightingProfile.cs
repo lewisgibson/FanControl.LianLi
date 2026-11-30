@@ -14,8 +14,7 @@ namespace FanControl.LianLi.Protocol;
 /// any) that puts the controller into merge mode, whether the other ports are blanked after the
 /// merge effect, and the merge-order register (if the family has one).
 /// </summary>
-internal sealed class UniFanLightingProfile
-{
+internal sealed class UniFanLightingProfile {
     /// <summary>Create a family profile from its wire parameters.</summary>
     /// <param name="reverseApplyOrder">True to apply ports high-to-low (AL, AL v2); false low-to-high (SL, SL v2).</param>
     /// <param name="quantityGroupCount">Number of fan-speed groups the fan-quantity report is sent for (four on every Uni family).</param>
@@ -48,42 +47,33 @@ internal sealed class UniFanLightingProfile
         IReadOnlyCollection<int> mergeModes,
         IReadOnlyList<byte>? mergeCommand,
         bool blankOtherPortsInMerge,
-        byte? mergeOrderRegister)
-    {
-        if (quantityGroupCount <= 0)
-        {
+        byte? mergeOrderRegister) {
+        if (quantityGroupCount <= 0) {
             throw new ArgumentOutOfRangeException(nameof(quantityGroupCount));
         }
 
-        if (maxQuantity < 0)
-        {
+        if (maxQuantity < 0) {
             throw new ArgumentOutOfRangeException(nameof(maxQuantity));
         }
 
-        if (defaultQuantity is null)
-        {
+        if (defaultQuantity is null) {
             throw new ArgumentNullException(nameof(defaultQuantity));
         }
 
-        if (defaultQuantity.Count != quantityGroupCount)
-        {
+        if (defaultQuantity.Count != quantityGroupCount) {
             throw new ArgumentException("Default quantity length must match the group count.", nameof(defaultQuantity));
         }
 
-        if (modeToWire is null)
-        {
+        if (modeToWire is null) {
             throw new ArgumentNullException(nameof(modeToWire));
         }
 
-        if (mergeModes is null)
-        {
+        if (mergeModes is null) {
             throw new ArgumentNullException(nameof(mergeModes));
         }
 
-        foreach (int mode in mergeModes)
-        {
-            if (!modeToWire.ContainsKey(mode))
-            {
+        foreach (int mode in mergeModes) {
+            if (!modeToWire.ContainsKey(mode)) {
                 throw new ArgumentException("Every merge mode must have a wire byte.", nameof(mergeModes));
             }
         }

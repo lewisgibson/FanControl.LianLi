@@ -71,6 +71,24 @@ public class WinUsbDeviceLocatorTests {
     public void IsWinUsbDevice_IsEitherDongleThePumpMcuOrAReceiver(int vendor, int product, bool expected)
         => Assert.Equal(expected, WinUsbDeviceLocator.IsWinUsbDevice(vendor, product));
 
+#if ENABLE_LIGHTING
+    [Fact]
+    public void Locate_FindsTheSeparateWirelessLcdOnItsSingleWinUsbGuid() {
+        const string panel = @"USB\VID_1CBE&PID_0006\0123456789";
+        const string path = @"\\?\usb#vid_1cbe&pid_0006#0123456789#{2c63e7a4-6d6e-4b0e-8f3d-1d8e5f0a9b71}";
+        const uint node = 11;
+        FakeConfigurationManagerApi api = TwoDongles();
+        api.DeviceIds.Add(panel);
+        AddDongle(api, panel, node, path);
+        api.HardwareKeys[node] = new Dictionary<string, (int Type, char[] Data)>(StringComparer.OrdinalIgnoreCase) {
+            ["DeviceInterfaceGUID"] = (RegSz, ("{" + InterfaceGuid + "}\0").ToCharArray()),
+        };
+        LocatedDevice lcd = Assert.Single(Locator(api).Locate(new[] { 0x1CBE }, new[] { 0x0006 }, CancellationToken.None));
+        Assert.Equal(path, lcd.DevicePath);
+        Assert.False(WinUsbDeviceLocator.IsWinUsbDevice(0x1CBE, 0x0005));
+    }
+#endif
+
     // A FLEX receiver: the same walk again, under its own vendor.
     private const string FlexReceiver = @"USB\VID_43A8&PID_0101\5&3c4d5e6f&0&4";
     private const string FlexReceiverPath = @"\\?\usb#vid_43a8&pid_0101#5&3c4d5e6f&0&4#{a5dcbf10-6530-11d2-901f-00c04fb951ed}";

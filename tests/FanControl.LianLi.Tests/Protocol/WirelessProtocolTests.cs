@@ -12,6 +12,18 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// method named in the test's comment - never against another call into the encoder.
 /// </summary>
 public sealed class WirelessProtocolTests {
+    [Fact]
+    public void FirmwareNumbers_AreDecodedOnlyFromFirmwareReplies() {
+        var transmitter = new byte[13];
+        transmitter[0] = 0x11;
+        transmitter[11] = 0x12;
+        transmitter[12] = 0x34;
+        Assert.Equal(0x1234, WirelessProtocol.DecodeMasterQuery(transmitter)!.Firmware);
+        var receiver = new byte[] { 0x10, 0, 0x91, 0x54 };
+        Assert.Equal(0x1154, WirelessProtocol.DecodeDeviceList(receiver, 1)!.ReceiverFirmware);
+        receiver[2] = 0x11;
+        Assert.Null(WirelessProtocol.DecodeDeviceList(receiver, 1)!.ReceiverFirmware);
+    }
     private static readonly byte[] MasterMac = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
     private static readonly byte[] GroupMac = { 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6 };
 

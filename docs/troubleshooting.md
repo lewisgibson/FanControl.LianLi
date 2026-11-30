@@ -100,6 +100,8 @@ Each build shows up in FanControl under its own name (Lian Li Uni, Lian Li Uni (
 
 ## A fan shows `-` instead of its RPM
 
+Wired UNI and TL fan controllers, Galahad II controllers and the HydroShift II OLED Curve keep a valid sample through brief interruptions. After 30 seconds without a valid sample the affected RPM or coolant temperature becomes unavailable. Other channels continue to report independently. A complete tachometer report can still indicate a stopped fan at 0 RPM.
+
 The plugin hasn't measured that fan yet, or can't at the moment: a hub or cooler that hasn't answered since FanControl started, a controller still reconnecting after sleep, or a wireless fan that isn't being heard. It shows `-` rather than 0 so FanControl doesn't take it for a fan that failed to start and speed it up. The reading comes back on its own as soon as the fan is measured again. While it shows `-`, the tray icon may keep showing the last RPM (when FanControl runs as a service), and a control on a Sync curve in RPM mode that follows that fan stops until it reads again. If it stays at `-`, check the log for that controller's lines (`did not answer the handshake`, `not heard for 30 list reads`, `timed out ... handle faulted`).
 
 ## Unpair doesn't stick, or a control has no paired RPM

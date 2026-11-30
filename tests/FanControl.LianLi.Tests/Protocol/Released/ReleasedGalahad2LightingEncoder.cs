@@ -12,8 +12,7 @@ namespace FanControl.LianLi.Protocol;
 /// so both transfers are <see cref="LightingTransfer.IsFeature"/> false. The plugin drives the
 /// colours, so the ARGB signal source is the on-board MCU, not the motherboard.
 /// </summary>
-internal static class ReleasedGalahad2LightingEncoder
-{
+internal static class ReleasedGalahad2LightingEncoder {
     // Command bytes and payload sizes (LConnectCore.Products.Galahad2Trinity).
     private const byte SetFanLightCommand = 0x85;
     private const byte SetPumpLightCommand = 0x83;
@@ -23,15 +22,12 @@ internal static class ReleasedGalahad2LightingEncoder
     private const byte SourceMcu = 0; // 0 = on-board MCU drives the LEDs, 1 = motherboard sync.
 
     /// <summary>Encode the fan light (0x85) then the pump light (0x83), the order L-Connect applies.</summary>
-    public static IReadOnlyList<LightingTransfer> Encode(Galahad2FanLightingState fan, Galahad2PumpLightingState pump)
-    {
-        if (fan is null)
-        {
+    public static IReadOnlyList<LightingTransfer> Encode(Galahad2FanLightingState fan, Galahad2PumpLightingState pump) {
+        if (fan is null) {
             throw new ArgumentNullException(nameof(fan));
         }
 
-        if (pump is null)
-        {
+        if (pump is null) {
             throw new ArgumentNullException(nameof(pump));
         }
 
@@ -42,8 +38,7 @@ internal static class ReleasedGalahad2LightingEncoder
         };
     }
 
-    private static LightingTransfer EncodeFan(Galahad2FanLightingState fan)
-    {
+    private static LightingTransfer EncodeFan(Galahad2FanLightingState fan) {
         byte[] payload = new byte[FanPayloadLength];
         payload[0] = (byte)fan.Mode; // fan mode is the direct enum value (no modulo)
         payload[1] = (byte)fan.Brightness;
@@ -57,8 +52,7 @@ internal static class ReleasedGalahad2LightingEncoder
         return new LightingTransfer(isFeature: false, CommandPacket.Build(SetFanLightCommand, payload));
     }
 
-    private static LightingTransfer EncodePump(Galahad2PumpLightingState pump)
-    {
+    private static LightingTransfer EncodePump(Galahad2PumpLightingState pump) {
         byte[] payload = new byte[PumpPayloadLength];
         payload[0] = (byte)pump.Scope;
         payload[1] = (byte)(pump.Mode % 1000); // pump mode strips the scope band the scope byte carries
@@ -71,11 +65,9 @@ internal static class ReleasedGalahad2LightingEncoder
         return new LightingTransfer(isFeature: false, CommandPacket.Build(SetPumpLightCommand, payload));
     }
 
-    private static void WriteColors(byte[] payload, int offset, IReadOnlyList<RgbColor> colors)
-    {
+    private static void WriteColors(byte[] payload, int offset, IReadOnlyList<RgbColor> colors) {
         int count = colors.Count < MaxColors ? colors.Count : MaxColors;
-        for (int i = 0; i < count; i++)
-        {
+        for (int i = 0; i < count; i++) {
             int at = offset + (i * 3);
             payload[at] = colors[i].R;
             payload[at + 1] = colors[i].G;

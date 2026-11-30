@@ -221,6 +221,9 @@ internal sealed class WirelessDeviceTable {
                 device.Update(IsLocked ? record.WithLockedIdentity(device.Record) : record);
             }
 
+#if ENABLE_LIGHTING
+            device.ObservedWhileLocked = IsLocked ? record : null;
+#endif
             device.Heard = true;
             device.EverHeard = true;
             if (record.IsBoundTo(masterMac) && !device.IsBound) {

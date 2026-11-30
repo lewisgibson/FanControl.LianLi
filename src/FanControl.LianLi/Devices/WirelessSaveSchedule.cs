@@ -29,20 +29,36 @@ internal sealed class WirelessSaveSchedule {
     private DateTime _lastEffectUtc;
     private DateTime _lastRequestUtc;
     private DateTime? _debounceCheckUtc;
+    private string? _master;
 
     /// <summary>Start both rules at <paramref name="nowUtc"/>, as <c>MasterDevice.Run</c> stamps its start, save and effect times.</summary>
-    public WirelessSaveSchedule(DateTime nowUtc) {
+    public WirelessSaveSchedule(DateTime nowUtc) => Reset(nowUtc);
+
+    /// <summary>A save pending for one transmitter must never write another transmitter's devices.</summary>
+    public void SelectMaster(string master, DateTime nowUtc) {
+        if (_master != null && _master != master) {
+            Reset(nowUtc);
+        }
+        _master = master;
+    }
+
+    private void Reset(DateTime nowUtc) {
         _startUtc = nowUtc;
         _lastSaveUtc = nowUtc;
         _lastEffectUtc = nowUtc;
+        _debounceCheckUtc = null;
     }
 
     /// <summary>
     /// An effect was just streamed to a device: stamp it (<c>last_set_effect_time</c>) and ask for a
     /// debounced save (<c>MasterDevice.SyncRgbData</c> calls <c>RFController.SaveConfig</c>).
     /// </summary>
-    public void EffectStreamed(DateTime nowUtc) {
+    public void EffectStreamed(DateTime nowUtc, bool persist = true) {
         _lastEffectUtc = nowUtc;
+        if (!persist) {
+            return;
+        }
+
         _lastRequestUtc = nowUtc;
         if (!_debounceCheckUtc.HasValue) {
             _debounceCheckUtc = nowUtc + DebounceWait;

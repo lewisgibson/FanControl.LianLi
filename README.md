@@ -50,13 +50,15 @@ Windows and FanControl V245 or newer (released October 2025).
 
 The FLEX and P28 V2 lighting is kept when they're paired to an L-Wireless SYNC controller, not on their own USB receiver. More detail on each device is in [docs/devices.md](docs/devices.md).
 
+In the Lighting build, open **Lian Li RGB & LCD** from FanControl's desktop menu to configure [TL Wireless RGB groups and profiles](docs/native-tl-wireless-rgb.md), choose [LCD layouts and FanControl sensor sources](docs/tl-wireless-lcd.md), or [discover and manage supported wireless devices](docs/wireless-management.md).
+
 ## Which download?
 
 Install only one of these.
 
 | Build            | Download                                | Use It If                        |
 | ---------------- | --------------------------------------- | -------------------------------- |
-| 🎨&nbsp;Lighting | `FanControl.LianLi-Lighting-vX.Y.Z.zip` | You use L-Connect (most people)  |
+| 🎨&nbsp;Lighting | `FanControl.LianLi-Lighting-vX.Y.Z.zip` | FanControl manages your lighting |
 | 🌈&nbsp;ARGB     | `FanControl.LianLi-Argb-vX.Y.Z.zip`     | Your motherboard runs your RGB   |
 | 🌀&nbsp;Standard | `FanControl.LianLi-vX.Y.Z.zip`          | OpenRGB or similar runs your RGB |
 
@@ -70,7 +72,7 @@ To upgrade, do the same with the new version. Your curves stay as they are. If y
 
 ## Using it with L-Connect
 
-L-Connect and the plugin can't run at the same time, so set everything up in L-Connect first and then switch it off.
+Supported TL Wireless groups can use native setup in the Lighting editor. To import an existing L-Connect look or configure hardware that still needs the vendor software, use the steps below. Run one hardware controller at a time.
 
 1. Install [L-Connect 3](https://lian-li.com/l-connect3/), pair your fans and set up your lighting.
 2. Exit L-Connect from its tray icon.

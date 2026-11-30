@@ -103,7 +103,11 @@ internal sealed class ControllerLoop : IDisposable {
 #pragma warning disable CA1031 // resilience: see above
             catch (Exception ex) {
                 if (_pollFaults.Failed(ex.Message) == ForgetReadingsAfterFailedPolls) {
-                    _controller.ForgetReadings();
+                    try {
+                        _controller.ForgetReadings();
+                    } catch (Exception forgetError) {
+                        _log.Write(string.Format(CultureInfo.InvariantCulture, "forget readings err C{0}: {1}", _index, forgetError.Message));
+                    }
                 }
             }
 #pragma warning restore CA1031
@@ -205,10 +209,12 @@ internal sealed class ControllerLoop : IDisposable {
     }
 
     // A controller that stops answering fails every tick, once a second, until it comes back. Each
-    // different failure is logged the first time it happens in a run of failures, and the end of the
-    // run once with how many ticks failed, so a controller that is gone for an hour writes a few
-    // lines, not one a second.
+    // run logs examples of distinct failures, and its end once with how many ticks failed, so a
+    // controller that is gone for an hour writes a few lines, not one a second.
     private sealed class FaultLog {
+        // A driver's error text can contain a new time or sequence number on every failed tick.
+        // Remember representative diagnostics for a single outage and always count every failure.
+        private const int MaximumMessages = 8;
         private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.Ordinal);
         private readonly string _what;
         private readonly int _index;
@@ -224,7 +230,7 @@ internal sealed class ControllerLoop : IDisposable {
         // The number of ticks that have failed in this run of failures, this one included.
         public int Failed(string message) {
             _failures++;
-            if (_seen.Add(message)) {
+            if (_seen.Count < MaximumMessages && _seen.Add(message)) {
                 _log.Write(string.Format(CultureInfo.InvariantCulture, "{0} err C{1}: {2}", _what, _index, message));
             }
 

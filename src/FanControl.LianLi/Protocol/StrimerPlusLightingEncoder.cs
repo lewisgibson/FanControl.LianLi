@@ -21,8 +21,7 @@ namespace FanControl.LianLi.Protocol;
 /// register is set and port 0 enabled, which hands the LEDs to the motherboard's ARGB header the
 /// way L-Connect hands them over.
 /// </remarks>
-internal static class StrimerPlusLightingEncoder
-{
+internal static class StrimerPlusLightingEncoder {
     // Every Uni-family report starts with report id 0xE0 (224). The Strimer Plus exposes
     // 2 channels x 6 ports = 12 logical ports.
     private const byte ReportId = 0xE0;
@@ -69,16 +68,13 @@ internal static class StrimerPlusLightingEncoder
     /// the two that hand its LEDs to the motherboard when <paramref name="motherboardArgbSync"/>.
     /// Ports outside 0-11 are ignored. Returns an empty list when no port is configured.
     /// </summary>
-    public static IReadOnlyList<LightingTransfer> Encode(IReadOnlyList<LightingPortState> ports, bool motherboardArgbSync = false)
-    {
-        if (ports is null)
-        {
+    public static IReadOnlyList<LightingTransfer> Encode(IReadOnlyList<LightingPortState> ports, bool motherboardArgbSync = false) {
+        if (ports is null) {
             throw new ArgumentNullException(nameof(ports));
         }
 
         var transfers = new List<LightingTransfer>();
-        if (motherboardArgbSync)
-        {
+        if (motherboardArgbSync) {
             transfers.Add(new LightingTransfer(isFeature: true, new byte[] { ReportId, 0x10, ArgbSyncMode, 1, 0, 0 }));
             transfers.Add(EncodeSinglePortEnable(0));
             return transfers;
@@ -88,18 +84,15 @@ internal static class StrimerPlusLightingEncoder
         int configuredCount = 0;
         int lastPort = 0;
 
-        foreach (LightingPortState port in ports)
-        {
-            if (port.Port < 0 || port.Port >= PortCount)
-            {
+        foreach (LightingPortState port in ports) {
+            if (port.Port < 0 || port.Port >= PortCount) {
                 continue;
             }
 
             transfers.Add(EncodeEffect(port));
 
             LightingTransfer? colour = EncodeColour(port);
-            if (colour != null)
-            {
+            if (colour != null) {
                 transfers.Add(colour.Value);
             }
 
@@ -108,8 +101,7 @@ internal static class StrimerPlusLightingEncoder
             lastPort = port.Port;
         }
 
-        if (configuredCount == 0)
-        {
+        if (configuredCount == 0) {
             return transfers;
         }
 
@@ -119,8 +111,7 @@ internal static class StrimerPlusLightingEncoder
 
     // SetEffectSetting: a fixed 6-byte feature report {0xE0, 0x10|port, mode, speed, direction, brightness}.
     // The mode integer is the wire byte directly (no lookup table).
-    private static LightingTransfer EncodeEffect(LightingPortState port)
-    {
+    private static LightingTransfer EncodeEffect(LightingPortState port) {
         byte brightness = port.Brightness == BrightnessLowest ? BrightnessOff : (byte)port.Brightness;
         byte direction = port.Direction == DirectionNone ? DirectionRight : (byte)port.Direction;
         byte[] report =
@@ -137,19 +128,16 @@ internal static class StrimerPlusLightingEncoder
 
     // SetColorSetting: a variable-length output report {0xE0, 0x30|port, R,B,G, R,B,G, ...} -
     // note the wire order is R,B,G (green and blue swapped). Skipped when there are no colours.
-    private static LightingTransfer? EncodeColour(LightingPortState port)
-    {
+    private static LightingTransfer? EncodeColour(LightingPortState port) {
         IReadOnlyList<RgbColor> colors = ExpandColours(port);
-        if (colors.Count == 0)
-        {
+        if (colors.Count == 0) {
             return null;
         }
 
         byte[] report = new byte[2 + (colors.Count * 3)];
         report[0] = ReportId;
         report[1] = (byte)(0x30 | (port.Port & 0x0F));
-        for (int i = 0; i < colors.Count; i++)
-        {
+        for (int i = 0; i < colors.Count; i++) {
             int offset = 2 + (i * 3);
             report[offset] = colors[i].R;
             report[offset + 1] = colors[i].B;
@@ -159,24 +147,19 @@ internal static class StrimerPlusLightingEncoder
         return new LightingTransfer(isFeature: false, report);
     }
 
-    private static IReadOnlyList<RgbColor> ExpandColours(LightingPortState port)
-    {
-        if (RainbowPaletteModes.Contains(port.Mode))
-        {
+    private static IReadOnlyList<RgbColor> ExpandColours(LightingPortState port) {
+        if (RainbowPaletteModes.Contains(port.Mode)) {
             return RainbowPalette;
         }
 
-        if (SingleColourModes.Contains(port.Mode))
-        {
-            if (port.Colors.Count == 0)
-            {
+        if (SingleColourModes.Contains(port.Mode)) {
+            if (port.Colors.Count == 0) {
                 return Array.Empty<RgbColor>();
             }
 
             RgbColor single = port.Colors[0];
             var repeated = new RgbColor[MaxLedCountPerPort];
-            for (int i = 0; i < MaxLedCountPerPort; i++)
-            {
+            for (int i = 0; i < MaxLedCountPerPort; i++) {
                 repeated[i] = single;
             }
 
@@ -187,16 +170,14 @@ internal static class StrimerPlusLightingEncoder
     }
 
     // Single-port enable latch: feature report {0xE0, 0x20|port, 0, 0}.
-    private static LightingTransfer EncodeSinglePortEnable(int port)
-    {
+    private static LightingTransfer EncodeSinglePortEnable(int port) {
         byte[] report = { ReportId, (byte)(0x20 | (port & 0x0F)), 0, 0 };
         return new LightingTransfer(isFeature: true, report);
     }
 
     // Multi-port enable latch: feature report {0xE0, 0x2C, maskHigh, maskLow} where 0x2C is
     // 0x20 | 12 (the multi-port form) and the 12-bit mask has one bit set per enabled port.
-    private static LightingTransfer EncodeMultiPortEnable(int portMask)
-    {
+    private static LightingTransfer EncodeMultiPortEnable(int portMask) {
         byte[] report =
         {
             ReportId,

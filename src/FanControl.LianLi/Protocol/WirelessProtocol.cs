@@ -253,7 +253,7 @@ internal static class WirelessProtocol {
 
         // QuerryMasterMac: the ticks are summed as an int and scaled by 0.625 into an int.
         int ticks = (reply[7] << 24) + (reply[8] << 16) + (reply[9] << 8) + reply[10];
-        return new WirelessMasterReply(mac, (int)(ticks * ClockMillisecondsPerTick));
+        return new WirelessMasterReply(mac, (int)(ticks * ClockMillisecondsPerTick), (reply[11] << 8) | reply[12]);
     }
 
     /// <summary>
@@ -319,7 +319,8 @@ internal static class WirelessProtocol {
             records.Add(DecodeRecord(reply, offset, unreportedPwmAsFull: true));
         }
 
-        return new WirelessDeviceList(total, records);
+        int? firmware = (reply[2] & 0x80) == 0 ? (int?)null : ((reply[2] & 0x7f) << 8) | reply[3];
+        return new WirelessDeviceList(total, records, firmware);
     }
 
     /// <summary>
@@ -395,7 +396,8 @@ internal static class WirelessProtocol {
         // RefreshList reads a device that reports no PWM at all while its first fan's speed has a
         // high byte (fans_speed[0] is the high byte of slot 0's RPM, tested after the flag nibble is
         // masked off) as running at 100 on every slot. The wired SetStatus does not.
-        if (unreportedPwmAsFull && pwm[0] == 0 && pwm[1] == 0 && pwm[2] == 0 && pwm[3] == 0 && (reply[offset + 28] & RpmHighByteMask) > 0) {
+        bool inferred = unreportedPwmAsFull && pwm[0] == 0 && pwm[1] == 0 && pwm[2] == 0 && pwm[3] == 0 && (reply[offset + 28] & RpmHighByteMask) > 0;
+        if (inferred) {
             for (int slot = 0; slot < SlotsPerGroup; slot++) {
                 pwm[slot] = UnreportedPwm;
             }
@@ -416,7 +418,7 @@ internal static class WirelessProtocol {
             reply[offset + 40],
             rightAttached,
             themeSwitches,
-            lightingFollowsMotherboard);
+            lightingFollowsMotherboard, inferred);
     }
 
     /// <summary>
@@ -429,6 +431,19 @@ internal static class WirelessProtocol {
     /// </summary>
     public static byte[] EncodeSpeedPayload(
         byte[] deviceMac, byte[] masterMac, int receiverType, int channel, int bindIndex, byte[] pwm) {
+        if (bindIndex <= 0 || bindIndex > byte.MaxValue) {
+            throw new ArgumentOutOfRangeException(nameof(bindIndex), "The bind index is 1-255; 0 unbinds the group.");
+        }
+        return EncodeAddressPayload(deviceMac, masterMac, receiverType, channel, bindIndex, pwm);
+    }
+
+#if ENABLE_LIGHTING
+    /// <summary>The manual unpair command clears both route fields and retains the observed duties.</summary>
+    internal static byte[] EncodeUnpairPayload(WirelessDeviceRecord target, int channel)
+        => EncodeAddressPayload(target.Mac, new byte[MacLength], 0, channel, 0, target.Pwm);
+#endif
+
+    private static byte[] EncodeAddressPayload(byte[] deviceMac, byte[] masterMac, int receiverType, int channel, int bindIndex, byte[] pwm) {
         if (deviceMac is null) {
             throw new ArgumentNullException(nameof(deviceMac));
         }
@@ -447,10 +462,6 @@ internal static class WirelessProtocol {
 
         if (pwm.Length != SlotsPerGroup) {
             throw new ArgumentException("A group has " + SlotsPerGroup + " slots.", nameof(pwm));
-        }
-
-        if (bindIndex <= 0 || bindIndex > byte.MaxValue) {
-            throw new ArgumentOutOfRangeException(nameof(bindIndex), "The bind index is 1-255; 0 unbinds the group.");
         }
 
         // Payload layout: 0 header, 1 command, 2-7 device address, 8-13 master address, 14 receiver

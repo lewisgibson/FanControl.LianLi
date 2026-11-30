@@ -70,13 +70,22 @@ internal sealed class FakeEnumerator : IDeviceEnumerator {
         }
 
         var result = new List<LocatedDevice>();
-        foreach (LocatedDevice device in _devices) {
-            if (Contains(vendorIds, device.VendorId) && Contains(productIds, device.ProductId)) {
-                result.Add(device);
+        lock (_lock) {
+            foreach (LocatedDevice device in _devices) {
+                if (Contains(vendorIds, device.VendorId) && Contains(productIds, device.ProductId)) {
+                    result.Add(device);
+                }
             }
         }
 
         return result;
+    }
+
+    public void ReplaceDevices(params LocatedDevice[] devices) {
+        lock (_lock) {
+            _devices.Clear();
+            _devices.AddRange(devices);
+        }
     }
 
     public IDeviceTransport Open(LocatedDevice info) {

@@ -525,6 +525,35 @@ public sealed class WirelessDeviceTableTests {
         Assert.Contains(table.Devices, d => d.MacText == "a00000000009");
     }
 
+#if ENABLE_LIGHTING
+    [Fact]
+    public void WhileLocked_ManagementSeesAddedTlFansWithoutChangingTheControlIdentity() {
+        var (table, _) = NewTable();
+        FakeWirelessRecord saved = Rec(1);
+        saved.FanTypes = new byte[] { 27, 0, 0, 0 };
+        table.Lock(new[] { Locked(saved) });
+        Assert.False(new WirelessDeviceOverview(table.Devices[0], WirelessDeviceRecord.FormatMac(Master)).Connected);
+
+        FakeWirelessRecord expanded = Rec(1);
+        expanded.FanCountByte = 3;
+        expanded.FanTypes = new byte[] { 27, 29, 30, 0 };
+        Read(table, expanded, Rec(2, receiver: 2));
+
+        WirelessDevice device = Assert.Single(table.Devices);
+        Assert.Equal(saved.FanTypes, device.Record.FanTypes);
+        Assert.Equal(1, device.TargetReceiverType);
+        var overview = new WirelessDeviceOverview(device, WirelessDeviceRecord.FormatMac(Master), verifiedRoute: true);
+        Assert.True(overview.CanConfigureTlLighting);
+        Assert.True(overview.Connected);
+        Assert.Equal(3, overview.FanCount);
+        Assert.Equal(Convert.ToBase64String(expanded.FanTypes), overview.FanTypes);
+        table.Unlock();
+        Read(table, saved);
+        Assert.Null(device.ObservedWhileLocked);
+        Assert.Equal(saved.FanTypes, device.Record.FanTypes);
+    }
+#endif
+
     // A water block's and a case's slots carry live readings, so they are read even while locked.
     [Theory]
     [InlineData(10)]

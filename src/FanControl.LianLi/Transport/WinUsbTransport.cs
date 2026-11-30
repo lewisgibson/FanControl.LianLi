@@ -251,11 +251,11 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
         // Gather 64-byte packets, keeping the first length bytes: until the device stops sending (an
         // IN transfer times out) where the policy reads the whole reply, otherwise the packets asked
-        // for and no more. A reply shorter than requested is returned zero-padded, as the HID stream
-        // read does; one longer is drained and the surplus discarded, as ReadAll does.
+        // for and no more. The dongle and receiver paths keep their fixed-size reply buffers; the
+        // pump decoder needs the actual payload size. Discard any surplus, as ReadAll does.
         OpenedInterface opened = _opened;
         byte[] buffer = new byte[length];
-        int packets = (length + WirelessProtocol.PacketLength - 1) / WirelessProtocol.PacketLength;
+        int packets = (length + _policy.ReadTransferSize - 1) / _policy.ReadTransferSize;
         int limit = _policy.ReadsWholeReply ? packets + DrainPacketLimit : packets;
         int timeout = CallMarginMilliseconds + ((limit + 1) * (int)_policy.ReadTimeoutMilliseconds);
         int total = 0;
@@ -293,6 +293,12 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         }
 
         RecordDrain(total - length);
+        // The pump's echo and payload share one packet. Its decoder must see the actual
+        // length, or an echo-only reply looks like a measured zero and motherboard control.
+        if (_policy == WinUsbPipePolicy.PumpMcu && total < buffer.Length) {
+            Array.Resize(ref buffer, total);
+        }
+
         return buffer;
     }
 
@@ -323,7 +329,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     // each: a read given up on stops instead of going on to a transfer the abort has already passed.
     private int GatherPackets(OpenedInterface opened, byte[] buffer, int limit, CancellationToken token, out int error) {
         error = 0;
-        byte[] packet = new byte[WirelessProtocol.PacketLength];
+        byte[] packet = new byte[_policy.ReadTransferSize];
         int total = 0;
         for (int read = 0; read < limit; read++) {
             token.ThrowIfCancellationRequested();
@@ -468,7 +474,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     private static OpenedInterface OpenInterface(
         IWinUsbApi api, string devicePath, WinUsbPipePolicy policy, CancellationToken token) {
         token.ThrowIfCancellationRequested();
-        SafeHandle device = api.OpenDevice(devicePath, out int error)
+        SafeHandle device = api.OpenDevice(devicePath, policy.Exclusive, out int error)
             ?? throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "Failed to open WinUSB device at {0} (error {1}).", devicePath, error));
 

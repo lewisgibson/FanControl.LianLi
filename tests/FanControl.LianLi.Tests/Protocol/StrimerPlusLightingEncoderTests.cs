@@ -12,25 +12,21 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// (rainbow palette / single colour x27 / passthrough), the brightness and direction folds, and
 /// the single- vs multi-port enable latch. Mode integers are the wire bytes directly.
 /// </summary>
-public sealed class StrimerPlusLightingEncoderTests
-{
+public sealed class StrimerPlusLightingEncoderTests {
     private static LightingPortState Port(int port, int mode, int speed, int direction, int brightness, params RgbColor[] colors)
         => new LightingPortState(port, mode, speed, direction, brightness, colors);
 
     private static RgbColor Rgb(int r, int g, int b) => new RgbColor((byte)r, (byte)g, (byte)b);
 
-    private static void AssertTransfer(LightingTransfer transfer, bool feature, byte[] expected)
-    {
+    private static void AssertTransfer(LightingTransfer transfer, bool feature, byte[] expected) {
         Assert.Equal(feature, transfer.IsFeature);
         Assert.Equal(expected, transfer.Report);
     }
 
     // Build the expected R,B,G colour output report for a port (green/blue swapped on the wire).
-    private static byte[] ColorReport(int port, params RgbColor[] colors)
-    {
+    private static byte[] ColorReport(int port, params RgbColor[] colors) {
         var bytes = new List<byte> { 0xE0, (byte)(0x30 | port) };
-        foreach (RgbColor c in colors)
-        {
+        foreach (RgbColor c in colors) {
             bytes.Add(c.R);
             bytes.Add(c.B);
             bytes.Add(c.G);
@@ -40,8 +36,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_MotherboardArgbSync_WritesTheSyncRegisterAndEnablesPortZero_AndNoEffect()
-    {
+    public void Encode_MotherboardArgbSync_WritesTheSyncRegisterAndEnablesPortZero_AndNoEffect() {
         // L-Connect's setMotherboardARGBSync: SetEffectSetting(0, 64, 1, 0, 0) then
         // SetEffectEnable(0, 0), and none of the saved effects.
         var ports = new[] { Port(port: 0, mode: 1, speed: 0, direction: 0, brightness: 0, Rgb(255, 0, 0)) };
@@ -54,8 +49,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_StaticColor_RepeatsTheColourAcross27Leds_ThenSinglePortEnable()
-    {
+    public void Encode_StaticColor_RepeatsTheColourAcross27Leds_ThenSinglePortEnable() {
         var ports = new[] { Port(port: 0, mode: 1, speed: 0, direction: 0, brightness: 0, Rgb(255, 0, 0)) };
 
         IReadOnlyList<LightingTransfer> transfers = StrimerPlusLightingEncoder.Encode(ports);
@@ -71,8 +65,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_ColourOrderIsRBG()
-    {
+    public void Encode_ColourOrderIsRBG() {
         // A passthrough mode (Tide_Individual = 30) sends the saved colours unchanged, R,B,G order.
         var ports = new[] { Port(port: 0, mode: 30, speed: 0, direction: 0, brightness: 0, Rgb(0x11, 0x22, 0x33)) };
 
@@ -83,8 +76,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_RainbowMode_UsesTheFixedSixColourPalette()
-    {
+    public void Encode_RainbowMode_UsesTheFixedSixColourPalette() {
         // Rainbow_Individual (5) replaces the saved colours with L-Connect's rainbow palette.
         var ports = new[] { Port(port: 2, mode: 5, speed: 0, direction: 0, brightness: 0, Rgb(1, 2, 3)) };
 
@@ -97,8 +89,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_BrightnessLowestFoldsToOff_AndDirectionNoneFoldsToRight()
-    {
+    public void Encode_BrightnessLowestFoldsToOff_AndDirectionNoneFoldsToRight() {
         var ports = new[] { Port(port: 0, mode: 30, speed: 2, direction: -1, brightness: 4) };
 
         IReadOnlyList<LightingTransfer> transfers = StrimerPlusLightingEncoder.Encode(ports);
@@ -108,8 +99,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_NoColours_SkipsTheColourReport()
-    {
+    public void Encode_NoColours_SkipsTheColourReport() {
         // A passthrough mode with no colours emits only the effect and the enable.
         var ports = new[] { Port(port: 0, mode: 30, speed: 0, direction: 0, brightness: 0) };
 
@@ -121,8 +111,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_MultiplePorts_EndsWithMultiPortEnableBitmask()
-    {
+    public void Encode_MultiplePorts_EndsWithMultiPortEnableBitmask() {
         var ports = new[]
         {
             Port(port: 0, mode: 30, speed: 0, direction: 0, brightness: 0, Rgb(1, 2, 3)),
@@ -137,8 +126,7 @@ public sealed class StrimerPlusLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_IgnoresOutOfRangePorts()
-    {
+    public void Encode_IgnoresOutOfRangePorts() {
         var ports = new[] { Port(port: 99, mode: 30, speed: 0, direction: 0, brightness: 0, Rgb(1, 2, 3)) };
 
         Assert.Empty(StrimerPlusLightingEncoder.Encode(ports));
@@ -149,8 +137,7 @@ public sealed class StrimerPlusLightingEncoderTests
         => Assert.Throws<System.ArgumentNullException>(() => StrimerPlusLightingEncoder.Encode(null!));
 
     [Fact]
-    public void Encode_SingleColourModeWithNoColourSaved_SendsTheEffectButNoColourReport()
-    {
+    public void Encode_SingleColourModeWithNoColourSaved_SendsTheEffectButNoColourReport() {
         var ports = new[] { Port(port: 3, mode: 1, speed: 0, direction: 0, brightness: 0) };
 
         IReadOnlyList<LightingTransfer> transfers = StrimerPlusLightingEncoder.Encode(ports);

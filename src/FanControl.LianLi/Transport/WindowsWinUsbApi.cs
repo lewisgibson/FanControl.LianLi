@@ -32,11 +32,11 @@ internal sealed class WindowsWinUsbApi : IWinUsbApi {
     private WindowsWinUsbApi() {
     }
 
-    public SafeHandle? OpenDevice(string devicePath, out int error) {
+    public SafeHandle? OpenDevice(string devicePath, bool exclusive, out int error) {
         SafeFileHandle opened = NativeMethods.CreateFile(
             devicePath,
             GenericRead | GenericWrite,
-            FileShareRead | FileShareWrite,
+            exclusive ? 0 : FileShareRead | FileShareWrite,
             IntPtr.Zero,
             OpenExisting,
             FileAttributeNormal | FileFlagOverlapped,

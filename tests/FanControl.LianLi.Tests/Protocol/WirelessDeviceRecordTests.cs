@@ -33,6 +33,14 @@ public sealed class WirelessDeviceRecordTests {
             themeSwitches: 0,
             lightingFollowsMotherboard: false);
 
+#if ENABLE_LIGHTING
+    [Fact]
+    public void EmptyGroupsAndOtherProductTypesDoNotAdvertiseIndividualTlLeds() {
+        Assert.False(Record(fanCount: 0).IsTlWirelessGroup);
+        Assert.False(Record(deviceType: 9).IsTlWirelessGroup);
+    }
+
+#endif
     [Fact]
     public void Constructor_CopiesEveryArray() {
         byte[] mac = (byte[])Mac.Clone();

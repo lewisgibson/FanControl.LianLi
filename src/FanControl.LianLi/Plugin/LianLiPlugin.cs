@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using FanControl.LianLi.Devices;
@@ -66,14 +67,28 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // Set by Initialize when another copy of the plugin drives the controllers: this instance then
     // registers nothing and leaves the devices alone. Read by Load and Update on FanControl's threads.
     private volatile bool _idle;
+    private DateTime _lastHardwareProbe;
+    private static readonly TimeSpan HardwareProbeInterval = TimeSpan.FromSeconds(2);
+    private volatile bool _waitingForHardware;
 
     // Where L-Connect's saved documents are: the machine's own in the host, a fixture in a test.
     private readonly LConnectLocations _lConnect;
 
 #if ENABLE_LIGHTING
-    // L-Connect's saved looks, read at the start of each Initialize and only read after that, by
+    // Wired looks are read on demand once per scan, including for a later stand-in, by
     // the builds and by any stand-in rebuilding a controller later.
-    private volatile IReadOnlyList<LConnectControllerConfiguration> _lightingConfigurations = Array.Empty<LConnectControllerConfiguration>();
+    private volatile Lazy<IReadOnlyList<LConnectControllerConfiguration>> _lightingConfigurations;
+    private readonly string? _nativeWirelessDirectory;
+    private readonly Func<object?> _desktopApplication;
+    private FanControlRgbMenu? _rgbMenu;
+    private volatile WirelessLcdConfiguration? _lcdConfiguration;
+    private volatile WirelessLcdWorker? _lcd;
+    private string[] _detectedLcdPanels = Array.Empty<string>();
+
+    internal IReadOnlyList<string> LcdPanels => _lcd?.PanelIds ?? Volatile.Read(ref _detectedLcdPanels);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, WirelessController> _wirelessManagement =
+        new System.Collections.Concurrent.ConcurrentDictionary<string, WirelessController>(StringComparer.Ordinal);
+    private volatile Dictionary<string, string?> _radioPartners = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 #endif
 
     /// <summary>
@@ -97,7 +112,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // enumeration probe that fails leaves a trace. A separate ctor because the enumerator and the
     // log are siblings the public ctor cannot reference from a single chained call.
     private LianLiPlugin(ILog log)
-        : this(new WindowsDeviceEnumerator(log), new DeviceCatalog(), new SystemClock(), new SystemDelay(), log, LConnectLocations.Machine, PluginRuntime.Process, PluginCopyGuard.Process) {
+        : this(new WindowsDeviceEnumerator(log, new HardwareSession(() => HardwareSession.Open(HardwareSession.Name))),
+            new DeviceCatalog(), new SystemClock(), new SystemDelay(), log, LConnectLocations.Machine, PluginRuntime.Process, PluginCopyGuard.Process) {
+#if ENABLE_LIGHTING
+        _nativeWirelessDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "FanControl.LianLi");
+#endif
     }
 
     /// <summary>Composition/test constructor that accepts fakes for every dependency.</summary>
@@ -109,7 +128,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         ILog log,
         LConnectLocations lConnect,
         PluginRuntime runtime,
-        PluginCopyGuard guard) {
+        PluginCopyGuard guard
+#if ENABLE_LIGHTING
+        , string? nativeWirelessDirectory = null, Func<object?>? desktopApplication = null
+#endif
+        ) {
         _enumerator = enumerator ?? throw new ArgumentNullException(nameof(enumerator));
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
@@ -118,6 +141,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         _lConnect = lConnect ?? throw new ArgumentNullException(nameof(lConnect));
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         _guard = guard ?? throw new ArgumentNullException(nameof(guard));
+#if ENABLE_LIGHTING
+        _lightingConfigurations = new Lazy<IReadOnlyList<LConnectControllerConfiguration>>(ReadLConnectLighting);
+        _nativeWirelessDirectory = nativeWirelessDirectory;
+        _desktopApplication = desktopApplication ?? FanControlLcdSensor.DesktopApplication;
+#endif
     }
 
     /// <summary>Plugin name shown in the FanControl UI. Each build variant advertises a
@@ -143,13 +171,29 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     /// </summary>
     public void Initialize() {
         lock (_sync) {
+            _waitingForHardware = false;
             _idle = !Activate();
+            Reset();
             if (_idle) {
-                Reset();
                 return;
             }
 
-            InitializeLocked();
+            if (_enumerator is WindowsDeviceEnumerator windows) {
+                if (!windows.TryStart()) {
+                    _lastHardwareProbe = _clock.UtcNow;
+                    _waitingForHardware = true;
+                    return;
+                }
+                _runtime.SetHardwareShutdown(this, windows.Stop);
+            }
+
+            try {
+                InitializeLocked();
+            } catch {
+                Reset();
+                _guard.Release(this);
+                throw;
+            }
         }
     }
 
@@ -187,7 +231,16 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // Whatever is running goes first: this instance's own last run, or an earlier instance's
     // that FanControl never closed because it had registered no sensors.
     private void Reset() {
+        _runtime.StopHardwareAdmission();
         _runtime.Stop();
+#if ENABLE_LIGHTING
+        _rgbMenu?.Dispose();
+        _rgbMenu = null;
+        _lcd = null;
+        _lcdConfiguration = null;
+        Volatile.Write(ref _detectedLcdPanels, Array.Empty<string>());
+        _wirelessManagement.Clear();
+#endif
         _controllers.Clear();
         _lateStandIns.Clear();
         _mayStillRegister = false;
@@ -195,7 +248,6 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     }
 
     private void InitializeLocked() {
-        Reset();
         _runtime.Restore(_log);
         _numberingEpoch = _runtime.NumberingEpoch;
         _runtime.ForgetExpired(_log);
@@ -213,7 +265,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // Lighting build only: read L-Connect's own saved look from its config directory
         // (opt-in). Absent (L-Connect not installed) or unreadable config means no looks, so
         // no lighting is driven at all.
-        _lightingConfigurations = ReadLConnectLighting();
+        _lightingConfigurations = new Lazy<IReadOnlyList<LConnectControllerConfiguration>>(ReadLConnectLighting);
 #endif
 
         // Every build also locates the 0x0416 command-packet controllers (Uni Fan TL, Galahad II),
@@ -221,6 +273,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // Lighting build also locates lighting-only products (Strimer Plus) to drive their
         // RGB. The enumerator requires both vendor and product to match, so listing a product id
         // here is what opts a family into discovery.
+        IReadOnlyList<int> vendorIds = _catalog.VendorIds;
         var productIds = new List<int>(_catalog.ProductIds);
         productIds.AddRange(_catalog.CommandPacketProductIds);
         productIds.AddRange(_catalog.WirelessProductIds);
@@ -228,12 +281,14 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         productIds.AddRange(_catalog.FlexReceiverProductIds);
 #if ENABLE_LIGHTING
         productIds.AddRange(_catalog.LightingProductIds);
+        productIds.Add(WirelessLcdProtocol.ProductId);
+        vendorIds = new List<int>(vendorIds) { WirelessLcdProtocol.VendorId };
 #endif
 
         IReadOnlyList<LocatedDevice> located;
         bool scanFailed = false;
         try {
-            located = _enumerator.Locate(_catalog.VendorIds, productIds);
+            located = _enumerator.Locate(vendorIds, productIds);
         }
 #pragma warning disable CA1031 // host boundary: a device scan failure must not crash FanControl
         catch (Exception ex) {
@@ -253,6 +308,20 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 #pragma warning restore CA1031
 
         int interfaceCount = located.Count;
+#if ENABLE_LIGHTING
+        // Share the normal initialization scan with the editor before HID deduplication or fan numbering.
+        var lcdIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fanInterfaces = new List<LocatedDevice>(located.Count);
+        foreach (LocatedDevice device in located) {
+            if (WirelessLcdProtocol.IsPanel(device.VendorId, device.ProductId)) {
+                _ = lcdIds.Add(WirelessLcdPanelId.FromPath(device.DevicePath));
+            } else {
+                fanInterfaces.Add(device);
+            }
+        }
+        Volatile.Write(ref _detectedLcdPanels, lcdIds.OrderBy(id => id, StringComparer.Ordinal).ToArray());
+        located = fanInterfaces;
+#endif
 
         // Collapse the several HID interfaces one physical controller can expose into a single
         // logical device, so one controller does not register a duplicate set of channel sensors.
@@ -298,8 +367,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                     // look once, never registering a controller or worker for it. Nothing waits on
                     // it, so it runs on a thread of its own instead of inside FanControl's
                     // Initialize, where a wedged one would hold the whole application up.
-                    IReadOnlyList<LConnectControllerConfiguration> configurations = _lightingConfigurations;
-                    new Thread(() => DriveLightingOnlyDevice(info, configurations)) { IsBackground = true, Name = "LianLiLightingOnly" }.Start();
+                    IReadOnlyList<LConnectControllerConfiguration> configurations = _lightingConfigurations.Value;
+                    _runtime.LightingOnly.Schedule(info.DevicePath, () => DriveLightingOnlyDevice(info, configurations), _log);
                     break;
 #endif
                 default:
@@ -316,15 +385,56 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         BuildAll(plans, scanFailed);
         _runtime.Persist(_log);
         _runtime.Start(this, _controllers.Select(controller => controller.Value).ToArray(), _log);
+#if ENABLE_LIGHTING
+        StartOptionalLighting(StartRgbMenu, "FanControl RGB editor menu unavailable");
+        StartOptionalLighting(StartWirelessLcd, "TL Wireless LCD setup failed");
+#endif
     }
 
-    // L-Connect drives one transmitter and one receiver - the first of each it finds - and so does
-    // the plugin; a dongle without a partner, or beyond the first pair, is logged and left alone.
-    // Where two kits are plugged in, the first transmitter and receiver by path may belong to
-    // different kits, and a receiver names no device of another kit's master. So the pair is the
-    // first transmitter and receiver Windows puts in the same physical device (their container),
-    // and only when no two share one, the first of each, as L-Connect takes them.
+    // The Lighting edition distinguishes every verifiable pair before opening a transport.
+    // Standard and ARGB retain their upstream single-controller selection.
     private void PlanWirelessPair(List<LocatedDevice> transmitters, List<LocatedDevice> receivers, List<ControllerPlan> plans) {
+#if ENABLE_LIGHTING
+        // Separate USB containers are normal on a single kit. Several kits of the same generation
+        // require a unique common container before we can route per-device ownership changes.
+        var partnersByPath = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        if (transmitters.Count > 0 && receivers.Count > 0) {
+            foreach (LocatedDevice endpoint in transmitters.Concat(receivers)) {
+                partnersByPath[endpoint.DevicePath] = null;
+            }
+        }
+        foreach (LocatedDevice tx in transmitters) {
+            var sameGeneration = receivers.Where(rx => rx.VendorId == tx.VendorId).ToArray();
+            LocatedDevice? rx = null;
+            if (sameGeneration.Length == 1 && transmitters.Count(t => t.VendorId == tx.VendorId) == 1) {
+                rx = sameGeneration[0];
+            } else if (tx.ContainerId != null && transmitters.Count(t => t.VendorId == tx.VendorId
+                && string.Equals(t.ContainerId, tx.ContainerId, StringComparison.OrdinalIgnoreCase)) == 1) {
+                var partners = sameGeneration.Where(r => string.Equals(r.ContainerId, tx.ContainerId, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (partners.Length == 1) {
+                    rx = partners[0];
+                }
+            }
+            if (rx != null) {
+                plans.Add(new ControllerPlan(DeviceKind.WirelessTransmitter, tx, rx) { HasVerifiedRadioRoute = true });
+                partnersByPath[tx.DevicePath] = rx.DevicePath;
+                partnersByPath[rx.DevicePath] = tx.DevicePath;
+            }
+        }
+        _radioPartners = partnersByPath;
+        if (partnersByPath.Count > 0) {
+            foreach (var route in partnersByPath.Where(entry => entry.Value is null)) {
+                _log.Write("  wireless interface without an unambiguous partner, skipped: " + route.Key);
+            }
+            return;
+        }
+        foreach (LocatedDevice endpoint in transmitters) {
+            _log.Write("  wireless transmitter without a receiver, skipped: " + endpoint.DevicePath);
+        }
+        foreach (LocatedDevice endpoint in receivers) {
+            _log.Write("  wireless receiver without a transmitter, skipped: " + endpoint.DevicePath);
+        }
+#else
         LocatedDevice? transmitter = null;
         LocatedDevice? receiver = null;
         foreach (LocatedDevice candidate in transmitters) {
@@ -346,8 +456,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
         LogUnused(transmitters, transmitter, receivers.Count > 0, "transmitter", "receiver");
         LogUnused(receivers, receiver, transmitters.Count > 0, "receiver", "transmitter");
+#endif
     }
 
+#if !ENABLE_LIGHTING
     private void LogUnused(List<LocatedDevice> dongles, LocatedDevice? used, bool paired, string role, string partner) {
         foreach (LocatedDevice dongle in dongles) {
             if (ReferenceEquals(dongle, used)) {
@@ -359,6 +471,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 : "  wireless " + role + " without a " + partner + ", skipped: " + dongle.DevicePath);
         }
     }
+#endif
 
     // Build every planned controller side by side under one deadline, at the index it keeps for
     // the life of the process, and register it; remember each one built, so a later scan that
@@ -404,7 +517,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // late like any other. A pair another scan is still building is not waited for (the gate
         // starts settled): what it has recorded so far decides, and its own report puts anything
         // else right (OnSensorsReported).
-        var wirelessPlan = new WirelessPlanGate(!owned.Any(i => plans[i].Kind == DeviceKind.WirelessTransmitter));
+        var wirelessPlan = new WirelessPlanGate(owned.Count(i => plans[i].Kind == DeviceKind.WirelessTransmitter));
         var builds = new Func<IFanDevice>[owned.Count];
         for (int b = 0; b < owned.Count; b++) {
             ControllerPlan plan = plans[owned[b]];
@@ -801,22 +914,25 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private WirelessController BuildWirelessController(ControllerPlan plan, int index) {
         LocatedDevice transmitterInfo = plan.Devices[0];
         LocatedDevice receiverInfo = plan.Devices[1];
+#if ENABLE_LIGHTING
+        // A remembered controller can outlive its scan. It must not reopen a mismatched or
+        // ambiguous pair after updated device enumeration, including through a stand-in.
+        var routes = _radioPartners;
+        if (transmitterInfo.VendorId != receiverInfo.VendorId
+            || (routes.TryGetValue(transmitterInfo.DevicePath, out string? rx) && !string.Equals(rx, receiverInfo.DevicePath, StringComparison.OrdinalIgnoreCase))
+            || (routes.TryGetValue(receiverInfo.DevicePath, out string? tx) && !string.Equals(tx, transmitterInfo.DevicePath, StringComparison.OrdinalIgnoreCase))) {
+            throw new InvalidOperationException("The wireless controller's current USB pair is ambiguous.");
+        }
+#endif
         // Every build reads the saved channel, pump and fan screen settings, so the master stays on
         // the user's channel and driving a wireless pump or an LCD FLEX group leaves its screens as
         // they set them. Only the Lighting build reads the saved effects and the per-device sync
         // switches. A bad file costs only its own feature.
 #if ENABLE_LIGHTING
-        const bool readsEffects = true;
+        IWirelessConfigurationSource configuration = (IWirelessConfigurationSource?)ReadNativeWireless() ?? CreateWirelessConfiguration();
 #else
-        const bool readsEffects = false;
+        IWirelessConfigurationSource configuration = CreateWirelessConfiguration();
 #endif
-        var configuration = new LConnectWirelessConfiguration(
-            _lConnect.WirelessDirectory,
-            _lConnect.DeviceDirectory,
-            _lConnect.WirelessPumpSettingPath,
-            _lConnect.WirelessFanScreenSettingPath,
-            readsEffects,
-            _log);
 
         // The controller owns both dongles once it is made. Until then they are closed here on any
         // failure - the receiver refusing to open, or the controller's first reads throwing - since
@@ -826,7 +942,12 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         WirelessController controller;
         try {
             receiver = _enumerator.Open(receiverInfo);
-            controller = new WirelessController(index, transmitter, receiver, configuration, _clock, _delay, _log, _runtime.WirelessState);
+            controller = new WirelessController(index, transmitter, receiver, configuration, _clock, _delay, _log,
+#if ENABLE_LIGHTING
+                _runtime.RadioStateFor(plan), _runtime.WirelessState, plan.HasVerifiedRadioRoute);
+#else
+                _runtime.WirelessState);
+#endif
         } catch {
             receiver?.Dispose();
             transmitter.Dispose();
@@ -834,6 +955,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         }
 
         controller.TopologyChanged += (_, _) => OnSensorsReported(plan, index, controller, "a wireless device checked in after the scan");
+#if ENABLE_LIGHTING
+        _wirelessManagement[plan.Key] = controller;
+#endif
         _log.Write(string.Format(
             CultureInfo.InvariantCulture,
             "  controller wireless master={0} channel={1} devices={2} controls={3} fans={4} lit={5} transmitter={6} receiver={7}",
@@ -847,6 +971,15 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             receiverInfo.DevicePath));
         return controller;
     }
+
+    private LConnectWirelessConfiguration CreateWirelessConfiguration() => new LConnectWirelessConfiguration(
+        _lConnect.WirelessDirectory, _lConnect.DeviceDirectory, _lConnect.WirelessPumpSettingPath, _lConnect.WirelessFanScreenSettingPath,
+#if ENABLE_LIGHTING
+        true,
+#else
+        false,
+#endif
+        _log);
 
     // Open a Uni 0x0CF2 controller and apply its saved lighting (Lighting build). A device that
     // fails to open throws to Register, which skips it instead of crashing the host; once the
@@ -866,8 +999,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // (OpenRGB, the motherboard) left it. The look is volatile on the device, so it is also
         // replayed whenever the transport reconnects a re-enumerated (possibly reset) controller -
         // the same guarded apply, driven on the worker thread through the controller's replay.
-        _ = ApplyLighting(transport, info, _lightingConfigurations);
-        controller.ReplayOnReconnect(() => ApplyLighting(transport, info, _lightingConfigurations));
+        _ = ApplyLighting(transport, info, _lightingConfigurations.Value);
+        controller.ReplayOnReconnect(() => ApplyLighting(transport, info, _lightingConfigurations.Value));
 #endif
         AssertManualMode(controller, info);
         DetectPopulation(controller, info);
@@ -1134,9 +1267,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             // a poll only ever takes the reply that echoes its handshake. ApplyLighting never throws.
             IDeviceTransport ownedTransport = transport;
             transport = null;
-            _ = ApplyLighting(ownedTransport, info, _lightingConfigurations);
+            _ = ApplyLighting(ownedTransport, info, _lightingConfigurations.Value);
             // And again whenever the transport reconnects a re-enumerated (possibly reset) device.
-            controller.ReplayOnReconnect(() => ApplyLighting(ownedTransport, info, _lightingConfigurations));
+            controller.ReplayOnReconnect(() => ApplyLighting(ownedTransport, info, _lightingConfigurations.Value));
 #else
             transport = null; // ownership passed to the controller, which disposes it
 #endif
@@ -1175,6 +1308,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             return;
         }
 
+        if (_waitingForHardware) {
+            container.TempSensors.Add(new WaitingSensor());
+            return;
+        }
+
         // Each sensor id is registered once, under the controller it belongs to. A FLEX chain has
         // the same ids on its USB receiver and on the dongles, and between the scan and this call
         // the radio may have taken it or let it go; the controller that drives it now remembers it
@@ -1192,6 +1330,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // reading this pass registered, and its reading can be registered after it (a fan group's by
         // the loop below its channels, a FLEX chain's by the other controller that has its ids).
         var controls = new List<KeyValuePair<IFanDevice, int>>();
+#if ENABLE_LIGHTING
+        var lcdTemperatures = new List<TemperatureSensor>();
+        var labels = ReadWirelessLabels();
+#endif
         foreach (KeyValuePair<string, IFanDevice> entry in _controllers) {
             Registering?.Invoke(entry.Key);
             IFanDevice controller = entry.Value;
@@ -1216,7 +1358,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             if (controller is IFanSpeedSource speeds) {
                 for (int f = 0; f < speeds.FanSpeedCount; f++) {
                     if (Registers(entry.Key, speeds.DescribeFanSpeed(f).Id, owners, registered)) {
-                        container.FanSensors.Add(new FanSpeedSensor(speeds, f));
+                        container.FanSensors.Add(new FanSpeedSensor(speeds, f
+#if ENABLE_LIGHTING
+                            , LabelFor(labels, speeds.DescribeFanSpeed(f).Id, reading: true)
+#endif
+                            ));
                     }
                 }
             }
@@ -1226,11 +1372,19 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             if (controller is ITemperatureSource temperatures) {
                 for (int t = 0; t < temperatures.TemperatureCount; t++) {
                     if (Registers(entry.Key, temperatures.DescribeTemperature(t).Id, owners, registered)) {
-                        container.TempSensors.Add(new TemperatureSensor(temperatures, t));
+                        var sensor = new TemperatureSensor(temperatures, t);
+                        container.TempSensors.Add(sensor);
+#if ENABLE_LIGHTING
+                        lcdTemperatures.Add(sensor);
+#endif
                     }
                 }
             }
         }
+
+#if ENABLE_LIGHTING
+        _lcdConfiguration?.BindLocal(lcdTemperatures.Cast<IPluginSensor>().Concat(container.FanSensors), Name);
+#endif
 
         // FanControl identifies a plugin's sensor by the plugin's name, a slash and the sensor's own
         // id, and takes a control's paired fan sensor as that whole identifier, compared as it stands.
@@ -1242,7 +1396,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             }
 
             container.ControlSensors.Add(new ControlSensor(
-                control.Key, control.Value, _runtime.Wake, _runtime.WirelessState, hasReading ? Name + "/" + descriptor.RpmId : null));
+                control.Key, control.Value, _runtime.Wake, _runtime.WirelessState, hasReading ? Name + "/" + descriptor.RpmId : null
+#if ENABLE_LIGHTING
+                , LabelFor(labels, descriptor.ControlId, reading: false)
+#endif
+                ));
         }
 
         // Published before the memory is compared against the pass, and under the memory's own
@@ -1326,6 +1484,15 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             return;
         }
 
+        if (_waitingForHardware) {
+            RetryHardware();
+            return;
+        }
+
+#if ENABLE_LIGHTING
+        _lcdConfiguration?.Publish(_clock.UtcNow);
+#endif
+
         if (_guard.OwnFileRemoved()) {
             _runtime.RequestRefresh("a newer copy of the plugin removed this copy's file, so a refresh hands it the fans", _log);
         }
@@ -1336,10 +1503,36 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         }
     }
 
+    private void RetryHardware() {
+        bool available;
+        lock (_sync) {
+            DateTime now = _clock.UtcNow;
+            if (!_waitingForHardware || ClockSpan.Since(now, _lastHardwareProbe) < HardwareProbeInterval) { return; }
+            _lastHardwareProbe = now;
+            // A new scan must register the real fan sensors. Probe briefly and release so the
+            // plugin instance created by FanControl can take the claim in Initialize.
+            // Only an enumerator with a hardware session can enter this path.
+            var windows = (WindowsDeviceEnumerator)_enumerator;
+            available = windows.TryStart();
+            if (available) { windows.Stop(); }
+        }
+        if (available) { RefreshRequested?.Invoke(); }
+    }
+
     /// <summary>Stop the worker and release the controllers, and the claim on driving them, if this instance is the one running them.</summary>
     public void Close() {
         lock (_sync) {
+            _waitingForHardware = false;
+            _runtime.StopHardwareAdmission(this);
             _runtime.StopIfOwnedBy(this);
+#if ENABLE_LIGHTING
+            _rgbMenu?.Dispose();
+            _rgbMenu = null;
+            _lcd = null;
+            _lcdConfiguration = null;
+            Volatile.Write(ref _detectedLcdPanels, Array.Empty<string>());
+            _wirelessManagement.Clear();
+#endif
             _guard.Release(this);
             _controllers.Clear();
             _standInKeys.Clear();
@@ -1354,6 +1547,93 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     }
 
 #if ENABLE_LIGHTING
+    private void StartOptionalLighting(Action<string> start, string failure) {
+        try {
+            if (_nativeWirelessDirectory is string directory) {
+                start(directory);
+            }
+        }
+#pragma warning disable CA1031 // Optional features must fail independently after the cooling worker starts.
+        catch (Exception ex) {
+            _log.Write(failure + ": " + ex.Message);
+        }
+#pragma warning restore CA1031
+    }
+
+    private void StartRgbMenu(string directory) {
+        object? application = _desktopApplication();
+        if (application is null) { return; }
+        _rgbMenu = FanControlRgbMenu.Start(application, () => {
+            object? owner = WpfLightingView.Get(application, "MainWindow");
+            LightingEditorWindow.Open(owner, directory, _lConnect, FanControlLcdSensor.DesktopTemperatures(application, _log),
+                RequestLightingRefresh, _log, CurrentWirelessDevices, lcdPanels: CurrentLcdPanels, lcdFirmware: CurrentLcdFirmware,
+                lcdStatus: CurrentLcdStatus);
+        }, _log);
+    }
+
+    private void RequestLightingRefresh() => _runtime.RequestRefresh("Lighting settings saved", _log);
+    private WirelessDeviceOverview[] WirelessDevices() => _wirelessManagement.Values.SelectMany(controller => controller.ManagementDevices).ToArray();
+    private IReadOnlyList<WirelessDeviceOverview> CurrentWirelessDevices() => _runtime.ActivePlugin?.WirelessDevices() ?? Array.Empty<WirelessDeviceOverview>();
+    private IReadOnlyList<string> CurrentLcdPanels() => _runtime.ActivePlugin?.LcdPanels ?? Array.Empty<string>();
+    private string? CurrentLcdFirmware(string id) => _runtime.ActivePlugin?._lcd?.Firmware(id);
+    private (DateTime? Frame, DateTime? Sample, bool Off) CurrentLcdStatus(string? id) => _runtime.ActivePlugin?._lcd?.Status(id) ?? default;
+
+    private Dictionary<string, LightingEditorStore.DeviceLabel> ReadWirelessLabels() {
+        try {
+            if (_nativeWirelessDirectory is string directory) { return new LightingEditorStore(directory).ReadDeviceLabels(); }
+        } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Runtime.Serialization.SerializationException) {
+            _log.Write("Wireless display names unavailable: " + ex.Message);
+        }
+        return new Dictionary<string, LightingEditorStore.DeviceLabel>(StringComparer.Ordinal);
+    }
+
+    internal static string? LabelFor(Dictionary<string, LightingEditorStore.DeviceLabel> labels, string id, bool reading) {
+        if (labels.Count == 0) { return null; }
+        foreach (var label in labels) {
+            if (string.IsNullOrWhiteSpace(label.Value.Name)) { continue; }
+            if (!reading && id == WirelessSensorIds.GroupControlId(label.Key)) { return label.Value.Name; }
+            if (reading) {
+                for (int slot = 0; slot < WirelessProtocol.SlotsPerGroup; slot++) {
+                    if (id == WirelessSensorIds.FanId(label.Key, slot)) {
+                        string fan = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "de" ? "Lüfter" : "Fan";
+                        return label.Value.Name + " · " + fan + " " + (slot + 1).ToString(CultureInfo.CurrentCulture);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private NativeWirelessConfiguration? ReadNativeWireless() {
+        if (_nativeWirelessDirectory is not string directory
+            || !File.Exists(Path.Combine(directory, NativeWirelessConfiguration.InventoryName))) {
+            return null;
+        }
+
+        try {
+            NativeWirelessConfiguration configuration = NativeWirelessConfiguration.Open(directory, _log, CreateWirelessConfiguration);
+            configuration.Refresh(_clock.UtcNow);
+            _log.Write("Using the native TL Wireless RGB inventory.");
+            return configuration;
+        }
+#pragma warning disable CA1031 // An invalid optional inventory must not interrupt fans.
+        catch (Exception ex) {
+            _log.Write("Native wireless RGB inventory could not open: " + ex.Message);
+            return null;
+        }
+#pragma warning restore CA1031
+    }
+
+    private void StartWirelessLcd(string directory) {
+        // Resolve WPF only if a desktop-backed sensor is used; retain the result between samples.
+        var desktop = new Lazy<object?>(_desktopApplication);
+        var configuration = new WirelessLcdConfiguration(new LightingEditorStore(directory), () => desktop.Value, _clock, _log, () => Volatile.Read(ref RefreshRequested));
+        if (configuration.Configured) {
+            _lcd = _runtime.StartLcd(this, () => new WirelessLcdWorker(_enumerator, _clock, _delay, _log, configuration.Select));
+            _lcdConfiguration = _lcd != null ? configuration : null;
+        }
+    }
+
     // The product ids this build drives lighting for: the Uni fan families (SL, AL, SL-Infinity,
     // SL v2, AL v2, and the Redragon SL variant), the lighting-only Strimer Plus, and the 0x0416
     // controllers (Uni Fan TL, Galahad II Trinity and Vision, HydroShift LCD). A located device of
@@ -1374,23 +1654,21 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // optional: if L-Connect is not installed the directory is absent and no lighting is
     // driven; an unreadable config is logged and lighting is disabled instead of risking a
     // wrong look. Fan control is never affected either way.
-    private IReadOnlyList<LConnectControllerConfiguration> ReadLConnectLighting()
-    {
-        try
-        {
-            IReadOnlyList<LConnectControllerConfiguration> configurations =
-                LConnectConfigurationReader.Read(_lConnect.DeviceDirectory);
-            if (configurations.Count > 0)
-            {
+    private IReadOnlyList<LConnectControllerConfiguration> ReadLConnectLighting() {
+        try {
+            IReadOnlyList<LConnectControllerConfiguration>? local = _nativeWirelessDirectory is string directory
+                ? new LightingEditorStore(directory).ReadWiredLooks() : null;
+            IReadOnlyList<LConnectControllerConfiguration> configurations = local ?? LConnectConfigurationReader.Read(_lConnect.DeviceDirectory);
+            if (configurations.Count > 0) {
                 _log.Write(string.Format(
-                    CultureInfo.InvariantCulture, "Lighting: read {0} L-Connect controller look(s)", configurations.Count));
+                    CultureInfo.InvariantCulture, "Lighting: read {0} wired controller look(s) from {1}", configurations.Count,
+                    local is null ? "L-Connect" : "the local lighting inventory"));
             }
 
             return configurations;
         }
 #pragma warning disable CA1031 // opt-in feature: a bad lighting config disables lighting, never breaks fan control
-        catch (Exception ex)
-        {
+        catch (Exception ex) {
             _log.Write("Lighting: config read failed, lighting disabled: " + ex.Message);
             return Array.Empty<LConnectControllerConfiguration>();
         }
@@ -1411,28 +1689,27 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // device's lighting is done - applied, or nothing to apply - and false when the writes
     // failed, so the controller's reconnect replay keeps the look owed and tries it again.
     private bool ApplyLighting(
-        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations)
-    {
+        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations) {
         LConnectControllerConfiguration? match = null;
-        foreach (LConnectControllerConfiguration configuration in configurations)
-        {
-            if (info.DevicePath.IndexOf(configuration.InstanceToken, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
+        string? instance = LConnectConfigurationReader.ExtractInstanceToken(info.DevicePath);
+        foreach (LConnectControllerConfiguration configuration in configurations) {
+            if (string.Equals(instance, configuration.InstanceToken, StringComparison.OrdinalIgnoreCase)) {
+                if (match != null) {
+                    _log.Write("lighting skipped: multiple saved looks match the same device instance");
+                    return true;
+                }
                 match = configuration;
-                break;
             }
         }
 
-        if (match is null)
-        {
+        if (match is null) {
             return true;
         }
 
         // Choose the encoder by the located device's hardware-read product id (authoritative),
         // not one parsed from the config file. An unsupported family is left as-is.
         IReadOnlyList<LightingTransfer> transfers;
-        switch (info.ProductId)
-        {
+        switch (info.ProductId) {
             case SlInfinityProductId:
                 transfers = SlInfinityLightingEncoder.Encode(match.Ports, match.Quantity, match.MotherboardArgbSync, match.MergeOrder);
                 break;
@@ -1454,15 +1731,13 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 transfers = StrimerPlusLightingEncoder.Encode(match.Ports, match.MotherboardArgbSync);
                 break;
             case TlFanProductId:
-                if (match.MotherboardArgbSync)
-                {
+                if (match.MotherboardArgbSync) {
                     _log.Write(string.Format(
                         CultureInfo.InvariantCulture, "  lighting left to the motherboard for {0}: L-Connect writes a TL hub nothing when its sync switch is on", match.InstanceToken));
                     return true;
                 }
 
-                if (match.TlFans is null || match.TlFans.Count == 0)
-                {
+                if (match.TlFans is null || match.TlFans.Count == 0) {
                     // Only per-fan TL looks replay; a purely grouped/merged saved look carries no
                     // per-fan address here, so there is nothing to drive.
                     _log.Write(string.Format(
@@ -1474,15 +1749,13 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 break;
             case Galahad2PerformanceProductId:
             case Galahad2RegularProductId:
-                if (match.MotherboardArgbSync)
-                {
+                if (match.MotherboardArgbSync) {
                     // With the switch on the look is not what shows, only the source byte on each
                     // light is: L-Connect writes whatever it holds for a half that was never saved,
                     // its own default look, so the handover does not depend on a saved look.
                     Galahad2FanLightingState fan = match.GalahadFan ?? Galahad2FanLightingState.LConnectDefault;
                     IReadOnlyList<Galahad2PumpLightingState> pumps = match.GalahadPumps ?? new[] { Galahad2PumpLightingState.LConnectDefault };
-                    if (match.GalahadFan is null || match.GalahadPumps is null)
-                    {
+                    if (match.GalahadFan is null || match.GalahadPumps is null) {
                         _log.Write(string.Format(
                             CultureInfo.InvariantCulture,
                             "  lighting handed to the motherboard for {0} with L-Connect's default {1} light, since none was saved",
@@ -1494,8 +1767,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                     break;
                 }
 
-                if (match.GalahadFan is null || match.GalahadPumps is null)
-                {
+                if (match.GalahadFan is null || match.GalahadPumps is null) {
                     _log.Write(string.Format(
                         CultureInfo.InvariantCulture, "  lighting skipped for {0}: incomplete Galahad look saved", match.InstanceToken));
                     return true;
@@ -1506,8 +1778,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             case Galahad2Protocol.VisionProductId:
             case Galahad2Protocol.VisionV2ProductId:
                 Galahad2ScreenLightingState? screen = match.GalahadScreen;
-                if (screen != null && screen.IsDynamicMode)
-                {
+                if (screen != null && screen.IsDynamicMode) {
                     // L-Connect recolours a dynamic ring every second from a CPU, GPU, pump or
                     // coolant reading; with none to hand, the ring keeps whatever it shows.
                     _log.Write(string.Format(
@@ -1515,8 +1786,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                     screen = null;
                 }
 
-                if (match.GalahadFan is null && screen is null)
-                {
+                if (match.GalahadFan is null && screen is null) {
                     _log.Write(string.Format(
                         CultureInfo.InvariantCulture, "  lighting skipped for {0}: no Vision look saved", match.InstanceToken));
                     return true;
@@ -1527,8 +1797,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             case Galahad2Protocol.HydroShiftLcdProductId:
             case Galahad2Protocol.HydroShiftLcdRgbProductId:
             case Galahad2Protocol.HydroShiftLcdTlProductId:
-                if (match.GalahadFan is null)
-                {
+                if (match.GalahadFan is null) {
                     _log.Write(string.Format(
                         CultureInfo.InvariantCulture, "  lighting skipped for {0}: no HydroShift LCD fan look saved", match.InstanceToken));
                     return true;
@@ -1547,8 +1816,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
         // A lighting write the device rejects must not drop the device: lighting is opt-in and
         // isolated, so disable it for this device and let fan control (if any) proceed.
-        try
-        {
+        try {
             LightingReplay.Apply(transport, transfers);
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -1558,8 +1826,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             return true;
         }
 #pragma warning disable CA1031 // opt-in feature: a lighting write fault disables lighting for this controller, never breaks its fan control
-        catch (Exception ex)
-        {
+        catch (Exception ex) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "  lighting apply failed for {0}, fan control continues: {1}",
@@ -1576,17 +1843,14 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
     // Drive a lighting-only device (no fan protocol, e.g. Strimer Plus): open it, apply the saved
     // look, then dispose - nothing owns it afterwards since there is no fan control to keep alive.
-    private void DriveLightingOnlyDevice(LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations)
-    {
+    private void DriveLightingOnlyDevice(LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations) {
         IDeviceTransport? transport = null;
-        try
-        {
+        try {
             transport = _enumerator.Open(info);
             _ = ApplyLighting(transport, info, configurations);
         }
 #pragma warning disable CA1031 // host boundary: a lighting-only device that fails to open is skipped, never fatal
-        catch (Exception ex)
-        {
+        catch (Exception ex) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "  lighting-only open failed pid=0x{0:x4}: {1}",
@@ -1595,13 +1859,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         }
 #pragma warning restore CA1031
 
-        try
-        {
+        try {
             transport?.Dispose();
         }
 #pragma warning disable CA1031 // host boundary: this runs on the plugin's own thread, where an escaping exception would end FanControl's process
-        catch (Exception ex)
-        {
+        catch (Exception ex) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "  lighting-only close failed pid=0x{0:x4}: {1}",
@@ -1617,22 +1879,22 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // start when the scan builds no pair.
     private sealed class WirelessPlanGate {
         private readonly object _gate = new object();
-        private bool _settled;
+        private int _remaining;
 
-        public WirelessPlanGate(bool settled) {
-            _settled = settled;
+        public WirelessPlanGate(int remaining) {
+            _remaining = remaining;
         }
 
         public void Settled() {
             lock (_gate) {
-                _settled = true;
+                _remaining--;
                 Monitor.PulseAll(_gate);
             }
         }
 
         public void Await() {
             lock (_gate) {
-                while (!_settled) {
+                while (_remaining > 0) {
                     Monitor.Wait(_gate);
                 }
             }

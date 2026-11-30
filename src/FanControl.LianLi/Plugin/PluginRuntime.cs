@@ -73,6 +73,11 @@ internal sealed class PluginRuntime {
 
     private object? _owner;
     private KeepAliveWorker? _worker;
+    private Action? _hardwareShutdown;
+    private object? _hardwareOwner;
+#if ENABLE_LIGHTING
+    private WirelessLcdWorker? _lcdWorker;
+#endif
     private string? _refreshReason;
     private DateTime? _lastRefresh;
 
@@ -85,6 +90,22 @@ internal sealed class PluginRuntime {
     /// <summary>What the wireless controller keeps across the new one each refresh builds: its channel, save schedule and switched screens.</summary>
     public WirelessProcessState WirelessState { get; } = new WirelessProcessState();
 
+#if ENABLE_LIGHTING
+    internal LightingOnlyQueue LightingOnly { get; } = new LightingOnlyQueue();
+
+    private readonly Dictionary<string, WirelessProcessState> _radioStates = new Dictionary<string, WirelessProcessState>(StringComparer.OrdinalIgnoreCase);
+
+    internal WirelessProcessState RadioStateFor(ControllerPlan plan) {
+        string key = plan.Devices[0].ContainerId ?? plan.Key;
+        lock (_sync) {
+            if (!_radioStates.TryGetValue(key, out WirelessProcessState? radio)) {
+                _radioStates.Add(key, radio = new WirelessProcessState());
+            }
+            return radio;
+        }
+    }
+#endif
+
     /// <summary>
     /// How often the worker's loops tick, when not the worker's own once a second; a test lengthens
     /// it to see that a wake alone brings a write forward.
@@ -93,6 +114,22 @@ internal sealed class PluginRuntime {
 
     /// <summary>The one runtime of this process, shared by every plugin instance the host creates.</summary>
     public static PluginRuntime Process { get; } = new PluginRuntime(new SystemClock(), RememberedControllerFile.Machine);
+
+    internal void SetHardwareShutdown(object owner, Action stop) {
+        lock (_sync) {
+            _hardwareOwner = owner;
+            _hardwareShutdown = stop;
+        }
+    }
+
+    internal void StopHardwareAdmission(object? owner = null) {
+        lock (_sync) {
+            if (owner != null && !ReferenceEquals(owner, _hardwareOwner)) { return; }
+            _hardwareShutdown?.Invoke();
+            _hardwareShutdown = null;
+            _hardwareOwner = null;
+        }
+    }
 
     /// <summary>
     /// Read what earlier runs remembered, once per process; later calls do nothing, unless the file
@@ -112,7 +149,13 @@ internal sealed class PluginRuntime {
             _restoring = true;
         }
 
-        IReadOnlyList<StoredController>? read = _store.Load(log);
+        IReadOnlyList<StoredController>? read;
+        try {
+            read = _store.Load(log);
+        } catch {
+            lock (_sync) { _restoring = false; }
+            throw;
+        }
         lock (_sync) {
             _restoring = false;
             _restored = read != null;
@@ -264,28 +307,69 @@ internal sealed class PluginRuntime {
     /// </summary>
     public void Stop() {
         KeepAliveWorker? worker;
+#if ENABLE_LIGHTING
+        WirelessLcdWorker? lcd;
+#endif
         lock (_sync) {
             worker = _worker;
             _worker = null;
             _owner = null;
+#if ENABLE_LIGHTING
+            LightingOnly.CancelPending();
+            lcd = _lcdWorker;
+            _lcdWorker = null;
+#endif
         }
 
         worker?.Dispose();
+#if ENABLE_LIGHTING
+        lcd?.Dispose();
+#endif
     }
 
     /// <summary>Stop the running worker only if <paramref name="owner"/> started it.</summary>
     public void StopIfOwnedBy(object owner) {
         KeepAliveWorker? worker = null;
+#if ENABLE_LIGHTING
+        WirelessLcdWorker? lcd = null;
+#endif
         lock (_sync) {
             if (ReferenceEquals(_owner, owner)) {
                 worker = _worker;
                 _worker = null;
                 _owner = null;
+#if ENABLE_LIGHTING
+                LightingOnly.CancelPending();
+                lcd = _lcdWorker;
+                _lcdWorker = null;
+#endif
             }
         }
 
         worker?.Dispose();
+#if ENABLE_LIGHTING
+        lcd?.Dispose();
+#endif
     }
+
+#if ENABLE_LIGHTING
+    /// <summary>Attach the optional display loop to the same process owner as the fan loops.</summary>
+    public WirelessLcdWorker? StartLcd(object owner, Func<WirelessLcdWorker> createWorker) {
+        if (owner is null) { throw new ArgumentNullException(nameof(owner)); }
+        if (createWorker is null) { throw new ArgumentNullException(nameof(createWorker)); }
+        lock (_sync) {
+            if (ReferenceEquals(_owner, owner) && _lcdWorker is null) {
+                // Device handles are opened only on the running thread.
+                var worker = createWorker();
+                worker.Start();
+                _lcdWorker = worker;
+                return worker;
+            }
+        }
+
+        return null;
+    }
+#endif
 
     /// <summary>
     /// Start a worker over <paramref name="controllers"/> on behalf of <paramref name="owner"/>,
@@ -300,10 +384,17 @@ internal sealed class PluginRuntime {
             ? new KeepAliveWorker(controllers, log, interval)
             : new KeepAliveWorker(controllers, log);
         KeepAliveWorker? previous;
+#if ENABLE_LIGHTING
+        WirelessLcdWorker? previousLcd;
+#endif
         lock (_sync) {
             previous = _worker;
             _worker = worker;
             _owner = owner;
+#if ENABLE_LIGHTING
+            previousLcd = _lcdWorker;
+            _lcdWorker = null;
+#endif
 
             // The instance starting the worker has not loaded yet: what the last one registered is
             // FanControl's until this one's Load replaces it, and a claim made before then is that
@@ -312,7 +403,18 @@ internal sealed class PluginRuntime {
         }
 
         previous?.Dispose();
-        worker.Start();
+#if ENABLE_LIGHTING
+        previousLcd?.Dispose();
+#endif
+        // Close or a newer refresh may have retired this worker while the previous
+        // controller was finishing a USB call. Never start a worker it already released.
+        lock (_sync) {
+            if (ReferenceEquals(_worker, worker)) {
+                worker.Start();
+            } else {
+                log.Write("controller startup superseded during shutdown of the previous worker");
+            }
+        }
     }
 
     /// <summary>
@@ -347,6 +449,12 @@ internal sealed class PluginRuntime {
             return _worker != null && ReferenceEquals(_owner, owner);
         }
     }
+
+#if ENABLE_LIGHTING
+    internal LianLiPlugin? ActivePlugin {
+        get { lock (_sync) { return _owner as LianLiPlugin; } }
+    }
+#endif
 
     /// <summary>Have the worker run a tick now instead of at its next interval: a target changed.</summary>
     public void Wake() {

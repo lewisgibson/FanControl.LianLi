@@ -50,9 +50,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     private readonly int[] _target = { -1, -1 };          // commanded duty %, -1 = unassigned
     private readonly int[] _lastWritten = { -2, -2 };     // last duty written
     private readonly DateTime[] _lastWriteUtc = { DateTime.MinValue, DateTime.MinValue };
-    private readonly float?[] _rpm = new float?[2];       // last measured RPM, null until one is read
+    private readonly WiredReading[] _rpm = new WiredReading[Channels];
     private readonly bool[] _rpmImplausible = { false, false }; // last read rejected as garbage
-    private float? _coolant;                              // last coolant temperature, null when not measured
+    private WiredReading _coolant;
 
     // The transport generation this cooler was last set up under. A newer one means the transport
     // lost its handle to the device after that; the cooler needs no setup writes of its own, but a
@@ -139,14 +139,14 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     /// <summary>Read the last measured RPM for a channel, or null until one is read.</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _rpm[channel];
+            return _rpm[channel].Read(_clock.UtcNow);
         }
     }
 
     /// <inheritdoc />
     public float? GetTemperature(int index) {
         lock (_lock) {
-            return _coolant;
+            return _coolant.Read(_clock.UtcNow);
         }
     }
 
@@ -197,10 +197,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     public void ForgetReadings() {
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _rpm[ch] = null;
+                _rpm[ch] = default;
             }
 
-            _coolant = null;
+            _coolant = default;
         }
     }
 
@@ -222,7 +222,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
             UpdateRpm(FanChannel, reading.FanRpm, ref transitions);
             UpdateRpm(PumpChannel, reading.PumpRpm, ref transitions);
             if (_reportsCoolant) {
-                _coolant = reading.CoolantTemperature;
+                _coolant = reading.CoolantTemperature is float value ? new WiredReading(value, _clock.UtcNow) : default;
             }
         }
 
@@ -343,7 +343,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     // on a garbage read, and log each onset/recovery transition once.
     private void UpdateRpm(int channel, int rpm, ref List<string>? transitions) {
         if (ChannelReadDecision.IsPlausible(rpm)) {
-            _rpm[channel] = rpm;
+            _rpm[channel] = new WiredReading(rpm, _clock.UtcNow);
             if (_rpmImplausible[channel]) {
                 _rpmImplausible[channel] = false;
                 (transitions ??= new List<string>()).Add(string.Format(
@@ -352,7 +352,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
         } else if (!_rpmImplausible[channel]) {
             _rpmImplausible[channel] = true;
             (transitions ??= new List<string>()).Add(string.Format(
-                CultureInfo.InvariantCulture, "G{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, channel, rpm, ChannelReadDecision.Describe(_rpm[channel])));
+                CultureInfo.InvariantCulture, "G{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, channel, rpm, ChannelReadDecision.Describe(_rpm[channel].Read(_clock.UtcNow))));
         }
     }
 }

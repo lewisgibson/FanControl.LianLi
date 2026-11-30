@@ -245,7 +245,7 @@ public class WindowsNativeApiTests {
 
     [WindowsFact]
     public void WinUsbApi_OpeningAPathNothingIsOn_FailsWithTheWin32Error() {
-        Assert.Null(WindowsWinUsbApi.Instance.OpenDevice(@"\\?\usb#vid_ffff&pid_ffff#nowhere#{2c63e7a4-6d6e-4b0e-8f3d-1d8e5f0a9b71}", out int error));
+        Assert.Null(WindowsWinUsbApi.Instance.OpenDevice(@"\\?\usb#vid_ffff&pid_ffff#nowhere#{2c63e7a4-6d6e-4b0e-8f3d-1d8e5f0a9b71}", false, out int error));
 
         Assert.Contains(error, NotThere);
     }

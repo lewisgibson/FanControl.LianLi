@@ -10,11 +10,9 @@ namespace FanControl.LianLi.Protocol;
 /// <see cref="Direction"/>, and <see cref="Brightness"/> are the raw L-Connect enum values; unlike
 /// the pump, the fan mode is the wire byte directly (no modulo). Colours are written R,G,B.
 /// </summary>
-internal sealed class Galahad2FanLightingState
-{
+internal sealed class Galahad2FanLightingState {
     /// <summary>Create the saved fan-light state.</summary>
-    public Galahad2FanLightingState(int mode, int speed, int direction, int brightness, int numberOfLed, bool syncToPump, IReadOnlyList<RgbColor> colors)
-    {
+    public Galahad2FanLightingState(int mode, int speed, int direction, int brightness, int numberOfLed, bool syncToPump, IReadOnlyList<RgbColor> colors) {
         Mode = mode;
         Speed = speed;
         Direction = direction;

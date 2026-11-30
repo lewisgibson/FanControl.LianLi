@@ -16,8 +16,7 @@ namespace FanControl.LianLi.Devices;
 /// the user handed that controller's LEDs to the motherboard's ARGB header
 /// (<see cref="MotherboardArgbSync"/>). The encoder is chosen later by the located device's product id.
 /// </summary>
-internal sealed class LConnectControllerConfiguration
-{
+internal sealed class LConnectControllerConfiguration {
     /// <summary>Create a controller look from its parsed L-Connect settings.</summary>
     public LConnectControllerConfiguration(
         string instanceToken,
@@ -28,10 +27,8 @@ internal sealed class LConnectControllerConfiguration
         IReadOnlyList<Galahad2PumpLightingState>? galahadPumps = null,
         bool motherboardArgbSync = false,
         Galahad2ScreenLightingState? galahadScreen = null,
-        IReadOnlyList<int>? mergeOrder = null)
-    {
-        if (string.IsNullOrEmpty(instanceToken))
-        {
+        IReadOnlyList<int>? mergeOrder = null) {
+        if (string.IsNullOrEmpty(instanceToken)) {
             throw new ArgumentException("Instance token is required.", nameof(instanceToken));
         }
 
@@ -48,7 +45,7 @@ internal sealed class LConnectControllerConfiguration
 
     /// <summary>
     /// The USB instance token (e.g. <c>71d6ab5</c>) from the saved <c>DeviceID</c>. A located
-    /// controller matches when this token appears in its OS device path.
+    /// controller matches when its OS interface has the same complete instance token.
     /// </summary>
     public string InstanceToken { get; }
 

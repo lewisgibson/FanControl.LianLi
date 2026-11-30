@@ -27,7 +27,8 @@ internal sealed class WirelessDeviceRecord {
         byte commandSequence,
         bool rightAttached,
         byte themeSwitches,
-        bool lightingFollowsMotherboard) {
+        bool lightingFollowsMotherboard,
+        bool pwmInferred = false) {
         Mac = Copy(mac, WirelessProtocol.MacLength, nameof(mac));
         MasterMac = Copy(masterMac, WirelessProtocol.MacLength, nameof(masterMac));
         Channel = channel;
@@ -55,6 +56,7 @@ internal sealed class WirelessDeviceRecord {
         RightAttached = rightAttached;
         ThemeSwitches = themeSwitches;
         LightingFollowsMotherboard = lightingFollowsMotherboard;
+        PwmInferred = pwmInferred;
         MacText = FormatMac(Mac);
         Kind = KindOf(deviceType);
     }
@@ -101,6 +103,26 @@ internal sealed class WirelessDeviceRecord {
 
     /// <summary>Each slot's current PWM on the device's 0-255 scale, as L-Connect reads it.</summary>
     public byte[] Pwm { get; }
+
+    /// <summary>Whether the device supplied zeros and the fan-speed reader substituted its compatibility value.</summary>
+    internal bool PwmInferred { get; }
+
+#if ENABLE_LIGHTING
+    /// <summary>Only populated TL Wireless strips have the 26-LED-per-fan layout.</summary>
+    internal bool IsTlWirelessGroup {
+        get {
+            if (Kind != WirelessDeviceKind.FanGroup || FanCount == 0) {
+                return false;
+            }
+            for (int slot = 0; slot < FanCount; slot++) {
+                if (WirelessProtocol.FamilyOf(FanTypes[slot]) != WirelessFanFamily.TlV2) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+#endif
 
     /// <summary>The command sequence number the device last acknowledged.</summary>
     public byte CommandSequence { get; }
@@ -175,7 +197,8 @@ internal sealed class WirelessDeviceRecord {
             CommandSequence,
             RightAttached,
             ThemeSwitches,
-            LightingFollowsMotherboard);
+            LightingFollowsMotherboard,
+            PwmInferred);
     }
 
     /// <summary>Whether the device's current effect is the one with the given index.</summary>

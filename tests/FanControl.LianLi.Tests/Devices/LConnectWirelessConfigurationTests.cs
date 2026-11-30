@@ -36,6 +36,21 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     private readonly string _screenFile;
     private readonly FakeLogger _log = new FakeLogger();
 
+    [Fact]
+    public void OversizedOptionalSettingsAreIgnoredBeforeParsing() {
+        const string master = "112233445566";
+        const string group = "a0000000000a";
+        File.WriteAllText(Path.Combine(_wireless, master + ".config"), "7" + new string(' ', 4096));
+        File.WriteAllText(Path.Combine(_wireless, group + ".effect"), SavedEffect + new string(' ', 390 * 1024));
+        File.WriteAllText(Path.Combine(_wireless, "savedDevices.config"), new string(' ', 1024 * 1024 + 1));
+        var configuration = Configuration();
+
+        Assert.Null(configuration.FindChannel(master));
+        Assert.Null(configuration.FindEffect(group));
+        Assert.Null(configuration.FindLockedDevices(master));
+        Assert.Equal(3, _log.Messages.Count(message => message.Contains("Settings document is too large.")));
+    }
+
     public LConnectWirelessConfigurationTests() {
         _root = Path.Combine(Path.GetTempPath(), "lianli-wireless-config-" + Guid.NewGuid().ToString("N"));
         _wireless = Path.Combine(_root, "slv3", "config");

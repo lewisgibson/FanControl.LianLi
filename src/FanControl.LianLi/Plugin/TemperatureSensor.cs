@@ -26,5 +26,8 @@ internal sealed class TemperatureSensor : IPluginSensor {
 
     public float? Value { get; private set; }
 
-    public void Update() => Value = _source.GetTemperature(_index);
+    public void Update() => Value = Read();
+
+    /// <summary>Read the worker's current cache without changing the registered sensor.</summary>
+    internal float? Read() => _source.GetTemperature(_index);
 }

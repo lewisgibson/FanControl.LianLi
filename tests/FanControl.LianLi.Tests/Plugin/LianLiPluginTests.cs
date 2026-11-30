@@ -29,6 +29,23 @@ public class LianLiPluginTests {
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator)
         => new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), new FakeLogger(), LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
 
+#if ENABLE_LIGHTING
+    [Fact]
+    public void EditorUsesTheInitializationSnapshotWithoutOpeningUnconfiguredPanelsOrRenumberingFans() {
+        var usb = new FakeEnumerator(new LocatedDevice(0x1CBE, 6, "front", null), new LocatedDevice(0x1CBE, 6, "FRONT", null), Sli(0));
+        using var plugin = NewPlugin(usb);
+        plugin.Initialize();
+        usb.FailLocate = true;
+        var snapshot = plugin.LcdPanels;
+        Assert.Equal(new[] { WirelessLcdPanelId.FromPath("front") }, snapshot);
+        usb.ReplaceDevices(new LocatedDevice(0x1CBE, 6, "other", null));
+        Assert.Same(snapshot, plugin.LcdPanels);
+        Assert.Equal(new[] { Sli(0).DevicePath }, usb.OpenedPaths);
+        plugin.Close();
+        Assert.Empty(plugin.LcdPanels);
+    }
+#endif
+
     private static LocatedDevice Sli(int index)
         => new LocatedDevice(0x0CF2, 0xA102, "fake/" + index, null);
 
@@ -740,6 +757,37 @@ public class LianLiPluginTests {
         plugin.Close();
     }
 
+#if ENABLE_LIGHTING
+    [Fact]
+    public void WirelessRegistrationAppliesLocalNameAndLeavesTheRpmPairingIntact() {
+        using var directory = new LConnectDirectory();
+        string storage = directory.Locations.DataDirectory;
+        var enumerator = new FakeEnumerator(WirelessTransmitter(), WirelessReceiver()) { ConfigureTransport = SeedWirelessDongles };
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), log, directory.Locations,
+            new PluginRuntime(clock, new FakeRememberedControllerStore()), CopyGuardFixture.Alone(), storage);
+        plugin.Initialize();
+        var original = new FakeSensorsContainer();
+        plugin.Load(original);
+        var initial = Assert.Single(original.ControlSensors);
+        string address = Assert.IsType<string>(WirelessSensorIds.TryChainAddress(initial.Id));
+        new LightingEditorStore(storage).SaveDeviceLabel(address, "Front top", "", null);
+        var current = new FakeSensorsContainer();
+        plugin.Load(current);
+        var named = Assert.IsAssignableFrom<FanControl.Plugins.IPluginControlSensor2>(Assert.Single(current.ControlSensors));
+        Assert.Equal(initial.Id, named.Id);
+        Assert.Equal("Front top", named.Name);
+        Assert.All(current.FanSensors, sensor => Assert.StartsWith("Front top · ", sensor.Name, StringComparison.Ordinal));
+        Assert.Contains(current.FanSensors, sensor => plugin.Name + "/" + sensor.Id == named.PairedFanSensorId);
+        System.IO.File.WriteAllText(System.IO.Path.Combine(storage, "wireless-device-labels.json"), "{");
+        var fallback = new FakeSensorsContainer();
+        plugin.Load(fallback);
+        Assert.Equal(initial.Name, Assert.Single(fallback.ControlSensors).Name);
+        Assert.Contains(log.Messages, line => line.Contains("Wireless display names unavailable", StringComparison.Ordinal));
+    }
+#endif
+
     [Fact]
     public void Initialize_ATlHubWhoseHandshakeFails_IsReleasedAndSkipped() {
         var logger = new FakeLogger();
@@ -904,13 +952,82 @@ public class LianLiPluginTests {
 
         plugin.Initialize();
 
+#if ENABLE_LIGHTING
+        Assert.Empty(enumerator.OpenedPaths);
+        Assert.Contains(logger.Messages, m => m.Contains("without an unambiguous partner"));
+        var stale = new ControllerPlan(DeviceKind.WirelessTransmitter, WirelessTransmitter(), WirelessReceiver());
+        Assert.Contains("ambiguous", Assert.Throws<InvalidOperationException>(() => plugin.Rebuild(stale, 0)).Message,
+            StringComparison.Ordinal);
+        Assert.Empty(enumerator.OpenedPaths);
+#else
         Assert.Equal(new[] { "fake/wireless/rx", "fake/wireless/tx" }, enumerator.OpenedPaths.OrderBy(path => path, StringComparer.Ordinal));
         Assert.Contains(logger.Messages, m => m.Contains("wireless transmitter not used (one pair is driven, as L-Connect does): fake/wireless/tx2"));
         Assert.Contains(logger.Messages, m => m.Contains("wireless receiver not used (one pair is driven, as L-Connect does): fake/wireless/rx2"));
+#endif
         plugin.Close();
     }
 
     // Two kits: the first transmitter by path is paired with its own kit's receiver, not the first.
+#if ENABLE_LIGHTING
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MixedDongleGenerationsRegisterOnlyTheGroupsBehindTheirOwnReceiver(bool secondFirstGenerationKit) {
+        LocatedDevice[] devices = {
+            new LocatedDevice(0x0416, 0x8040, "tx1", null, "a"),
+            new LocatedDevice(0x1a86, 0xe305, "rx2", null, "d"),
+            new LocatedDevice(0x1a86, 0xe304, "tx2", null, "c"),
+            new LocatedDevice(0x0416, 0x8041, "rx1", null, secondFirstGenerationKit ? "A" : "b"),
+        };
+        if (secondFirstGenerationKit) {
+            // The two first-generation receivers appear in the opposite order to their transmitters.
+            devices = new[] { new LocatedDevice(0x0416, 0x8041, "rx3", null, "e") }
+                .Concat(devices).Append(new LocatedDevice(0x0416, 0x8040, "tx3", null, "E")).ToArray();
+        }
+        var enumerator = new FakeEnumerator(devices);
+        enumerator.ConfigureTransport = (info, transport) => {
+            // Each receiver reports a group bound exclusively to the matching transmitter.
+            byte id = (byte)(info.DevicePath[2] - '0');
+            byte[] master = { 2, 3, 4, 5, 6, id };
+            if (WirelessProtocol.IsTransmitter(info.VendorId, info.ProductId)) {
+                transport.ReadReplies.Enqueue(MasterReply(master));
+                return;
+            }
+            byte[] record = WirelessProtocolTests.Record(new byte[] { 6, 5, 4, 3, 2, id }, master, 8, 1, 0, 1,
+                new byte[] { 28, 0, 0, 0 }, new[] { 900, 0, 0, 0 }, new byte[] { 85, 0, 0, 0 }, 0);
+            for (int pass = 0; pass < 8; pass++) { transport.ReadReplies.Enqueue(WirelessProtocolTests.ListReply(1, record)); }
+        };
+        using var plugin = NewPlugin(enumerator);
+        plugin.Initialize();
+        var sensors = new FakeSensorsContainer();
+        plugin.Load(sensors);
+        string[] expected = secondFirstGenerationKit
+            ? new[] { "LianLi/w060504030201/ctl", "LianLi/w060504030202/ctl", "LianLi/w060504030203/ctl" }
+            : new[] { "LianLi/w060504030201/ctl", "LianLi/w060504030202/ctl" };
+        Assert.Equal(expected,
+            sensors.ControlSensors.Select(c => c.Id).OrderBy(id => id, StringComparer.Ordinal));
+        Assert.Equal(devices.Length, enumerator.Opened.Count);
+        plugin.Close();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARememberedControllerCannotOpenAReceiverBelongingToAnotherKit(bool wrongGeneration) {
+        var tx = new LocatedDevice(0x0416, 0x8040, "tx-a", null, "{A}");
+        var rx = new LocatedDevice(0x0416, 0x8041, "rx-a", null, "{A}");
+        var enumerator = new FakeEnumerator(tx, rx) { ConfigureTransport = SeedWirelessDongles };
+        using var plugin = NewPlugin(enumerator);
+        plugin.Initialize();
+        int before = enumerator.OpenedPaths.Count;
+        var staleTx = wrongGeneration ? new LocatedDevice(0x1a86, 0xe304, "old-transmitter", null)
+            : new LocatedDevice(0x0416, 0x8040, "old-transmitter", null);
+        var stale = new ControllerPlan(DeviceKind.WirelessTransmitter, staleTx, rx);
+        Assert.Contains("ambiguous", Assert.Throws<InvalidOperationException>(() => plugin.Rebuild(stale, 20)).Message, StringComparison.Ordinal);
+        Assert.Equal(before, enumerator.OpenedPaths.Count);
+        plugin.Close();
+    }
+#endif
     [Fact]
     public void Initialize_PairsTheDonglesOfOneKit_ByTheirContainer() {
         var logger = new FakeLogger();
@@ -923,8 +1040,13 @@ public class LianLiPluginTests {
 
         plugin.Initialize();
 
+#if ENABLE_LIGHTING
+        Assert.Equal(new[] { "fake/wireless/rx", "fake/wireless/rx2", "fake/wireless/tx", "fake/wireless/tx2" },
+            enumerator.OpenedPaths.OrderBy(path => path, StringComparer.Ordinal));
+#else
         Assert.Equal(new[] { "fake/wireless/rx2", "fake/wireless/tx" }, enumerator.OpenedPaths.OrderBy(path => path, StringComparer.Ordinal));
         Assert.Contains(logger.Messages, m => m.Contains("wireless receiver not used (one pair is driven, as L-Connect does): fake/wireless/rx"));
+#endif
         plugin.Close();
     }
 

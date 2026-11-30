@@ -28,10 +28,12 @@ internal sealed class WinUsbPipePolicy {
     private const uint FlexReceiverWriteTimeoutMilliseconds = 2000;
     private const uint FlexReceiverReadTimeoutMilliseconds = 100;
 
-    private WinUsbPipePolicy(uint writeTimeoutMilliseconds, uint readTimeoutMilliseconds, bool readsWholeReply) {
+    private WinUsbPipePolicy(uint writeTimeoutMilliseconds, uint readTimeoutMilliseconds, bool readsWholeReply, bool exclusive = false, int readTransferSize = WirelessProtocol.PacketLength) {
         WriteTimeoutMilliseconds = writeTimeoutMilliseconds;
         ReadTimeoutMilliseconds = readTimeoutMilliseconds;
         ReadsWholeReply = readsWholeReply;
+        Exclusive = exclusive;
+        ReadTransferSize = readTransferSize;
     }
 
     /// <summary>The L-Wireless dongles: 100 ms per write, 50 ms per packet, a reply read to its end.</summary>
@@ -45,6 +47,17 @@ internal sealed class WinUsbPipePolicy {
     /// <summary>A FLEX or P28 V2 chain's USB receiver: 2000 ms per write, 100 ms for its one reply packet.</summary>
     public static WinUsbPipePolicy FlexReceiver { get; } =
         new WinUsbPipePolicy(FlexReceiverWriteTimeoutMilliseconds, FlexReceiverReadTimeoutMilliseconds, readsWholeReply: false);
+
+#if ENABLE_LIGHTING
+    /// <summary>The separate LCD bulk device has a single writer and short, optional replies.</summary>
+    public static WinUsbPipePolicy WirelessLcd { get; } = new WinUsbPipePolicy(200, 100, readsWholeReply: false, exclusive: true, readTransferSize: 512);
+#endif
+
+    /// <summary>Open without sharing when a device has one independent writer.</summary>
+    public bool Exclusive { get; }
+
+    /// <summary>Maximum bytes read in one native IN transfer.</summary>
+    public int ReadTransferSize { get; }
 
     /// <summary>The OUT pipe's transfer timeout.</summary>
     public uint WriteTimeoutMilliseconds { get; }
@@ -62,7 +75,11 @@ internal sealed class WinUsbPipePolicy {
 
     /// <summary>The policy for the WinUSB device with the given ids: the dongles' for anything that is not the pump MCU or a FLEX receiver.</summary>
     public static WinUsbPipePolicy For(int vendorId, int productId)
-        => HydroShiftCurveProtocol.IsPump(vendorId, productId) ? PumpMcu
+        =>
+#if ENABLE_LIGHTING
+            WirelessLcdProtocol.IsPanel(vendorId, productId) ? WirelessLcd :
+#endif
+            HydroShiftCurveProtocol.IsPump(vendorId, productId) ? PumpMcu
             : FlexReceiverProtocol.IsReceiver(vendorId, productId) ? FlexReceiver
             : Dongle;
 }

@@ -177,7 +177,7 @@ internal sealed class TlFanController : IFanDevice {
     /// <summary>Read the last measured RPM for a channel, or null until a plausible one is read (a fan whose discovery reading was garbage).</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _channels[channel].Rpm;
+            return _channels[channel].Rpm.Read(_clock.UtcNow);
         }
     }
 
@@ -231,7 +231,7 @@ internal sealed class TlFanController : IFanDevice {
     public void ForgetReadings() {
         lock (_lock) {
             foreach (Channel channel in _channels) {
-                channel.Rpm = null;
+                channel.Rpm = default;
             }
         }
     }
@@ -437,7 +437,7 @@ internal sealed class TlFanController : IFanDevice {
     private void UpdateRpm(int index, int rpm, ref List<string>? transitions) {
         Channel channel = _channels[index];
         if (ChannelReadDecision.IsPlausible(rpm)) {
-            channel.Rpm = rpm;
+            channel.Rpm = new WiredReading(rpm, _clock.UtcNow);
             if (channel.RpmImplausible) {
                 channel.RpmImplausible = false;
                 (transitions ??= new List<string>()).Add(string.Format(
@@ -446,7 +446,7 @@ internal sealed class TlFanController : IFanDevice {
         } else if (!channel.RpmImplausible) {
             channel.RpmImplausible = true;
             (transitions ??= new List<string>()).Add(string.Format(
-                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm)));
+                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm.Read(_clock.UtcNow))));
         }
     }
 
@@ -467,7 +467,7 @@ internal sealed class TlFanController : IFanDevice {
 
         public DateTime LastWriteUtc { get; set; } = DateTime.MinValue;
 
-        public float? Rpm { get; set; }                // last measured RPM, null until one is read
+        public WiredReading Rpm;
 
         public bool RpmImplausible { get; set; }       // last read rejected as garbage
     }

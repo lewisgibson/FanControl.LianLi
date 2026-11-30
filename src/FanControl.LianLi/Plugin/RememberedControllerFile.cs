@@ -53,11 +53,13 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
                 return Array.Empty<StoredController>();
             }
 
-            if (new FileInfo(_path).Length > MaximumBytes) {
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length > MaximumBytes) {
                 throw new FormatException("the file is larger than " + MaximumBytes + " bytes");
             }
 
-            return Parse(JsonValue.Parse(File.ReadAllText(_path, Encoding.UTF8)), log);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            return Parse(JsonValue.Parse(reader.ReadToEnd()), log);
         } catch (FormatException ex) {
             log.Write("remembered controllers not read from " + _path + ": " + ex.Message + "; it is replaced at the next save");
             return Array.Empty<StoredController>();

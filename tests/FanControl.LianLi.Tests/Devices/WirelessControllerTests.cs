@@ -277,6 +277,195 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(17, Controller.Channel);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReplacementNeverSendsThePreviousMastersSpeedOrSave(bool reopened) {
+        _rig.Records.Add(Group(1, fanType: 27));
+        Build();
+        Controller.SetTarget(0, 64);
+        Tick();
+        Assert.Single(SpeedPayloads());
+        _processState.SaveSchedule(_clock.UtcNow).EffectStreamed(_clock.UtcNow);
+        ClearWrites();
+
+        _rig.Master = Other;
+        if (reopened) { _rig.Transmitter.Generation++; }
+        _rig.Records.Clear();
+        _rig.Records.Add(Group(2, fanType: 27, master: Other));
+        Tick();
+        Assert.Equal(0x11, _rig.Transmitter.Writes[0][0]);
+        Assert.Empty(SpeedPayloads());
+        Controller.SetTarget(ControlIndex("LianLi/w" + MacText(2) + "/ctl"), 60);
+        Tick();
+        Assert.Equal(Other, Assert.Single(SpeedPayloads()).Payload[8..14]);
+        Controller.Dispose();
+        Assert.Empty(Payloads(0x15));
+    }
+
+    [Theory]
+    [InlineData("silence")]
+    [InlineData("starting")]
+    [InlineData("zero address")]
+    public void ReopenedHandleWaitsForIdentityAndResumesTheSameTarget(string reply) {
+        _rig.Records.Add(Group(1, fanType: 27));
+        Build();
+        Controller.SetTarget(0, 64);
+        Tick();
+        byte[] expected = Assert.Single(SpeedPayloads()).Payload;
+        ClearWrites();
+        _rig.Transmitter.Generation++;
+        _rig.MasterAnswers = reply != "silence";
+        _rig.MasterClockTicks = reply == "starting" ? 0u : 1600u;
+        _rig.Master = reply == "zero address" ? new byte[6] : Master;
+        Tick();
+        Tick();
+        Assert.All(_rig.Transmitter.Writes, p => Assert.Equal(0x11, p[0]));
+        Assert.Equal(2, _rig.Transmitter.Writes.Count);
+        Assert.Empty(_rig.Receiver.Writes);
+        ClearWrites();
+
+        _rig.MasterAnswers = true;
+        _rig.MasterClockTicks = 1600;
+        _rig.Master = Master;
+        Tick();
+        Assert.Equal(0x11, _rig.Transmitter.Writes[0][0]);
+        Assert.Equal(expected, Assert.Single(SpeedPayloads()).Payload);
+    }
+
+    [Fact]
+    public void AHandleLostDuringSpeedTransmissionBlocksOtherRadioWritesAndClosingSave() {
+        _rig.Records.Add(Group(1, fanType: 27));
+        _rig.Records.Add(Group(2, fanType: 27, receiver: 2));
+        Build();
+        Controller.SetTarget(0, 64);
+        Controller.SetTarget(1, 60);
+        _processState.SaveSchedule(_clock.UtcNow).EffectStreamed(_clock.UtcNow);
+        ClearWrites();
+        _rig.Transmitter.FailWrite = p => {
+            if (p[0] == 0x10 && _rig.Transmitter.Generation == 0) {
+                _rig.Transmitter.Generation++;
+                return true;
+            }
+            return false;
+        };
+        Tick();
+        Controller.Dispose();
+        Assert.Equal(0x11, Assert.Single(_rig.Transmitter.Writes)[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADisconnectDuringSpeedTransmissionKeepsBothPumpScreenAndFanColoursOwed(bool firstClockSent) {
+        _rig.Records.Add(LookDevice(pump: false));
+        _rig.Records.Add(Device(2, 10, receiver: 2));
+        Build();
+        if (firstClockSent) {
+            Tick();
+            Assert.Single(Payloads(0x14));
+        }
+        ClearWrites();
+        Controller.SetTarget(0, 64);
+        Controller.SetTarget(ControlIndex("LianLi/w" + MacText(2) + "/pump/ctl"), 50);
+        _rig.Transmitter.FailWrite = packet => {
+            if (packet[0] == 0x10 && packet[5] == 0x10) {
+                Lose(_rig.Transmitter);
+                return true;
+            }
+            return false;
+        };
+        Tick();
+        Assert.Equal(0x11, Assert.Single(_rig.Transmitter.Writes)[0]);
+        Assert.False(_processState.IsScreenSwitched(MacText(2)));
+        Assert.False(_processState.AreScreensColoured(MacText(1)));
+
+        Reopen(_rig.Transmitter);
+        Tick();
+        Assert.Single(Payloads(0x19));
+        Assert.Single(Payloads(0x14));
+        Assert.Empty(Payloads(0x28));
+        Tick();
+        Assert.Empty(Payloads(0x28));
+        Tick();
+        Assert.Single(Payloads(0x28));
+    }
+
+    [Fact]
+    public void ATimedOutIdentityReadOnTheOpenHandleKeepsTelemetryAndSuspendsAllRadioCommands() {
+        _rig.Records.Add(Group(1, fanType: 27));
+        Build();
+        Controller.SetTarget(0, 64);
+        Tick();
+        Assert.Single(SpeedPayloads());
+        ClearWrites();
+
+        _processState.SaveSchedule(_clock.UtcNow).EffectStreamed(_clock.UtcNow);
+        _rig.MasterAnswers = false;
+        _rig.Records[0].Rpm[0] = 1234;
+        Tick();
+        Controller.ApplyPending();
+        Assert.Equal(1234f, Controller.GetFanSpeed(0));
+        Controller.Dispose();
+        Assert.Equal(0x11, Assert.Single(_rig.Transmitter.Writes)[0]);
+    }
+
+    [Fact]
+    public void ReplacingTheMasterAppliesItsOwnLockAndKeepsExistingSensorIds() {
+        FakeWirelessRecord original = Group(1, fanType: 27);
+        _rig.Records.Add(original);
+        Build();
+        string originalId = Controller.DescribeFanSpeed(0).Id;
+        var nextMaster = B(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x88);
+        FakeWirelessRecord allowed = Group(2, fanType: 27, master: nextMaster);
+        FakeWirelessRecord excluded = Group(3, fanType: 27, receiver: 2, master: nextMaster);
+        _configuration.LockedDevices["aabbccddee88"] = new[] { Locked(allowed) };
+        _rig.Master = nextMaster;
+        _rig.Records.Clear();
+        _rig.Records.Add(allowed);
+        _rig.Records.Add(excluded);
+        Tick();
+        Assert.Equal(1, Controller.DeviceCount);
+        Assert.Contains("LianLi/w" + MacText(2) + "/ctl", ControlIds());
+        Assert.DoesNotContain("LianLi/w" + MacText(3) + "/ctl", ControlIds());
+        Assert.Null(Controller.GetFanSpeed(0));
+
+        // Returning to the original, unlocked master clears the replacement's saved routes.
+        _rig.Master = Master;
+        _rig.Records.Clear();
+        _rig.Records.Add(original);
+        Tick();
+        Assert.Equal(1, Controller.DeviceCount);
+        Assert.Equal(originalId, Controller.DescribeFanSpeed(0).Id);
+        Assert.Equal(1000f, Controller.GetFanSpeed(0));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(777)]
+    public void ARemovedTlFanHasNoReadingUntilItReturnsToTheSameSlot(int unusedSlotRpm) {
+        FakeWirelessRecord group = Group(1, fans: 3, fanType: 27);
+        _rig.Records.Add(group);
+        Build();
+        string id = Controller.DescribeFanSpeed(2).Id;
+        Assert.Equal(1002f, Controller.GetFanSpeed(2));
+
+        group.FanCountByte = 2;
+        group.FanTypes = B(27, 27, 0, 0);
+        group.Rpm = new[] { 1000, 0, unusedSlotRpm, 0 };
+        Tick();
+        Assert.Equal(0f, Controller.GetFanSpeed(1)); // the still fitted, stopped fan
+        Assert.Null(Controller.GetFanSpeed(2));
+        Assert.Equal(3, Controller.FanSpeedCount);
+
+        group.FanCountByte = 3;
+        group.FanTypes = B(27, 27, 27, 0);
+        group.Rpm[2] = 930;
+        Tick();
+        Assert.Equal(id, Controller.DescribeFanSpeed(2).Id);
+        Assert.Equal(930f, Controller.GetFanSpeed(2));
+    }
+
     [Fact]
     public void Constructor_NeverThrowsForAFailingDongle() {
         _rig.Transmitter.FailWrite = _ => true;
@@ -440,12 +629,11 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(3, Controller.FanSpeedCount);
         Assert.Equal(1, topologyChanges);
 
-        // Fewer fans later takes nothing away: the index keeps naming the same fan, which the
-        // device, still heard, reports stopped.
+        // The index stays registered so its bindings survive removal of the physical fan.
         _rig.Records[0] = Group(1, fans: 1);
         Tick();
         Assert.Equal(3, Controller.FanSpeedCount);
-        Assert.Equal(0f, Controller.GetFanSpeed(2));
+        Assert.Null(Controller.GetFanSpeed(2));
     }
 
     // A late device with no subscriber is adopted all the same.
@@ -665,7 +853,8 @@ public sealed class WirelessControllerTests : IDisposable {
         Tick();
 
         byte[] payload = SpeedPayload(1, 3, 8, 1, 127, 127, 127, 127);
-        List<byte[]> packets = _rig.Transmitter.Writes.Take(4).ToList();
+        Assert.Equal(0x11, _rig.Transmitter.Writes[0][0]);
+        List<byte[]> packets = _rig.Transmitter.Writes.Skip(1).Take(4).ToList();
         for (int chunk = 0; chunk < 4; chunk++) {
             Assert.Equal(Expected(64, (0, B(0x10, chunk, 8, 3)), (4, payload[(chunk * 60)..((chunk + 1) * 60)])), packets[chunk]);
         }
@@ -3087,15 +3276,12 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Empty(Payloads(LookCommand(pump)));
     }
 
-    // A look begun before the transmitter is lost has its sends run on under the loss and fail, as
-    // any pending command's do, and ends exhausted; but it was begun under the lifetime the loss
-    // ended, so its end is discarded and the look started over, marking nothing, and no second
-    // screen's round begins under the loss, since the group's entry has not gone out under the new
-    // lifetime. The reopen begins it again from its first screen with the device's other commands.
+    // Losing the transmitter suspends a round already begun. The confirmed reopen starts it
+    // again from its first screen, with no acknowledgement counted for the interrupted round.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ALookBegunBeforeTheTransmitterIsLost_EndsUnderTheLossUnmarked_AndIsBegunAgainAtTheReopen(bool pump) {
+    public void ALookBegunBeforeTheTransmitterIsLost_WaitsUnmarked_AndIsBegunAgainAtTheReopen(bool pump) {
         FakeWirelessRecord record = LookDevice(pump, fans: 2);
         _rig.Records.Add(record);
         Build();
@@ -3109,11 +3295,11 @@ public sealed class WirelessControllerTests : IDisposable {
         }
 
         Assert.Contains(TransmitterLostLine(1), _log.Messages);
-        Assert.Contains(_log.Messages, m => m.Contains("/command failed"));
-        Assert.Contains(LookStartedOverLine(pump, 1), _log.Messages);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("/command failed"));
+        Assert.Contains(_log.Messages, m => m.Contains("master failed"));
         Assert.DoesNotContain(_log.Messages, m => m.Contains("did not acknowledge"));
         Assert.False(LookMarked(pump));
-        Assert.Single(Payloads(LookCommand(pump))); // one send reached the dongle before the loss; the rest were refused
+        Assert.Single(Payloads(LookCommand(pump))); // only the send before the loss
 
         Reopen(_rig.Transmitter);
         ClearWrites();
@@ -3291,8 +3477,8 @@ public sealed class WirelessControllerTests : IDisposable {
     // A look not yet begun when the transmitter is lost - a pump set, or a group heard, while the
     // transmitter's handle is faulted - is not begun until the transmitter is back: nothing written
     // then reaches the air, ten refused sends would mark it sent for the new lifetime, and
-    // L-Connect has no controller at all while its transmitter is off the bus. The device's other
-    // commands are not held back, and the look begins at the reopen.
+    // L-Connect has no controller at all while its transmitter is off the bus. Device commands
+    // wait for identity confirmation; new devices are discovered on the first fresh list.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -3316,11 +3502,9 @@ public sealed class WirelessControllerTests : IDisposable {
             Tick();
         }
 
-        Assert.Equal(1, Controller.DeviceCount);
-
-        // The pump block, or the clock, is tried as any command; a group's theme switch waits
-        // behind its colours.
-        Assert.Contains(_log.Messages, m => m.Contains(pump ? "/pump failed" : "clock failed"));
+        Assert.Equal(pump ? 1 : 0, Controller.DeviceCount);
+        Assert.Contains(_log.Messages, m => m.Contains("master failed"));
+        Assert.DoesNotContain(_log.Messages, m => m.Contains(pump ? "/pump failed" : "clock failed"));
         Assert.DoesNotContain(_log.Messages, m => m.Contains("did not acknowledge the " + (pump ? "switch" : "colours")));
         Assert.Empty(Payloads(LookCommand(pump)));
         if (!pump) {
@@ -3334,6 +3518,8 @@ public sealed class WirelessControllerTests : IDisposable {
         Tick();
 
         Assert.Contains("W4 reconnected (transmitter generation 1, receiver generation 0)", _log.Messages);
+        Assert.Equal(1, Controller.DeviceCount);
+        if (!pump) { Tick(); } // the newly discovered group first appears in this clock
         WaitColoursInterval(pump);
         Assert.Single(Payloads(LookCommand(pump)));
     }
@@ -3636,14 +3822,10 @@ public sealed class WirelessControllerTests : IDisposable {
         }
     }
 
-    // The transmitter's handle is lost inside a cycle and reopened by the cycle's next transfer,
-    // before any tick has counted the loss: the clock that then completes goes out on a new handle
-    // (the transport's generation moved at the fault), so the group's entry counts as published
-    // from that clock, not from the one before the loss, though that was 2 s ago. The next tick
-    // counts the loss and replays the reconnect, and the colours wait 1.2 s from the clock the
-    // reconnect sends.
+    // A query that loses the handle suspends the current cycle. The next query can reopen
+    // and confirm the transmitter. Colours wait 1.2 s from the clock sent on that handle.
     [Fact]
-    public void ATransmitterLostAndReopenedInsideACycle_HasTheColoursWaitForTheClockSentOnTheNewHandle() {
+    public void ATransmitterLostInsideAQuery_WaitsForTheConfirmedHandleBeforeTheNextClockAndColours() {
         FakeWirelessRecord group = LookDevice(pump: false);
         _rig.Records.Add(group);
         Build();
@@ -3661,11 +3843,11 @@ public sealed class WirelessControllerTests : IDisposable {
         };
         ClearWrites();
 
-        Tick(); // the query fails; the clock goes out on the reopened handle
+        Tick(); // the query fails and no clock goes out on an unconfirmed handle
 
         Assert.Contains(_log.Messages, m => m.Contains("master failed"));
         Assert.DoesNotContain(TransmitterLostLine(1), _log.Messages);
-        Assert.NotEmpty(Payloads(0x14));
+        Assert.Empty(Payloads(0x14));
         Assert.Empty(Payloads(0x28));
         ClearWrites();
         Tick(); // the loss is counted and the reconnect replayed, with the clock it sends

@@ -12,12 +12,19 @@ internal sealed class FanSpeedSensor : IPluginSensor {
     private readonly IFanSpeedSource _source;
     private readonly int _index;
 
-    public FanSpeedSensor(IFanSpeedSource source, int index) {
+    public FanSpeedSensor(IFanSpeedSource source, int index
+#if ENABLE_LIGHTING
+        , string? displayName = null
+#endif
+        ) {
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _index = index;
         FanSpeedDescriptor descriptor = source.DescribeFanSpeed(index);
         Id = descriptor.Id;
         Name = descriptor.Name;
+#if ENABLE_LIGHTING
+        Name = displayName ?? Name;
+#endif
     }
 
     public string Id { get; }
@@ -27,4 +34,7 @@ internal sealed class FanSpeedSensor : IPluginSensor {
     public float? Value { get; private set; }
 
     public void Update() => Value = _source.GetFanSpeed(_index);
+#if ENABLE_LIGHTING
+    internal float? Read() => _source.GetFanSpeed(_index);
+#endif
 }

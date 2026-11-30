@@ -11,7 +11,7 @@ namespace FanControl.LianLi.Protocol;
 /// </summary>
 internal sealed class WirelessMasterReply {
     /// <summary>Create a reply; the address is copied.</summary>
-    public WirelessMasterReply(byte[] mac, int clockMilliseconds) {
+    public WirelessMasterReply(byte[] mac, int clockMilliseconds, int firmware = 0) {
         if (mac is null) {
             throw new ArgumentNullException(nameof(mac));
         }
@@ -22,6 +22,7 @@ internal sealed class WirelessMasterReply {
 
         Mac = (byte[])mac.Clone();
         ClockMilliseconds = clockMilliseconds;
+        Firmware = firmware;
     }
 
     /// <summary>The master's 6-byte RF address as the reply carried it.</summary>
@@ -29,6 +30,9 @@ internal sealed class WirelessMasterReply {
 
     /// <summary>The master's clock in milliseconds (the reply's 0.625 ms ticks, truncated as L-Connect does).</summary>
     public int ClockMilliseconds { get; }
+
+    /// <summary>Unsigned 16-bit firmware number from the transmitter query.</summary>
+    public int Firmware { get; }
 
     /// <summary>Whether the clock has started; a reply before it has carries no usable address.</summary>
     public bool IsClockRunning => ClockMilliseconds != 0;

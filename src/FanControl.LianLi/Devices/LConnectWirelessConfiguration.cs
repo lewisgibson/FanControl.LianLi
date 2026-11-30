@@ -42,9 +42,11 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     // replay, so a saved effect larger than that is still one L-Connect streams; only one past what
     // the stream can carry is not an effect this could be.
     private const int MaxEffectBytes = 254 * 220;
+    private const int MaxEffectDocument = 384 * 1024;
+    internal const int MaxLockedDevicesDocument = 1024 * 1024;
 
     // RFController.LockDevice and CheckLockAndInitData.
-    private const string LockedDevicesFileName = "savedDevices.config";
+    internal const string LockedDevicesFileName = "savedDevices.config";
 
     // MainService.handleSetMotherboardARGBSyncRequest saves the switch for a wireless device as
     // DeviceSetting<bool> { DeviceID = its RF address, Type = "MotherboardARGBSync", Data = value },
@@ -111,7 +113,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = Path.Combine(_wirelessDirectory, macText + ".effect");
         try {
-            return File.Exists(path) ? ParseEffect(File.ReadAllText(path)) : null;
+            return File.Exists(path) ? ParseEffect(ReadLocalText(path, MaxEffectDocument)) : null;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("lighting effect for " + macText, path, ex);
             return null;
@@ -163,11 +165,20 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = Path.Combine(_wirelessDirectory, LockedDevicesFileName);
         try {
-            return File.Exists(path) ? ParseLockedDevices(File.ReadAllText(path), masterMacText) : null;
+            return File.Exists(path) ? ParseLockedDevices(ReadLocalText(path, MaxLockedDevicesDocument), masterMacText) : null;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("locked device list", path, ex);
             return null;
         }
+    }
+
+    internal static string ReadLocalText(string path, int maximum) {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length > maximum) {
+            throw new InvalidDataException("Settings document is too large.");
+        }
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
     }
 
     /// <summary>
@@ -206,13 +217,17 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             return null;
         }
 
+        var locked = ParseLockedEntries(entries);
+        string first = entries[0].Member("MasterMacStr")?.AsString() ?? throw Missing("MasterMacStr");
+        return NormaliseAddress(first) == masterMacText ? locked : null;
+    }
+
+    internal static List<WirelessLockedDevice> ParseLockedEntries(IReadOnlyList<JsonValue> entries) {
         var locked = new List<WirelessLockedDevice>();
         foreach (JsonValue entry in entries) {
             locked.Add(ParseLockedDevice(entry));
         }
-
-        string first = entries[0].Member("MasterMacStr")?.AsString() ?? throw Missing("MasterMacStr");
-        return NormaliseAddress(first) == masterMacText ? locked : null;
+        return locked;
     }
 
     /// <summary>

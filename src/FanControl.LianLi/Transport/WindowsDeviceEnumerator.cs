@@ -43,15 +43,16 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
     private readonly ITransferDelay _delay;
     private readonly HidDeviceLocator _controllers;
     private readonly WinUsbDeviceLocator _dongles;
+    private readonly HardwareSession? _hardware;
 
-    public WindowsDeviceEnumerator(ILog log)
+    public WindowsDeviceEnumerator(ILog log, HardwareSession? hardware = null)
         : this(
             log,
             WindowsHidApi.Instance,
             WindowsWinUsbApi.Instance,
             WindowsConfigurationManagerApi.Instance,
             DeviceCallGate.ForProcess(new BoundedDeviceCallRunner(log), StopwatchDeviceCallClock.Instance, log),
-            ThreadTransferDelay.Instance) {
+            ThreadTransferDelay.Instance, hardware) {
     }
 
     /// <summary>
@@ -65,7 +66,8 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
         IWinUsbApi winUsb,
         IConfigurationManagerApi configurationManager,
         DeviceCallGate calls,
-        ITransferDelay delay) {
+        ITransferDelay delay,
+        HardwareSession? hardware = null) {
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _hid = hid ?? throw new ArgumentNullException(nameof(hid));
         _winUsb = winUsb ?? throw new ArgumentNullException(nameof(winUsb));
@@ -75,10 +77,15 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
 
         _calls = calls ?? throw new ArgumentNullException(nameof(calls));
         _delay = delay ?? throw new ArgumentNullException(nameof(delay));
+        _hardware = hardware;
         var containers = new ContainerIdResolver(configurationManager);
         _controllers = new HidDeviceLocator(hid, configurationManager, containers, _log);
         _dongles = new WinUsbDeviceLocator(configurationManager, containers, _log);
     }
+
+    internal bool TryStart() => _hardware?.TryStart(_log) ?? true;
+
+    internal void Stop() => _hardware?.Stop();
 
     public IReadOnlyList<LocatedDevice> Locate(
         IReadOnlyList<int> vendorIds,
@@ -97,16 +104,22 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
         // cancels a blocked call by thread, and the walk stops at its next native call once the bound
         // has given up on it. A scan that ran out may still finish on its abandoned thread and assign
         // 'located' after this returns; nothing reads it then.
-        bool completed = _calls.TryRun(
-            ScanKey,
-            "device scan",
-            token => {
-                var found = new List<LocatedDevice>(_dongles.Locate(vendorIds, productIds, token));
-                found.AddRange(_controllers.Locate(vendorIds, productIds, token));
-                located = found;
-            },
-            LocateTimeoutMilliseconds,
-            () => { });
+        Action? release = _hardware?.Hold();
+        bool completed;
+        try {
+            completed = _calls.TryRun(
+                ScanKey,
+                "device scan",
+                token => {
+                    var found = new List<LocatedDevice>(_dongles.Locate(vendorIds, productIds, token));
+                    found.AddRange(_controllers.Locate(vendorIds, productIds, token));
+                    located = found;
+                },
+                LocateTimeoutMilliseconds,
+                () => { });
+        } finally {
+            if (release != null) { _calls.WhenSettled(ScanKey, release); }
+        }
 
         if (!completed) {
             throw new IOException(string.Format(
@@ -128,11 +141,22 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
         }
 
         try {
-            return new ClaimedTransport(OpenClaimed(info), () => _calls.Release(info.DevicePath));
+            Action? release = _hardware?.Hold();
+            try {
+                return new ClaimedTransport(OpenClaimed(info), () => ReleaseLease(info.DevicePath, release));
+            } catch {
+                if (release != null) { _calls.WhenSettled(info.DevicePath, release); }
+                throw;
+            }
         } catch {
             _calls.Release(info.DevicePath);
             throw;
         }
+    }
+
+    private void ReleaseLease(string path, Action? release) {
+        if (release != null) { _calls.WhenSettled(path, release); }
+        _calls.Release(path);
     }
 
     private IDeviceTransport OpenClaimed(LocatedDevice info) {

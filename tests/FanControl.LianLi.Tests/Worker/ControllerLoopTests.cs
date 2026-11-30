@@ -9,6 +9,25 @@ namespace FanControl.LianLi.Tests.Worker;
 /// <summary>One controller's loop: its ticks, its wake, and the bounded two-party stop.</summary>
 public sealed class ControllerLoopTests {
     [Fact]
+    public void AFailedReadingResetDoesNotEscapeThePollingLoop() {
+        var device = new FakeFanDevice("c0") {
+            PollFault = new InvalidOperationException("offline"),
+            ForgetFault = new InvalidOperationException("reset failed"),
+        };
+        var logger = new FakeLogger();
+        using var loop = new ControllerLoop(2, device, logger, 1000);
+        for (int i = 0; i < ControllerLoop.ForgetReadingsAfterFailedPolls; i++) {
+            loop.Tick();
+        }
+        device.PollFault = null;
+        loop.Tick();
+        Assert.Equal(1, device.ForgetCount);
+        Assert.Equal(ControllerLoop.ForgetReadingsAfterFailedPolls + 1, device.ApplyCount);
+        Assert.Contains("forget readings err C2: reset failed", logger.Messages);
+        Assert.Contains("poll C2 recovered after 30 failed tick(s)", logger.Messages);
+    }
+
+    [Fact]
     public void NeverStarted_StoppingReleasesTheControllerAtOnce() {
         var device = new FakeFanDevice("c0");
         var loop = new ControllerLoop(0, device, new FakeLogger(), 1000);
@@ -62,6 +81,24 @@ public sealed class ControllerLoopTests {
         device.PollFault = new InvalidOperationException("reopen pending");
         loop.Tick();
         Assert.Equal("poll err C0: reopen pending", logger.Messages[logger.Messages.Count - 1]);
+    }
+
+    [Fact]
+    public void Tick_BoundsDifferentMessagesDuringASingleOutageAndReportsTheFullCountOnRecovery() {
+        var device = new FakeFanDevice("c0");
+        var logger = new FakeLogger();
+        using var loop = new ControllerLoop(0, device, logger, 1000);
+        for (int failure = 0; failure < 120; failure++) {
+            device.PollFault = new InvalidOperationException("driver sequence " + failure);
+            loop.Tick();
+        }
+        Assert.Equal(8, logger.Messages.Count);
+        device.PollFault = null;
+        loop.Tick();
+        Assert.Contains("poll C0 recovered after 120 failed tick(s)", logger.Messages);
+        device.PollFault = new InvalidOperationException("driver sequence 119");
+        loop.Tick();
+        Assert.Contains("poll err C0: driver sequence 119", logger.Messages);
     }
 
     [Fact]

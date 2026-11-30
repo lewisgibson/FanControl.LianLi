@@ -15,7 +15,7 @@ internal interface IWinUsbApi {
     /// <c>CreateFile</c> on the interface path, with the overlapped access WinUSB requires; null when
     /// Windows refuses.
     /// </summary>
-    SafeHandle? OpenDevice(string devicePath, out int error);
+    SafeHandle? OpenDevice(string devicePath, bool exclusive, out int error);
 
     /// <summary>
     /// <c>WinUsb_Initialize</c>: bind WinUSB to an open device. The interface handle keeps the device

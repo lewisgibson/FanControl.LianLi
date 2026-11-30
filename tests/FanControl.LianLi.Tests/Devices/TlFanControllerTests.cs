@@ -61,6 +61,21 @@ public class TlFanControllerTests {
     }
 
     [Fact]
+    public void AnOmittedFanExpiresIndependentlyAndReturnsUnderTheSameChannel() {
+        var (controller, transport, clock) = NewController((0, 0, 1000), (0, 1, 1100));
+        clock.Advance(TimeSpan.FromSeconds(31));
+        transport.ReadReplies.Enqueue(HandshakeReply((0, 1, 1200)));
+        controller.PollRpm();
+        Assert.Null(controller.GetRpm(0));
+        Assert.Equal(1200f, controller.GetRpm(1));
+
+        transport.ReadReplies.Enqueue(HandshakeReply((0, 0, 850), (0, 1, 1200)));
+        controller.PollRpm();
+        Assert.Equal(850f, controller.GetRpm(0));
+        Assert.Equal(2, controller.ChannelCount);
+    }
+
+    [Fact]
     public void Constructor_AGarbageDiscoveryReading_LeavesTheFanWithNoReading() {
         var transport = new FakeDeviceTransport();
         transport.ReadReplies.Enqueue(HandshakeReply((0, 0, 50000), (0, 1, 1100)));

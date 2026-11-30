@@ -51,6 +51,8 @@ internal sealed class FakeFanDevice : IFanDevice, ITemperatureSource {
     /// <summary>When set, <see cref="Dispose"/> throws this after marking the device disposed.</summary>
     public Exception? DisposeFault { get; set; }
 
+    public Action? OnDispose { get; set; }
+
     /// <summary>The replay the owner registered, if any.</summary>
     public Func<bool>? Replay { get; private set; }
 
@@ -100,7 +102,14 @@ internal sealed class FakeFanDevice : IFanDevice, ITemperatureSource {
     /// <summary>How many times the readings were forgotten.</summary>
     public int ForgetCount { get; private set; }
 
-    public void ForgetReadings() => ForgetCount++;
+    public Exception? ForgetFault { get; set; }
+
+    public void ForgetReadings() {
+        ForgetCount++;
+        if (ForgetFault != null) {
+            throw ForgetFault;
+        }
+    }
 
     public void PollRpm() {
         PollCount++;
@@ -112,6 +121,7 @@ internal sealed class FakeFanDevice : IFanDevice, ITemperatureSource {
     public void ReplayOnReconnect(Func<bool> replay) => Replay = replay;
 
     public void Dispose() {
+        OnDispose?.Invoke();
         IsDisposed = true;
         if (DisposeFault != null) {
             throw DisposeFault;

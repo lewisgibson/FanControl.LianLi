@@ -12,8 +12,7 @@ namespace FanControl.LianLi.Protocol;
 /// the 0x0416 protocol over output reports, so every transfer is <see cref="LightingTransfer.IsFeature"/>
 /// false.
 /// </summary>
-internal static class TlFanLightingEncoder
-{
+internal static class TlFanLightingEncoder {
     // SetFanLight is command 0xA3 with a fixed 20-byte payload (LConnectCore.Products.TLFan.TLFanDevice).
     private const byte SetFanLightCommand = 0xA3;
     private const int PayloadLength = 20;
@@ -24,24 +23,20 @@ internal static class TlFanLightingEncoder
     /// Encode one 0xA3 per-fan light command for each <paramref name="fans"/> entry, in order.
     /// Returns an empty list when there are no fans.
     /// </summary>
-    public static IReadOnlyList<LightingTransfer> Encode(IReadOnlyList<TlFanLightingState> fans)
-    {
-        if (fans is null)
-        {
+    public static IReadOnlyList<LightingTransfer> Encode(IReadOnlyList<TlFanLightingState> fans) {
+        if (fans is null) {
             throw new ArgumentNullException(nameof(fans));
         }
 
         var transfers = new List<LightingTransfer>(fans.Count);
-        foreach (TlFanLightingState fan in fans)
-        {
+        foreach (TlFanLightingState fan in fans) {
             transfers.Add(EncodeFan(fan));
         }
 
         return transfers;
     }
 
-    private static LightingTransfer EncodeFan(TlFanLightingState fan)
-    {
+    private static LightingTransfer EncodeFan(TlFanLightingState fan) {
         byte[] payload = new byte[PayloadLength];
 
         // payload[0]: sync bit (0 when the plugin drives the colours) in the low nibble | port.
@@ -55,8 +50,7 @@ internal static class TlFanLightingEncoder
         payload[4] = (byte)fan.Speed;
 
         int count = fan.Colors.Count < MaxColors ? fan.Colors.Count : MaxColors;
-        for (int i = 0; i < count; i++)
-        {
+        for (int i = 0; i < count; i++) {
             int offset = ColorOffset + (i * 3);
             payload[offset] = fan.Colors[i].R;
             payload[offset + 1] = fan.Colors[i].G;

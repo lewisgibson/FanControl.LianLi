@@ -17,6 +17,17 @@ public sealed class WirelessSaveScheduleTests {
         Assert.False(schedule.TakeDebouncedSave(At(3600)));
     }
 
+    [Fact]
+    public void PreviewStreamDoesNotQueueAFlashSave() {
+        var schedule = new WirelessSaveSchedule(Start);
+        schedule.EffectStreamed(At(3601), persist: false);
+
+        Assert.False(schedule.HasPendingSave);
+        Assert.False(schedule.TakeDebouncedSave(At(3620)));
+        Assert.False(schedule.TakePeriodicSave(At(3630)));
+        Assert.True(schedule.TakePeriodicSave(At(3632)));
+    }
+
     // SaveConfig: Thread.Sleep(10000), then save unless a request came in the last five seconds.
     [Fact]
     public void TakeDebouncedSave_SavesTenSecondsAfterAQuietStream() {

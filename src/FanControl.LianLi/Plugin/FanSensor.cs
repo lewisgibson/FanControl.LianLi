@@ -27,4 +27,7 @@ internal sealed class FanSensor : IPluginSensor {
     public float? Value { get; private set; }
 
     public void Update() => Value = _controller.GetRpm(_channel);
+#if ENABLE_LIGHTING
+    internal float? Read() => _controller.GetRpm(_channel);
+#endif
 }

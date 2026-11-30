@@ -35,6 +35,11 @@ internal sealed class ControllerPlan {
     /// </summary>
     public DeviceKind Kind { get; }
 
+#if ENABLE_LIGHTING
+    /// <summary>True when this scan established an unambiguous, same-generation radio pair.</summary>
+    internal bool HasVerifiedRadioRoute { get; set; }
+#endif
+
     /// <summary>The device(s) the controller opens, in the order the builder takes them.</summary>
     public IReadOnlyList<LocatedDevice> Devices { get; }
 

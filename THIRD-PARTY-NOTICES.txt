@@ -11,3 +11,8 @@ not redistribute.
 
 The tools used to build and test the plugin (the .NET SDK, xUnit and coverlet)
 are not part of what it ships.
+
+Protocol provenance: the Lighting build uses the MIT lian-li-linux project
+and the MIT TinyUZ wire-format reference. See THIRD-PARTY-NOTICES.md for
+the pinned sources, copyright credits and scope. This community plugin
+contains its own C# effects, WPF editor and LCD drawing code.

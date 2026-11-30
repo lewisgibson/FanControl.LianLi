@@ -451,6 +451,28 @@ public class FanControllerTests {
     }
 
     [Fact]
+    public void AnImplausibleWiredTachExpiresWithoutAffectingTheOtherChannels() {
+        var (controller, transport, clock) = NewSlController();
+        var report = new byte[65];
+        report[1] = 5;
+        report[2] = 0xDC;
+        transport.InputReport = report;
+        controller.PollRpm();
+
+        clock.Advance(TimeSpan.FromSeconds(29));
+        report[1] = 0xC3;
+        controller.PollRpm();
+        Assert.Equal(1500f, controller.GetRpm(0));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(controller.GetRpm(0));
+        Assert.Equal(0f, controller.GetRpm(1));
+
+        report[1] = 5;
+        controller.PollRpm();
+        Assert.Equal(1500f, controller.GetRpm(0));
+    }
+
+    [Fact]
     public void PollRpm_ResumesUpdating_WhenReadingBecomesPlausibleAgain() {
         var (controller, transport, _) = NewSlController();
         var garbage = new byte[65];
