@@ -96,7 +96,7 @@ Lighting is driven only when it can be done exactly. `LConnectConfigurationReade
 - **A Galahad II Vision screen ring that follows a live sensor in L-Connect** -> the ring is left as found (the plugin does not recolour it live) and the fan light is still written.
 - **A port whose mode L-Connect itself does not apply** -> that port is left alone while the others still apply, as L-Connect does.
 - **A controller whose L-Connect "sync to motherboard" switch is on** -> its look is not driven; the controller is handed to the motherboard's ARGB header the way L-Connect hands it over (see above).
-- **An unreadable/corrupt configuration** -> logged, and lighting is disabled instead of applying a partial look. **Fan control is never affected** in any of these cases.
+- **An unreadable or corrupt setting file** -> logged and skipped, as L-Connect itself skips it, and every other saved setting is still replayed. Any other fault reading the configuration is logged and lighting is disabled. **Fan control is never affected** in any of these cases.
 
 The plugin logs what it did at startup (`Lighting: read N L-Connect controller look(s)` and `lighting applied for <token> (N writes)`), so the log file shows which controllers got a look.
 
@@ -110,7 +110,8 @@ The plugin logs what it did at startup (`Lighting: read N L-Connect controller l
 
 - **Uni SL-Infinity (`0xA102`)** - supported and tested end to end on real hardware.
 - **Uni SL (`0xA100`), AL (`0xA101`), SL v2 (`0xA103`/`0xA105`), AL v2 (`0xA104`), Redragon (`0xA106`)** - supported via `UniFanLightingEncoder`, a parameterised encoder driven by a per-family profile (apply order, quantity register/packing, mode->wire table, colour-expansion model). The tables were extracted from L-Connect's own controllers and are byte-tested and adversarially cross-checked against the decompile, but not yet confirmed on that exact hardware.
-- **Strimer Plus (`0xA200`), Uni Fan TL (`0x7372`), Galahad II Trinity (`0x7371`/`0x7373`)** - supported by their own encoders; reproduced from L-Connect and awaiting community confirmation on hardware.
+- **Strimer Plus (`0xA200`), Galahad II Trinity (`0x7371`/`0x7373`)** - supported by their own encoders; reproduced from L-Connect and awaiting community confirmation on hardware.
+- **Uni Fan TL (`0x7372`)** - its saved look is read but not yet written, and its lighting is left as found. L-Connect places each fan's look by the hub's real fan count in every group on the port, grouped groups included, and applies only the merged look while merging is on (`TLFanController.setLightConfig`); the saved look does not carry those counts, so a replay from it alone could light the wrong fans.
 - **Galahad II Vision (`0x7391`/`0x7395`) and HydroShift LCD (`0x7398`-`0x739A`)** - the fan light on both and the Vision's screen ring in its static modes (see [above](#galahad-ii-vision-and-hydroshift-lcd)); reproduced from L-Connect and awaiting community confirmation on hardware. A Vision ring effect that follows a sensor is left alone.
 - Anything not listed is left untouched (the plugin never sends unverified lighting).
 

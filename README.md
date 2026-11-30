@@ -42,7 +42,7 @@ Windows and FanControl V245 or newer (released October 2025).
 | UNI FAN SL-INF FLEX LCD  |      ✅       |     ✅     |    ✅    |
 | UNI FAN SL-INF Wireless  |      ✅       |     ✅     |    ✅    |
 | UNI FAN SL-Infinity      |      ✅       |     ✅     |    ✅    |
-| UNI FAN TL               |      ✅       |     ✅     |    ✅    |
+| UNI FAN TL               |      ✅       |     ✅     |          |
 | UNI FAN TL FLEX          |      ✅       |     ✅     |    ✅    |
 | UNI FAN TL FLEX LCD      |      ✅       |     ✅     |    ✅    |
 | UNI FAN TL V2            |      ✅       |     ✅     |    ✅    |

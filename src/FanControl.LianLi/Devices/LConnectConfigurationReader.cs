@@ -17,8 +17,8 @@ namespace FanControl.LianLi.Devices;
 /// reader keeps the look settings (<c>LightingPort*</c>, <c>FanQuantity</c>, <c>MergeOrder</c> and
 /// the other families' equivalents) and the per-controller <c>MotherboardARGBSync</c> switch, and
 /// ignores the rest (fan curves, screen settings). Files that are not device settings are skipped by
-/// content; an unreadable file throws and lets the caller disable lighting rather than
-/// apply a partial look.
+/// content, and an unreadable file is reported and skipped, as L-Connect's own
+/// <c>DeviceSettingManager.LoadAll</c> skips it, so one truncated save costs only that setting.
 /// </summary>
 internal static class LConnectConfigurationReader
 {
@@ -48,11 +48,17 @@ internal static class LConnectConfigurationReader
 
     /// <summary>
     /// Read every controller's saved look from <paramref name="directory"/>. Returns an empty
-    /// list when the directory is absent (L-Connect not installed). Throws on a corrupt file so
-    /// the caller can disable lighting on a known fault.
+    /// list when the directory is absent (L-Connect not installed). A file that cannot be read or
+    /// parsed (<see cref="LConnectWirelessConfiguration.IsSettingsFault"/>) is handed to
+    /// <paramref name="skipped"/> with the reason and left out; any other fault propagates.
     /// </summary>
-    public static IReadOnlyList<LConnectControllerConfiguration> Read(string directory)
+    public static IReadOnlyList<LConnectControllerConfiguration> Read(string directory, Action<string, Exception> skipped)
     {
+        if (skipped is null)
+        {
+            throw new ArgumentNullException(nameof(skipped));
+        }
+
         if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
         {
             return Array.Empty<LConnectControllerConfiguration>();
@@ -64,7 +70,19 @@ internal static class LConnectConfigurationReader
         {
             foreach (string file in Directory.GetFiles(folder, "*.0"))
             {
-                JsonValue root = LConnectFile.Read(file);
+                JsonValue root;
+                try
+                {
+                    root = LConnectFile.Read(file);
+                }
+                catch (Exception ex) when (LConnectWirelessConfiguration.IsSettingsFault(ex))
+                {
+                    // L-Connect saves in place, so an interrupted save leaves a truncated file;
+                    // it skips such a file and so does the plugin, keeping every other look.
+                    skipped(file, ex);
+                    continue;
+                }
+
                 string? deviceId = root.Member("DeviceID")?.AsString();
                 string? type = root.Member("Type")?.AsString();
                 if (deviceId is null || type is null)
@@ -285,8 +303,9 @@ internal static class LConnectConfigurationReader
         int port = 0;
         foreach (JsonValue portEntry in ports.Elements)
         {
-            // PortType.LED == 1 (System.Text.Json serialises the enum dictionary key as its number).
-            JsonValue? ledGroups = portEntry.Member("1");
+            // The LED port's groups. System.Text.Json writes an enum dictionary key by its name, so
+            // L-Connect's Dictionary<PortType, GroupElement[]> saves PortType.LED as "LED".
+            JsonValue? ledGroups = portEntry.Member("LED");
             if (ledGroups != null)
             {
                 int fanIndex = 0;
@@ -336,9 +355,17 @@ internal static class LConnectConfigurationReader
     private static string? ExtractInstanceToken(string deviceId)
     {
         Match segment = InstanceSegment.Match(deviceId);
-        string inner = segment.Success ? segment.Groups[1].Value : deviceId;
+        string inner = segment.Success ? segment.Groups[1].Value : WithoutInterfaceClass(deviceId);
         Match token = HexToken.Match(inner);
         return token.Success ? token.Value : null;
+    }
+
+    // The device interface class GUID ends every HID path and is the same for every controller, so a
+    // hex run found in it would match them all; only the part before it can carry the instance token.
+    private static string WithoutInterfaceClass(string deviceId)
+    {
+        int classStart = deviceId.IndexOf("#{", StringComparison.Ordinal);
+        return classStart >= 0 ? deviceId.Substring(0, classStart) : deviceId;
     }
 
     // Accumulates the settings that share one instance token into a single controller look.

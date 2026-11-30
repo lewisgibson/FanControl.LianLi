@@ -17,6 +17,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
     private const string DeviceId = @"\\?\hid#vid_0cf2&pid_a102&mi_01#d&71d6ab5&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
 
     private readonly string _root;
+    private readonly List<string> _skipped = new List<string>();
 
     public LConnectConfigReaderTests()
     {
@@ -39,7 +40,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
     [Fact]
     public void Read_MissingDirectory_ReturnsEmpty()
     {
-        Assert.Empty(LConnectConfigurationReader.Read(Path.Combine(_root, "does-not-exist")));
+        Assert.Empty(LConnectConfigurationReader.Read(Path.Combine(_root, "does-not-exist"), (file, ex) => _skipped.Add(file)));
     }
 
     [Fact]
@@ -51,7 +52,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "quantity", Setting("FanQuantity", "[4,4,4,4]"));
         WriteGzip(folder, "speed", Setting("FanGroupSpeed1", "{\"MaxSpeed\":2100}")); // unrelated setting, ignored
 
-        IReadOnlyList<LConnectControllerConfiguration> configurations = LConnectConfigurationReader.Read(_root);
+        IReadOnlyList<LConnectControllerConfiguration> configurations = Read();
 
         LConnectControllerConfiguration configuration = Assert.Single(configurations);
         Assert.Equal("71d6ab5", configuration.InstanceToken);
@@ -73,20 +74,48 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("controller0");
         WriteGzip(folder, "quantity", Setting("FanQuantity", "[4,4,4,4]"));
 
-        Assert.Empty(LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
     }
 
+    // L-Connect's DeviceSettingManager.LoadAll skips a file it cannot read, and an interrupted save
+    // (it writes in place) leaves exactly that, so one bad file must not cost every other look.
     [Fact]
-    public void Read_CorruptFile_Throws()
+    public void Read_ACorruptFile_IsSkippedAndReported_AndTheOtherLooksAreKept()
     {
         string folder = CreateFolder("controller0");
         File.WriteAllBytes(Path.Combine(folder, "bad.0"), new byte[] { 0x01, 0x02, 0x03, 0x04 }); // not gzip
+        WriteGzip(folder, "p0", PortJson(0, 46, 2, 0, 4));
 
-        Assert.ThrowsAny<Exception>(() => LConnectConfigurationReader.Read(_root));
+        Assert.Single(Read());
+        Assert.EndsWith("bad.0", Assert.Single(_skipped));
     }
 
     [Fact]
-    public void Read_DecompressionBomb_ThrowsRatherThanExhaustMemory()
+    public void Read_ATruncatedJsonFile_IsSkipped()
+    {
+        WriteGzip(CreateFolder("controller0"), "cut", "{\"DeviceID\":\"x\",\"Ty");
+
+        Assert.Empty(Read());
+        Assert.Single(_skipped);
+    }
+
+    [Fact]
+    public void Read_RequiresACallbackForSkippedFiles()
+        => Assert.Throws<ArgumentNullException>(() => LConnectConfigurationReader.Read(_root, null!));
+
+    // A DeviceID with no interface segment is searched only up to the interface class GUID, which
+    // every HID path carries, so a short instance hash cannot fall through to a token that matches all.
+    [Fact]
+    public void Read_ADeviceIdWithNoTokenBeforeItsClassGuid_IsSkipped()
+    {
+        WriteGzip(CreateFolder("short"), "p0",
+            "{\"DeviceID\":\"\\\\?\\\\hid#vid_0cf2&pid_a102#1&2&0#{4d1e55b2-f16f-11cf-88cb-001111000030}\",\"Type\":\"LightingPort0\",\"Data\":{\"Port\":0,\"Mode\":46}}");
+
+        Assert.Empty(Read());
+    }
+
+    [Fact]
+    public void Read_DecompressionBomb_IsSkippedRatherThanExhaustMemory()
     {
         string folder = CreateFolder("controller0");
         // A tiny gzip on disk that expands well past the decompressed-size cap.
@@ -97,7 +126,8 @@ public sealed class LConnectConfigReaderTests : IDisposable
             gzip.Write(huge, 0, huge.Length);
         }
 
-        Assert.Throws<FormatException>(() => LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
+        Assert.Single(_skipped);
     }
 
     [Fact]
@@ -109,7 +139,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "pump", Setting("PumpLEDLighting",
             "[{\"Scope\":2,\"Mode\":2001,\"Brightness\":2,\"Speed\":3,\"Colors\":[{\"R\":0,\"G\":0,\"B\":255}],\"Direction\":5}]"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.NotNull(configuration.GalahadFan);
         Assert.Equal(3, configuration.GalahadFan!.Mode);
@@ -131,7 +161,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("galahad0");
         WriteGzip(folder, "pump", Setting("PumpLEDLighting", "[{\"Scope\":0,\"Mode\":1},{\"Scope\":1,\"Mode\":1002}]"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.Equal(new[] { 0, 1 }, configuration.GalahadPumps!.Select(p => p.Scope));
         Assert.Equal(new[] { 1, 1002 }, configuration.GalahadPumps!.Select(p => p.Mode));
@@ -143,7 +173,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("galahad0");
         WriteGzip(folder, "pump", Setting("PumpLEDLighting", "[]"));
 
-        Assert.Empty(LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
     }
 
     [Fact]
@@ -161,7 +191,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
             + "\"DynamicHigh\":{\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}],\"Speed\":-2147483648,\"Brightness\":-2147483648,\"Direction\":0},"
             + "\"DynamicLow\":{\"Colors\":[{\"R\":0,\"G\":0,\"B\":255}],\"Speed\":-2147483648,\"Brightness\":-2147483648,\"Direction\":0}}"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.Equal(5, configuration.GalahadFan!.Mode);
         Assert.Equal(4, configuration.GalahadFan.Colors.Count);
@@ -194,7 +224,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
             + "{\"Mode\":1,\"IsDynamicMode\":false}}");
         WriteGzip(folder, "rotation", "{\"DeviceID\":\"" + deviceKey + "\",\"Type\":\"ScreenRotation\",\"Data\":0}");
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.Equal(deviceKey, configuration.InstanceToken);
         Assert.Equal(productId, configuration.ProductId);
@@ -208,7 +238,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
     {
         WriteGzip(CreateFolder("sli"), "p0", PortJson(0, 46, 2, 0, 4));
 
-        Assert.Null(Assert.Single(LConnectConfigurationReader.Read(_root)).ProductId);
+        Assert.Null(Assert.Single(Read()).ProductId);
     }
 
     [Fact]
@@ -217,7 +247,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("vision1");
         WriteGzip(folder, "screen", Setting("ScreenLEDLighting", "{\"Mode\":3,\"IsDynamicMode\":true}"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Galahad2ScreenLightingState screen = configuration.GalahadScreen!;
         Assert.True(screen.IsDynamicMode);
@@ -232,7 +262,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("vision3");
         WriteGzip(folder, "screen", Setting("ScreenLEDLighting", "{\"Static\":{}}"));
 
-        Galahad2ScreenLightingState screen = Assert.Single(LConnectConfigurationReader.Read(_root)).GalahadScreen!;
+        Galahad2ScreenLightingState screen = Assert.Single(Read()).GalahadScreen!;
 
         Assert.Equal(0, screen.Mode);
         Assert.False(screen.IsDynamicMode);
@@ -246,7 +276,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("vision2");
         WriteGzip(folder, "fan", Setting("FanLEDLighting", "{\"Mode\":1,\"Color1\":{\"R\":1,\"G\":1,\"B\":1},\"Color3\":{\"R\":3,\"G\":3,\"B\":3}}"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.Equal(new RgbColor(1, 1, 1), Assert.Single(configuration.GalahadFan!.Colors));
     }
@@ -258,7 +288,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "p0", PortJson(0, mode: 107, speed: 0, direction: 0, brightness: 0, "{\"R\":255,\"G\":0,\"B\":0}"));
         WriteGzip(folder, "order", Setting("MergeOrder", "[3,2,1,0]"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.Equal(new[] { 3, 2, 1, 0 }, configuration.MergeOrder);
     }
@@ -267,16 +297,16 @@ public sealed class LConnectConfigReaderTests : IDisposable
     public void Read_ParsesTlPerFanLighting()
     {
         string folder = CreateFolder("tl0");
-        // LightingConfigs[port]{ PortType -> GroupElement[] }; "1" is the LED port, one ungrouped
+        // LightingConfigs[port]{ PortType -> GroupElement[] }; "LED" is the LED port, one ungrouped
         // group of two fans.
         string collection =
-            "{\"IsMerged\":false,\"LightingConfigs\":[{\"1\":[{\"IsGrouping\":false,\"Configs\":["
+            "{\"IsMerged\":false,\"LightingConfigs\":[{\"LED\":[{\"IsGrouping\":false,\"Configs\":["
             + "{\"Mode\":3,\"Speed\":2,\"Direction\":0,\"Brightness\":2,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]},"
             + "{\"Mode\":1003,\"Speed\":2,\"Direction\":1,\"Brightness\":2,\"Colors\":[{\"R\":0,\"G\":255,\"B\":0}]}"
             + "]}]}]}";
         WriteGzip(folder, "lighting", Setting("Lighting", collection));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.NotNull(configuration.TlFans);
         Assert.Equal(2, configuration.TlFans!.Count);
@@ -294,12 +324,12 @@ public sealed class LConnectConfigReaderTests : IDisposable
         // A grouped element carries a single whole-group look with no per-fan count, so the reader
         // produces no per-fan looks and the controller (having no other look) is skipped.
         string collection =
-            "{\"IsMerged\":false,\"LightingConfigs\":[{\"1\":[{\"IsGrouping\":true,\"Configs\":["
+            "{\"IsMerged\":false,\"LightingConfigs\":[{\"LED\":[{\"IsGrouping\":true,\"Configs\":["
             + "{\"Mode\":3,\"Speed\":2,\"Direction\":0,\"Brightness\":2,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]}"
             + "]}]}]}";
         WriteGzip(folder, "lighting", Setting("Lighting", collection));
 
-        Assert.Empty(LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
     }
 
     [Fact]
@@ -313,7 +343,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "tl", Setting("Lighting", "{\"IsMerged\":false}"));
         WriteGzip(folder, "p1", PortJson(1, mode: 46, speed: 1, direction: 0, brightness: 0));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         LightingPortState port = Assert.Single(configuration.Ports);
         Assert.Equal(1, port.Port);
@@ -328,6 +358,153 @@ public sealed class LConnectConfigReaderTests : IDisposable
         Assert.Throws<ArgumentException>(() => new LConnectControllerConfiguration(null!, new List<LightingPortState>(), null));
         Assert.Throws<ArgumentNullException>(() => new LConnectControllerConfiguration("71d6ab5", null!, null));
     }
+
+    // Settings exactly as L-Connect 2.1.29 writes them: each was produced by serialising L-Connect.Core's
+    // own setting types through DeviceSetting<T> with System.Text.Json's default options, which is what
+    // DeviceSettingManager.Save does. Hand-written fixtures hid a wrong TL key before, so every family's
+    // look is also checked against L-Connect's real output.
+    [Fact]
+    public void Read_TheUniSettingsLConnectWrites()
+    {
+        string folder = CreateFolder("uni");
+        WriteGzip(folder, "port", GoldenUniPort);
+        WriteGzip(folder, "quantity", GoldenUniQuantity);
+        WriteGzip(folder, "merge", GoldenUniMerge);
+        WriteGzip(folder, "sync", GoldenUniSync);
+
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
+
+        Assert.Equal("71d6ab5", configuration.InstanceToken);
+        LightingPortState port = Assert.Single(configuration.Ports);
+        Assert.Equal((2, 26, 3, 1, 4), (port.Port, port.Mode, port.Speed, port.Direction, port.Brightness));
+        Assert.Equal(new[] { new RgbColor(255, 0, 0), new RgbColor(0, 0, 255) }, port.Colors);
+        Assert.Equal(new[] { 4, 3, 2, 1 }, configuration.Quantity);
+        Assert.Equal(new[] { 3, 2, 1, 0 }, configuration.MergeOrder);
+        Assert.True(configuration.MotherboardArgbSync);
+        Assert.Empty(_skipped);
+    }
+
+    [Fact]
+    public void Read_TheStrimerPlusPortLConnectWrites()
+    {
+        WriteGzip(CreateFolder("strimer"), "port", GoldenStrimerPort);
+
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
+
+        Assert.Equal("5e6f7a8", configuration.InstanceToken);
+        LightingPortState port = Assert.Single(configuration.Ports);
+        Assert.Equal((5, 7, 1, 1, 2), (port.Port, port.Mode, port.Speed, port.Direction, port.Brightness));
+        Assert.Equal(new RgbColor(0, 0, 255), Assert.Single(port.Colors));
+    }
+
+    [Fact]
+    public void Read_TheGalahadTrinityLookLConnectWrites()
+    {
+        string folder = CreateFolder("trinity");
+        WriteGzip(folder, "fan", GoldenTrinityFan);
+        WriteGzip(folder, "pump", GoldenTrinityPump);
+
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
+
+        Assert.Equal("1a2b3c4", configuration.InstanceToken);
+        Galahad2FanLightingState fan = configuration.GalahadFan!;
+        Assert.Equal((3, 4, 1, 2, 24, true), (fan.Mode, fan.Speed, fan.Direction, fan.Brightness, fan.NumberOfLed, fan.SyncToPump));
+        Assert.Equal(new RgbColor(255, 0, 0), Assert.Single(fan.Colors));
+        Assert.Equal(new[] { (0, 1, 3, 1, 2), (1, 1002, 1, 0, 4) },
+            configuration.GalahadPumps!.Select(p => (p.Scope, p.Mode, p.Speed, p.Direction, p.Brightness)));
+        Assert.Equal(new RgbColor(0, 0, 255), Assert.Single(configuration.GalahadPumps![1].Colors));
+    }
+
+    [Fact]
+    public void Read_TheGalahadVisionLookLConnectWrites()
+    {
+        string folder = CreateFolder("vision");
+        WriteGzip(folder, "fan", GoldenVisionFan);
+        WriteGzip(folder, "screen", GoldenVisionScreen);
+
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
+
+        Assert.Equal(0x7395, configuration.ProductId);
+        Galahad2FanLightingState fan = configuration.GalahadFan!;
+        Assert.Equal((5, 2, 1, 3, 24, false), (fan.Mode, fan.Speed, fan.Direction, fan.Brightness, fan.NumberOfLed, fan.SyncToPump));
+        Assert.Equal(new[] { new RgbColor(1, 2, 3), new RgbColor(4, 5, 6), new RgbColor(7, 8, 9), new RgbColor(10, 11, 12) }, fan.Colors);
+        Galahad2ScreenLightingState screen = configuration.GalahadScreen!;
+        Assert.Equal((12, false, 50, 100, 1), (screen.Mode, screen.IsDynamicMode, screen.Speed, screen.Brightness, screen.Direction));
+        Assert.Equal(new[] { new RgbColor(255, 0, 0), new RgbColor(0, 255, 0) }, screen.Colors);
+    }
+
+    [Fact]
+    public void Read_TheHydroShiftLcdLookLConnectWrites()
+    {
+        WriteGzip(CreateFolder("hydroshift"), "fan", GoldenHydroshiftFan);
+
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
+
+        Assert.Equal(0x7399, configuration.ProductId);
+        Galahad2FanLightingState fan = configuration.GalahadFan!;
+        Assert.Equal((16, 1, 2, 4, 36), (fan.Mode, fan.Speed, fan.Direction, fan.Brightness, fan.NumberOfLed));
+        Assert.Equal(new RgbColor(9, 8, 7), Assert.Single(fan.Colors));
+    }
+
+    [Fact]
+    public void Read_TheTlLookLConnectWrites()
+    {
+        WriteGzip(CreateFolder("tl"), "lighting", GoldenTl);
+
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
+
+        Assert.Equal("2b3c4d5e", configuration.InstanceToken);
+        TlFanLightingState fan = Assert.Single(configuration.TlFans!);
+        Assert.Equal((0, 0, 3, 2, 0, 2), (fan.Port, fan.FanIndex, fan.Mode, fan.Speed, fan.Direction, fan.Brightness));
+        Assert.Equal(new RgbColor(255, 0, 0), Assert.Single(fan.Colors));
+    }
+
+    private const string GoldenUniPort = """
+        {"DeviceID":"\\\\?\\hid#vid_0cf2\u0026pid_a102\u0026mi_01#d\u002671d6ab5\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"LightingPort2","Data":{"Port":2,"Mode":26,"Speed":3,"Direction":1,"Brightness":4,"Colors":[{"ColorContext":null,"A":255,"R":255,"G":0,"B":0,"ScA":1,"ScR":1,"ScG":0,"ScB":0},{"ColorContext":null,"A":255,"R":0,"G":0,"B":255,"ScA":1,"ScR":0,"ScG":0,"ScB":1}]}}
+        """;
+
+    private const string GoldenUniQuantity = """
+        {"DeviceID":"\\\\?\\hid#vid_0cf2\u0026pid_a102\u0026mi_01#d\u002671d6ab5\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"FanQuantity","Data":[4,3,2,1]}
+        """;
+
+    private const string GoldenUniMerge = """
+        {"DeviceID":"\\\\?\\hid#vid_0cf2\u0026pid_a102\u0026mi_01#d\u002671d6ab5\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"MergeOrder","Data":[3,2,1,0]}
+        """;
+
+    private const string GoldenUniSync = """
+        {"DeviceID":"\\\\?\\hid#vid_0cf2\u0026pid_a102\u0026mi_01#d\u002671d6ab5\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"MotherboardARGBSync","Data":true}
+        """;
+
+    private const string GoldenStrimerPort = """
+        {"DeviceID":"\\\\?\\hid#vid_0cf2\u0026pid_a200\u0026mi_01#d\u00265e6f7a8\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"Port5","Data":{"Port":5,"Mode":7,"Speed":1,"Direction":1,"Brightness":2,"Colors":[{"ColorContext":null,"A":255,"R":0,"G":0,"B":255,"ScA":1,"ScR":0,"ScG":0,"ScB":1}]}}
+        """;
+
+    private const string GoldenTrinityFan = """
+        {"DeviceID":"\\\\?\\hid#vid_0416\u0026pid_7371\u0026mi_02#8\u00261a2b3c4\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"FanLEDLighting","Data":{"Mode":3,"Brightness":2,"Speed":4,"Colors":[{"ColorContext":null,"A":255,"R":255,"G":0,"B":0,"ScA":1,"ScR":1,"ScG":0,"ScB":0}],"Direction":1,"Disabled":false,"Source":0,"SyncToPump":true,"NumberOfLED":24}}
+        """;
+
+    private const string GoldenTrinityPump = """
+        {"DeviceID":"\\\\?\\hid#vid_0416\u0026pid_7371\u0026mi_02#8\u00261a2b3c4\u00260\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"PumpLEDLighting","Data":[{"Scope":0,"Mode":1,"Brightness":2,"Speed":3,"Colors":[{"ColorContext":null,"A":255,"R":255,"G":0,"B":0,"ScA":1,"ScR":1,"ScG":0,"ScB":0}],"Direction":1,"Disabled":false,"Source":0},{"Scope":1,"Mode":1002,"Brightness":4,"Speed":1,"Colors":[{"ColorContext":null,"A":255,"R":0,"G":0,"B":255,"ScA":1,"ScR":0,"ScG":0,"ScB":1}],"Direction":0,"Disabled":false,"Source":0}]}
+        """;
+
+    private const string GoldenVisionFan = """
+        {"DeviceID":"Galahad2LCDV2","Type":"FanLEDLighting","Data":{"Mode":5,"Brightness":3,"Speed":2,"Color1":{"ColorContext":null,"A":255,"R":1,"G":2,"B":3,"ScA":1,"ScR":0.000303527,"ScG":0.000607054,"ScB":0.000910581},"Color2":{"ColorContext":null,"A":255,"R":4,"G":5,"B":6,"ScA":1,"ScR":0.001214108,"ScG":0.001517635,"ScB":0.001821162},"Color3":{"ColorContext":null,"A":255,"R":7,"G":8,"B":9,"ScA":1,"ScR":0.0021246888,"ScG":0.002428216,"ScB":0.002731743},"Color4":{"ColorContext":null,"A":255,"R":10,"G":11,"B":12,"ScA":1,"ScR":0.00303527,"ScG":0.0033465358,"ScB":0.0036765074},"Direction":1,"Disabled":false,"Source":0,"SyncToPump":false,"NumberOfLED":24}}
+        """;
+
+    private const string GoldenVisionScreen = """
+        {"DeviceID":"Galahad2LCDV2","Type":"ScreenLEDLighting","Data":{"Mode":12,"IsDynamicMode":false,"SensorType":1,"Range":{"HighValue":0,"LowValue":0,"MaxValue":0,"MinValue":0},"Static":{"Colors":[{"ColorContext":null,"A":255,"R":255,"G":0,"B":0,"ScA":1,"ScR":1,"ScG":0,"ScB":0},{"ColorContext":null,"A":255,"R":0,"G":255,"B":0,"ScA":1,"ScR":0,"ScG":1,"ScB":0}],"Speed":50,"Brightness":100,"Direction":1},"DynamicHigh":{"Colors":null,"Speed":0,"Brightness":0,"Direction":0},"DynamicLow":{"Colors":null,"Speed":0,"Brightness":0,"Direction":0}}}
+        """;
+
+    private const string GoldenHydroshiftFan = """
+        {"DeviceID":"HydroShiftLCDRGB","Type":"FanLEDLighting","Data":{"Mode":16,"Brightness":4,"Speed":1,"Colors":[{"ColorContext":null,"A":255,"R":9,"G":8,"B":7,"ScA":1,"ScR":0.002731743,"ScG":0.002428216,"ScB":0.0021246888}],"Direction":2,"Disabled":false,"Source":0,"SyncToPump":false,"NumberOfLED":36}}
+        """;
+
+    private const string GoldenTl = """
+        {"DeviceID":"\\\\?\\hid#vid_0416&pid_7372&mi_01#7&2b3c4d5e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}","Type":"Lighting","Data":{"IsMerged":false,"MergedLightingConfigs":null,"LightingConfigs":[{"LED":[{"IsGrouping":false,"IsSyncSideMode":false,"IsSyncBottomSide":false,"IsSingleSideMode":false,"Configs":[{"Mode":3,"Speed":2,"Direction":0,"Brightness":2,"Colors":[{"ColorContext":null,"A":255,"R":255,"G":0,"B":0,"ScA":1,"ScR":1,"ScG":0,"ScB":0}]}]}]}]}}
+        """;
+
+    private IReadOnlyList<LConnectControllerConfiguration> Read()
+        => LConnectConfigurationReader.Read(_root, (file, ex) => _skipped.Add(file));
 
     private string CreateFolder(string name)
     {
@@ -355,7 +532,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
 
     [Fact]
     public void Read_AnEmptyDirectoryName_ReturnsEmpty()
-        => Assert.Empty(LConnectConfigurationReader.Read(string.Empty));
+        => Assert.Empty(LConnectConfigurationReader.Read(string.Empty, (file, ex) => _skipped.Add(file)));
 
     [Fact]
     public void Read_SkipsSettingsWithoutAnIdentity_OrAnInstanceToken()
@@ -366,7 +543,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "no-token", "{\"DeviceID\":\"zz\",\"Type\":\"LightingPort0\",\"Data\":{\"Port\":0,\"Mode\":46}}");
         WriteGzip(folder, "no-data", Setting("LightingPort0", "null").Replace(",\"Data\":null", string.Empty));
 
-        Assert.Empty(LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
     }
 
     [Fact]
@@ -375,7 +552,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("bare");
         WriteGzip(folder, "p0", "{\"DeviceID\":\"usb-9c2f7a3-x\",\"Type\":\"LightingPort0\",\"Data\":{\"Port\":0,\"Mode\":46}}");
 
-        Assert.Equal("9c2f7a3", Assert.Single(LConnectConfigurationReader.Read(_root)).InstanceToken);
+        Assert.Equal("9c2f7a3", Assert.Single(Read()).InstanceToken);
     }
 
     [Fact]
@@ -387,10 +564,10 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "p0", Setting("LightingPort0", "{\"Port\":0,\"Mode\":46,\"Colors\":[{}]}"));
         WriteGzip(folder, "fan", Setting("FanLEDLighting", "{}"));
         WriteGzip(folder, "pump", Setting("PumpLEDLighting", "[{}]"));
-        WriteGzip(folder, "tl", Setting("Lighting", "{\"LightingConfigs\":[{\"1\":[{\"Configs\":[{}]}]},{}]}"));
+        WriteGzip(folder, "tl", Setting("Lighting", "{\"LightingConfigs\":[{\"LED\":[{\"Configs\":[{}]}]},{}]}"));
         WriteGzip(folder, "quantity", Setting("FanQuantity", "[4,\"x\"]"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         LightingPortState port = Assert.Single(configuration.Ports);
         Assert.Equal((0, 0, 0), (port.Speed, port.Direction, port.Brightness));
@@ -413,7 +590,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "p0", PortJson(0, mode: 26, speed: 0, direction: 0, brightness: 0, "{\"R\":255,\"G\":0,\"B\":0}"));
         WriteGzip(folder, "sync", Setting("MotherboardARGBSync", "true"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.True(configuration.MotherboardArgbSync);
         Assert.Single(configuration.Ports); // the look is still read, for when the switch is turned off again
@@ -427,7 +604,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("synconly");
         WriteGzip(folder, "sync", Setting("MotherboardARGBSync", "true"));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.True(configuration.MotherboardArgbSync);
         Assert.Empty(configuration.Ports);
@@ -444,7 +621,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         WriteGzip(folder, "p0", PortJson(0, mode: 26, speed: 0, direction: 0, brightness: 0));
         WriteGzip(folder, "sync", Setting("MotherboardARGBSync", data));
 
-        LConnectControllerConfiguration configuration = Assert.Single(LConnectConfigurationReader.Read(_root));
+        LConnectControllerConfiguration configuration = Assert.Single(Read());
 
         Assert.False(configuration.MotherboardArgbSync);
     }
@@ -455,7 +632,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("offonly");
         WriteGzip(folder, "sync", Setting("MotherboardARGBSync", "false"));
 
-        Assert.Empty(LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
     }
 
     [Fact]
@@ -464,7 +641,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         string folder = CreateFolder("noport");
         WriteGzip(folder, "p", Setting("LightingPort0", "{\"Mode\":46}"));
 
-        Assert.Empty(LConnectConfigurationReader.Read(_root));
+        Assert.Empty(Read());
     }
 }
 #endif

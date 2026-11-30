@@ -21,9 +21,16 @@ internal sealed class FakeLogger : ILog {
         }
     }
 
+    /// <summary>When set, a line containing this text throws after it is recorded, as a failing sink would.</summary>
+    public string? FailOn { get; set; }
+
     public void Write(string message) {
         lock (_gate) {
             _messages.Add(message);
+        }
+
+        if (FailOn != null && message.Contains(FailOn)) {
+            throw new System.InvalidOperationException("log sink failed");
         }
     }
 }

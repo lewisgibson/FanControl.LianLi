@@ -50,7 +50,7 @@ You are on the ARGB build with a controller that does not keep its lighting in i
 
 ## The Lighting build does not apply my look
 
-The Lighting build reads L-Connect's own saved settings under `C:\ProgramData\Lian-Li\L-Connect 3`, so L-Connect has to have been installed and the look applied there at least once. Near the top of the log you should see `Lighting: read N L-Connect controller look(s)` and then `lighting applied for <device> (N writes)` for each controller. If it reads 0 looks, L-Connect has nothing saved for that controller. If the configuration is unreadable, the log says so and lighting is switched off for that device while fan control carries on. A controller whose "sync to motherboard" switch is on in L-Connect is handed to the motherboard instead of getting a look; the log says `lighting left to the motherboard for <device>`.
+The Lighting build reads L-Connect's own saved settings under `C:\ProgramData\Lian-Li\L-Connect 3`, so L-Connect has to have been installed and the look applied there at least once. Near the top of the log you should see `Lighting: read N L-Connect controller look(s)` and then `lighting applied for <device> (N writes)` for each controller. If it reads 0 looks, L-Connect has nothing saved for that controller. If one of L-Connect's saved files is unreadable, the log names it with `Lighting: saved setting unusable, skipped` and the rest of the look is still applied, while fan control carries on. A controller whose "sync to motherboard" switch is on in L-Connect is handed to the motherboard instead of getting a look; the log says `lighting left to the motherboard for <device>`.
 
 ## Wireless fans not showing
 
