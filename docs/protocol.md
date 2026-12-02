@@ -10,7 +10,6 @@ Every fan-control and config write is a **feature report** (`SET_REPORT(Feature)
 
 | Family | PID(s) | Set-speed report | Duty->byte | Manual-mode report | RPM offset |
 | --- | --- | --- | --- | --- | --- |
-| Uni Hub 0x7750 (SL) | 0x7750 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
 | Uni SL 0xA100 (SL) | 0xA100 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
 | Uni AL 0xA101 (AL) | 0xA101 | {224, 32+ch, 0, B} | raw | {224, 16, 66, 0x10<<ch, 0, 0} | 1 |
 | Uni SL Redragon 0xA106 (SL) | 0xA106 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
@@ -186,6 +185,32 @@ Every command is one **eight-byte packet** whose first byte is the command, and 
 
 Unverified without the hardware: the size of the MCU's reply packet (the plugin reads one 64-byte packet with L-Connect's 200 ms wait; L-Connect reads once into 512 bytes), whether a set or sync command is answered at all (a reply that does not come is logged once and fails nothing), whether the status and tachometer replies echo their command as the MCU's other replies do (a reply that does not is ignored and logged, so a firmware that does not echo them would show in the log as every status and tachometer reply ignored), and the meaning of the sync byte beyond L-Connect's own `== 0` test.
 
+## The original Uni Hub: vendor control transfers over WinUSB
+
+The original Uni Hub (`0x0CF2:0x7750`) is a composite device. Interface 1 is a HID interface, and earlier releases drove it as an SL hub with the feature reports above: it refuses every one with `ERROR_INVALID_FUNCTION` (1), and refuses the same commands as output reports with `ERROR_INVALID_PARAMETER` (87). Interface 0 carries a WCID descriptor that binds it to WinUSB, and the hub takes its commands there as **USB vendor control transfers** on the default control pipe: no HID reports and no endpoint pipes. The register map is OpenRGB's (`LianLiUniHubController`, whose fan control is written but left switched off there), confirmed on a real hub (firmware `e0.50.16.1.3`) by reading each channel's rpm back while the targets below were written.
+
+| Transfer | bmRequestType | bRequest | wValue | wIndex | Data |
+| --- | --- | --- | --- | --- | --- |
+| Register write | `0x40` | `0x80` | `0` | the register | the bytes written |
+| Register read | `0xC0` | `0x81` | `0` | the register | the bytes read |
+
+| Purpose | Register | Data |
+| --- | --- | --- |
+| Firmware version | read `0xB500` | five bytes (`E0 50 16 01 03` on the confirmed hub) |
+| Channel rpm | read `0xE800 + 2*ch` | two bytes, little-endian; `0` on a channel with no fan |
+| Channel speed target | write `0xE8A0 + 2*ch` | the target in rpm, two bytes little-endian |
+| Commit a channel's speed | write `0xE890 + ch` | `{ 0x01 }` |
+| Fan control mode | write `0xE021` | `{ 0x31, 0xF0 \| m }`, bit `ch` of `m` set for each channel left on the motherboard's PWM header |
+| Commit the mode | write `0xE02F` | `{ 0x01 }` |
+
+**Speeds are rpm targets.** OpenRGB's three presets for this hub are `0x2003`, `0x2206` and `0x6c07`, written high byte first: read as the hub reads them, little-endian, they are 800, 1570 and 1900 rpm. The plugin spans 0% to 100% across 800 to 1900 rpm (`LegacyUniHubProtocol.RpmFromDuty`), the mapping uni-sync and the original FanControl plugin use for an SL fan, and clamps a target to that range. There is no stop.
+
+**What the plugin sends.** After any speed write in a tick it writes the mode with no channel on the header (`{ 0x31, 0xF0 }`) and commits it, so every channel follows the plugin rather than the motherboard header. Each commit is followed by a 5 ms wait, as OpenRGB's `SendCommit` waits. A channel's speed is re-sent every 15 s like the other Uni families', and every speed is re-sent after the transport reopens the hub. The firmware version is read once at startup to prove the transfers reach the hub; a hub that does not answer it is skipped.
+
+**Transport.** `WinUsbControlTransport` opens interface 0 with WinUSB and sets only the control pipe's transfer timeout (1000 ms); every transfer is bounded and faults the handle on a device-gone error (`2`, `6`, `121`, `995`, `1167`), while a stall (`31`) is the hub refusing that one request and leaves the handle open. Only one process can hold a WinUSB device open, so another tool driving the hub (OpenRGB's Uni Hub controller, say) cannot run while the plugin does.
+
+**Left alone.** The hub's lighting registers (OpenRGB's per-channel LED actions from `0xE300` and their commits) are not written in any build.
+
 ## The FLEX receivers over USB: WinUSB devices
 
 A chain of FLEX fans, or of P28 V2 fans, hangs off a small **receiver** (L-Connect's `UsbRecevierController`, an "LED receiver") that has a radio and a USB port. Paired to the L-Wireless SYNC master it is one more device in the receiver dongle's list and is driven as `wireless.md` describes; plugged into USB it is a WinUSB device of its own, vendor `0x43A8` with one product id per product, and this section is how L-Connect 2.1.29 drives it there (`slv3.WinUsbLed` for every command, the service's `TLFLEXController`, `TLFLEXLCDController`, `SLINFFlexLCDController` and `P28V2Controller` for the rules). Nothing here has been confirmed on the hardware; 2.1.29 is the first L-Connect that supports these products.
@@ -251,6 +276,7 @@ The byte-level facts above were learned and cross-checked against Lian Li L-Conn
 - uni-sync (https://github.com/EightB1ts/uni-sync) - Rust, MIT.
 - FanControl.LianLi (https://github.com/EightB1ts/FanControl.LianLi) - the original FanControl plugin, LGPL-2.1.
 - liquidctl (https://github.com/liquidctl/liquidctl) - GPL-3.0-or-later.
+- OpenRGB (https://gitlab.com/CalcProgrammer1/OpenRGB) - GPL-2.0-or-later; the original Uni Hub's register map.
 
 ## Out of scope
 

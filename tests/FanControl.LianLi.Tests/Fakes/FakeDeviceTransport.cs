@@ -6,7 +6,12 @@ using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.Tests.Fakes;
 
-internal sealed class FakeDeviceTransport : IDeviceTransport {
+/// <summary>
+/// A scripted transport. It also takes vendor control transfers (<see cref="IVendorControlTransport"/>),
+/// so the original Uni Hub builds through the plugin's ordinary path in a test: writes are recorded in
+/// <see cref="VendorWrites"/>, and reads answer with <see cref="VendorReplyFor"/>, or zeros.
+/// </summary>
+internal sealed class FakeDeviceTransport : IVendorControlTransport {
     private readonly object _lock = new object();
 
     public List<byte[]> Writes { get; } = new List<byte[]>();
@@ -175,6 +180,39 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
             Transfers.Clear();
             ReadCount = 0;
             InterruptReadCount = 0;
+        }
+    }
+
+    /// <summary>Every vendor OUT transfer, in order: the register and the data written to it.</summary>
+    public List<KeyValuePair<ushort, byte[]>> VendorWrites { get; } = new List<KeyValuePair<ushort, byte[]>>();
+
+    /// <summary>The registers vendor IN transfers read, in order.</summary>
+    public List<ushort> VendorReads { get; } = new List<ushort>();
+
+    /// <summary>What a vendor read of a register answers with; null (or unset) answers zeros of the length asked.</summary>
+    public Func<ushort, int, byte[]?>? VendorReplyFor { get; set; }
+
+    /// <summary>When set, every vendor transfer throws <see cref="IOException"/>.</summary>
+    public bool FailVendor { get; set; }
+
+    public void VendorWrite(ushort index, byte[] data) {
+        lock (_lock) {
+            if (FailVendor) {
+                throw new IOException("simulated vendor write failure");
+            }
+
+            VendorWrites.Add(new KeyValuePair<ushort, byte[]>(index, (byte[])data.Clone()));
+        }
+    }
+
+    public byte[] VendorRead(ushort index, int length) {
+        lock (_lock) {
+            if (FailVendor) {
+                throw new IOException("simulated vendor read failure");
+            }
+
+            VendorReads.Add(index);
+            return VendorReplyFor?.Invoke(index, length) ?? new byte[length];
         }
     }
 

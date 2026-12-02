@@ -44,7 +44,21 @@ internal sealed class DeviceCatalog {
 
     private readonly Dictionary<int, IFanProtocol> _byProductId;
 
-    public DeviceCatalog() {
+    public DeviceCatalog()
+        : this(new Dictionary<int, IFanProtocol>()) {
+    }
+
+    /// <summary>
+    /// The catalog with <paramref name="additionalUniProducts"/> classified as Uni fan controllers of
+    /// the given family, alongside every product the plugin ships with. Every shipped Uni product id
+    /// has a lighting family, so this is how a test stands up a Uni controller the lighting code does
+    /// not know - the branch that leaves such a controller's lighting as it is.
+    /// </summary>
+    internal DeviceCatalog(IReadOnlyDictionary<int, IFanProtocol> additionalUniProducts) {
+        if (additionalUniProducts is null) {
+            throw new ArgumentNullException(nameof(additionalUniProducts));
+        }
+
         // Encoders are pure and stateless, so a single instance can back every
         // product id that shares a family.
         var sl = new SlProtocol();
@@ -55,7 +69,6 @@ internal sealed class DeviceCatalog {
 
         _byProductId = new Dictionary<int, IFanProtocol>
         {
-            { 0x7750, sl },         // Uni Hub (legacy)
             { 0xA100, sl },         // Uni SL
             { 0xA101, al },         // Uni AL
             { 0xA102, slInfinity }, // Uni SL-Infinity
@@ -64,6 +77,9 @@ internal sealed class DeviceCatalog {
             { 0xA105, slV2 },       // Uni SL v2 (alternate pid)
             { 0xA106, sl },         // Uni SL (Redragon OEM variant) - L-Connect drives it as an SL fan
         };
+        foreach (KeyValuePair<int, IFanProtocol> product in additionalUniProducts) {
+            _byProductId[product.Key] = product.Value;
+        }
 
         VendorIds = new[] { UniVendorId, CommandPacketVendorId, WirelessProtocol.AlternateVendorId, FlexReceiverProtocol.VendorId };
         ProductIds = _byProductId.Keys.ToArray();
@@ -87,6 +103,10 @@ internal sealed class DeviceCatalog {
         // The HydroShift II OLED Curve's pump rides on its lighting MCU, a WinUSB device like the
         // dongles; its screen and display-mode devices are not listed, as the plugin leaves them alone.
         HydroShiftCurveProductIds = new[] { HydroShiftCurveProtocol.ProductId };
+
+        // The original Uni Hub takes no HID reports; it is a WinUSB device driven with vendor control
+        // transfers, built as its own kind.
+        LegacyUniHubProductIds = new[] { LegacyUniHubProtocol.ProductId };
 
         // The USB receivers of the FLEX chains L-Connect drives over USB, and the P28 V2's:
         // WinUSB devices like the dongles. The plain SL-INF FLEX, SL FLEX and CL FLEX receivers are
@@ -124,6 +144,9 @@ internal sealed class DeviceCatalog {
     /// <summary>The HydroShift II OLED Curve's pump MCU product id, a 0x0416 WinUSB device built as a pump controller.</summary>
     public IReadOnlyList<int> HydroShiftCurveProductIds { get; }
 
+    /// <summary>The original Uni Hub's product id, a WinUSB device built as a <see cref="DeviceKind.LegacyUniHub"/>.</summary>
+    public IReadOnlyList<int> LegacyUniHubProductIds { get; }
+
     /// <summary>
     /// The 0x43A8 USB receiver product ids the plugin drives (TL FLEX, TL FLEX LCD, SL-INF FLEX
     /// LCD, P28 V2), WinUSB devices built as one controller each.
@@ -137,6 +160,10 @@ internal sealed class DeviceCatalog {
     /// </summary>
     public DeviceKind Classify(int vendorId, int productId) {
         if (vendorId == UniVendorId) {
+            if (LegacyUniHubProtocol.IsHub(vendorId, productId)) {
+                return DeviceKind.LegacyUniHub;
+            }
+
             if (_byProductId.ContainsKey(productId)) {
                 return DeviceKind.UniFan;
             }

@@ -226,6 +226,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         productIds.AddRange(_catalog.WirelessProductIds);
         productIds.AddRange(_catalog.HydroShiftCurveProductIds);
         productIds.AddRange(_catalog.FlexReceiverProductIds);
+        productIds.AddRange(_catalog.LegacyUniHubProductIds);
 #if ENABLE_LIGHTING
         productIds.AddRange(_catalog.LightingProductIds);
 #endif
@@ -284,6 +285,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 case DeviceKind.Galahad2:
                 case DeviceKind.HydroShiftCurve:
                 case DeviceKind.FlexReceiver:
+                case DeviceKind.LegacyUniHub:
                     plans.Add(new ControllerPlan(kind, info));
                     break;
                 case DeviceKind.WirelessTransmitter:
@@ -750,6 +752,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 return BuildWirelessController(plan, index);
             case DeviceKind.HydroShiftCurve:
                 return BuildHydroShiftCurveController(index, first);
+            case DeviceKind.LegacyUniHub:
+                return BuildLegacyUniHubController(index, first);
             case DeviceKind.FlexReceiver:
                 return BuildFlexReceiverController(plan, index, first, awaitWirelessPlan);
             default:
@@ -983,6 +987,49 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             DeviceKind.HydroShiftCurve,
             info.DevicePath));
         return controller;
+    }
+
+    // Open the original Uni Hub's WinUSB interface and prove the vendor transfers reach it by reading
+    // its firmware version, then probe which channels have a fan. A hub that will not open or answer
+    // throws to the caller with the transport released. No lighting is driven for it in any build.
+    private LegacyUniHubController BuildLegacyUniHubController(int index, LocatedDevice info) {
+        IDeviceTransport opened = _enumerator.Open(info);
+        if (!(opened is IVendorControlTransport transport)) {
+            opened.Dispose();
+            throw new InvalidOperationException("The Uni Hub at " + info.DevicePath + " did not open as a vendor-control transport.");
+        }
+
+        LegacyUniHubController controller;
+        string firmware;
+        try {
+            controller = new LegacyUniHubController(index, transport, _clock, _delay, _log);
+            firmware = controller.ReadFirmwareVersion();
+            controller.ProbePopulation();
+        } catch {
+            transport.Dispose();
+            throw;
+        }
+
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "  controller pid=0x{0:x4} kind={1} firmware={2} populated={3} path={4}",
+            info.ProductId,
+            DeviceKind.LegacyUniHub,
+            firmware,
+            Populated(controller),
+            info.DevicePath));
+        return controller;
+    }
+
+    private static string Populated(LegacyUniHubController controller) {
+        var channels = new List<string>();
+        for (int channel = 0; channel < controller.ChannelCount; channel++) {
+            if (controller.IsChannelPopulated(channel)) {
+                channels.Add("ch" + channel.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        return string.Join(",", channels);
     }
 
     // Assert software control of the HydroShift II OLED Curve's pump, the counterpart of the Uni

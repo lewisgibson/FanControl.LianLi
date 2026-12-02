@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
+using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.Plugin;
@@ -213,6 +214,13 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
             return null;
         }
 
+        // Earlier versions drove the original Uni Hub over its HID interface, which never worked; it
+        // is now a WinUSB device of its own kind, so an entry remembering it as a Uni fan controller
+        // is dropped rather than stood in for.
+        if (kind == DeviceKind.UniFan && LegacyUniHubProtocol.IsHub(devices[0].VendorId, devices[0].ProductId)) {
+            return null;
+        }
+
         var plan = new ControllerPlan(kind, devices.ToArray());
 
         // A sensor id appears once per controller; a repeated one is not something this writes.
@@ -281,6 +289,7 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
             || kind == DeviceKind.TlFan
             || kind == DeviceKind.Galahad2
             || kind == DeviceKind.HydroShiftCurve
+            || kind == DeviceKind.LegacyUniHub
             || kind == DeviceKind.FlexReceiver
             || kind == DeviceKind.WirelessTransmitter;
 
