@@ -32,6 +32,7 @@ Windows and FanControl V245 or newer (released October 2025).
 | UNI FAN AL V2            |      ✅       |     ✅     |    ✅    |
 | UNI FAN CL               |      ✅       |     ✅     |    ✅    |
 | UNI FAN CL FLEX          |      ✅       |     ✅     |    ✅    |
+| UNI FAN Hub (original)   |      ✅       |     ✅     |          |
 | UNI FAN P28 V2           |      ✅       |     ✅     |    ✅    |
 | UNI FAN SL               |      ✅       |     ✅     |    ✅    |
 | UNI FAN SL FLEX          |      ✅       |     ✅     |    ✅    |

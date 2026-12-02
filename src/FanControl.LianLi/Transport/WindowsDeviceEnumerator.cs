@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Threading;
 using FanControl.LianLi.Logging;
+using FanControl.LianLi.Protocol;
 
 namespace FanControl.LianLi.Transport;
 
@@ -128,7 +129,11 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
         }
 
         try {
-            return new ClaimedTransport(OpenClaimed(info), () => _calls.Release(info.DevicePath));
+            IDeviceTransport opened = OpenClaimed(info);
+            Action release = () => _calls.Release(info.DevicePath);
+            return opened is IVendorControlTransport vendor
+                ? new ClaimedVendorControlTransport(vendor, release)
+                : new ClaimedTransport(opened, release);
         } catch {
             _calls.Release(info.DevicePath);
             throw;
@@ -162,6 +167,11 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
     }
 
     private IDeviceTransport OpenCore(LocatedDevice info, CancellationToken token) {
+        if (LegacyUniHubProtocol.IsHub(info.VendorId, info.ProductId)) {
+            // The original Uni Hub takes only vendor control transfers, no pipes.
+            return WinUsbControlTransport.Open(info.DevicePath, _log, _winUsb, _calls, token);
+        }
+
         if (WinUsbDeviceLocator.IsWinUsbDevice(info.VendorId, info.ProductId)) {
             // Each kind of WinUSB device is timed as L-Connect times it.
             return WinUsbTransport.Open(
