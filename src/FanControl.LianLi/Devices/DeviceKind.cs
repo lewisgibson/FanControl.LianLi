@@ -33,6 +33,12 @@ internal enum DeviceKind {
     /// </summary>
     FlexReceiver,
 
+    /// <summary>
+    /// The original Uni Hub (0x0CF2:0x7750), driven with vendor control transfers on its WinUSB
+    /// interface rather than HID reports: four fan channels.
+    /// </summary>
+    LegacyUniHub,
+
     /// <summary>The L-Wireless transmitter dongle (0x0416:0x8040); paired with a receiver into one wireless controller.</summary>
     WirelessTransmitter,
 

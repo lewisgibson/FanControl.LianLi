@@ -169,6 +169,23 @@ public class WindowsDeviceEnumeratorTests {
     }
 
     [Fact]
+    public void Open_TheOriginalUniHub_OpensAVendorControlTransport_UnderTheClaim() {
+        const string HubPath = @"\\?\usb#vid_0cf2&pid_7750&mi_00#8&59c9463&0&0000#{guid}";
+
+        IDeviceTransport transport = Enumerator().Open(new LocatedDevice(0x0CF2, 0x7750, HubPath, null));
+
+        // Only the control pipe is timed; the hub's WinUSB interface carries no pipes the plugin uses.
+        Assert.IsType<WinUsbControlTransport>(Assert.IsType<ClaimedVendorControlTransport>(transport).Inner);
+        Assert.Equal(new[] { "OpenDevice " + HubPath, "Initialize device0", "SetPipeTransferTimeout interface0 0x00 1000" }, _winUsb.Calls);
+        Assert.Empty(_hid.Calls);
+
+        // Closing it lets go of the claim, so the hub can be opened again.
+        transport.Dispose();
+        using IDeviceTransport reopened = Enumerator().Open(new LocatedDevice(0x0CF2, 0x7750, HubPath, null));
+        Assert.IsType<ClaimedVendorControlTransport>(reopened);
+    }
+
+    [Fact]
     public void Open_AFlexReceiver_OpensAWinUsbTransport_NotAHidOne() {
         const string ReceiverPath = @"\\?\usb#vid_43a8&pid_0105#5&3&0&4#{guid}";
 

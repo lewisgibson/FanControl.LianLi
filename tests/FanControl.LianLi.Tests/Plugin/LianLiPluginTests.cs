@@ -344,6 +344,85 @@ public class LianLiPluginTests {
     }
 
     [Fact]
+    public void InitializeThenLoad_RegistersTheOriginalUniHub_WithOnlyItsSpinningChannels() {
+        // The original Uni Hub (0x0CF2:0x7750) is driven with vendor control transfers: the build reads
+        // its firmware version, then probes each channel's rpm and shows only those with a fan.
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(new LocatedDevice(0x0CF2, 0x7750, "fake/uni-hub", null)) {
+            ConfigureTransport = (info, transport) => transport.VendorReplyFor = (index, length) =>
+                index == 0xB500 ? new byte[] { 0xE0, 0x50, 0x16, 0x01, 0x03 }
+                : index == 0xE800 ? new byte[] { 0x57, 0x03 }
+                : index == 0xE804 ? new byte[] { 0x48, 0x03 }
+                : null,
+        };
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+
+        Assert.Equal(new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch2/ctl" }, container.ControlSensors.Select(sensor => sensor.Id));
+        Assert.Contains("Uni Hub", container.ControlSensors[0].Name, StringComparison.Ordinal);
+        Assert.Contains(logger.Messages, m => m.Contains("kind=LegacyUniHub firmware=e0.50.16.1.3 populated=ch0,ch2 path=fake/uni-hub"));
+
+        // Nothing goes over HID: no feature or output reports at all.
+        plugin.Close();
+        Assert.Empty(enumerator.Opened[0].Features);
+        Assert.Empty(enumerator.Opened[0].Writes);
+    }
+
+    [Fact]
+    public void Initialize_SkipsTheOriginalUniHub_WhenItsTransportTakesNoVendorTransfers_AndClosesIt() {
+        // The hub is driven only with vendor control transfers; a transport that cannot carry them is
+        // closed and the hub skipped, never driven with HID reports it refuses.
+        var logger = new FakeLogger();
+        var inner = new FakeDeviceTransport();
+        var enumerator = new SingleTransportEnumerator(new LocatedDevice(0x0CF2, 0x7750, "fake/uni-hub", null), new ClaimedTransport(inner, () => { }));
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+
+        Assert.Empty(container.ControlSensors);
+        Assert.True(inner.IsDisposed);
+        Assert.Contains(logger.Messages, m => m.Contains("did not open as a vendor-control transport"));
+        plugin.Close();
+    }
+
+    // Locates one device and opens it as the transport given, whatever type that is.
+    private sealed class SingleTransportEnumerator : IDeviceEnumerator {
+        private readonly LocatedDevice _device;
+        private readonly IDeviceTransport _transport;
+
+        public SingleTransportEnumerator(LocatedDevice device, IDeviceTransport transport) {
+            _device = device;
+            _transport = transport;
+        }
+
+        public IReadOnlyList<LocatedDevice> Locate(IReadOnlyList<int> vendorIds, IReadOnlyList<int> productIds) => new[] { _device };
+
+        public IDeviceTransport Open(LocatedDevice info) => _transport;
+    }
+
+    [Fact]
+    public void Initialize_SkipsTheOriginalUniHub_WhenItDoesNotAnswer_AndClosesIt() {
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(new LocatedDevice(0x0CF2, 0x7750, "fake/uni-hub", null)) {
+            ConfigureTransport = (info, transport) => transport.FailVendor = true,
+        };
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+
+        Assert.Empty(container.ControlSensors);
+        Assert.True(enumerator.Opened[0].IsDisposed);
+        plugin.Close();
+    }
+
+    [Fact]
     public void InitializeThenLoad_RegistersAFlexChainOnItsUsbReceiver_UnderTheWirelessIds() {
         // A TL FLEX receiver (0x43A8:0x0101) is a WinUSB device built as one controller: one control
         // for the chain and a reading per fan, keyed on the receiver's RF address exactly as the

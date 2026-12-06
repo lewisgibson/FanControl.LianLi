@@ -46,6 +46,9 @@ internal sealed class WinUsbDeviceLocator {
     private const uint RegDispositionOpenExisting = 0x00000001;
     private const int KeyRead = 0x20019;
 
+    // The original Uni Hub's WinUSB interface, in its device instance id.
+    private const string LegacyUniHubInterface = "&MI_00";
+
     // The hardware profile argument: 0 is the current one.
     private const uint CurrentHardwareProfile = 0;
 
@@ -79,7 +82,8 @@ internal sealed class WinUsbDeviceLocator {
     public static bool IsWinUsbDevice(int vendorId, int productId)
         => WirelessProtocol.IsDongle(vendorId, productId)
             || HydroShiftCurveProtocol.IsPump(vendorId, productId)
-            || FlexReceiverProtocol.IsReceiver(vendorId, productId);
+            || FlexReceiverProtocol.IsReceiver(vendorId, productId)
+            || LegacyUniHubProtocol.IsHub(vendorId, productId);
 
     /// <summary>
     /// Every present WinUSB device of the plugin's whose vendor and product id appear in both
@@ -106,6 +110,13 @@ internal sealed class WinUsbDeviceLocator {
                 continue;
             }
 
+            // The original Uni Hub is a composite device: the parent and its HID interface (MI_01)
+            // carry its ids too, but only interface 0 is bound to WinUSB.
+            if (LegacyUniHubProtocol.IsHub(vendorId, productId)
+                && instanceId.IndexOf(LegacyUniHubInterface, StringComparison.OrdinalIgnoreCase) < 0) {
+                continue;
+            }
+
             string? path = ResolveInterfacePath(Role(vendorId, productId), instanceId, token);
             if (path is null) {
                 continue;
@@ -122,6 +133,10 @@ internal sealed class WinUsbDeviceLocator {
     private static string Role(int vendorId, int productId) {
         if (WirelessProtocol.IsDongle(vendorId, productId)) {
             return "wireless dongle";
+        }
+
+        if (LegacyUniHubProtocol.IsHub(vendorId, productId)) {
+            return "Uni Hub";
         }
 
         return FlexReceiverProtocol.IsReceiver(vendorId, productId)

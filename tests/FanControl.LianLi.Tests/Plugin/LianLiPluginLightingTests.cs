@@ -209,26 +209,45 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_SkipsLighting_ForUnsupportedFamily()
+    public void Initialize_SkipsLighting_ForAUniFamilyWithoutALightingProfile()
     {
         WriteSavedLook();
-        // A legacy Uni Hub (0x7750) matches the saved look by token but has no verified lighting
-        // protocol, so it hits the "family not supported" branch and is left untouched.
+        // Every Uni product the plugin ships with has a lighting family, so a catalog that classifies
+        // an unknown product id as a Uni SL controller stands in for one that does not: it matches the
+        // saved look by token, but the plugin logs the family as unsupported and sends it no lighting.
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(Device(0xA1FF, DevicePath));
+        var catalog = new DeviceCatalog(new Dictionary<int, IFanProtocol> { { 0xA1FF, new SlProtocol() } });
+        using var plugin = new LianLiPlugin(enumerator, catalog, new FakeClock(), new FakeDelay(), logger, _lConnect.Locations, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+
+        plugin.Initialize();
+
+        Assert.Contains(logger.Messages, m => m.Contains("family pid=0xa1ff not supported"));
+        plugin.Close(); // stop the worker before inspecting the transport
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        Assert.Empty(transport.Writes);
+    }
+
+    [Fact]
+    public void Initialize_DrivesNoLighting_ForTheOriginalUniHub()
+    {
+        WriteSavedLook();
+        // The original Uni Hub (0x7750) matches the saved look by token, but it is driven over WinUSB
+        // with vendor control transfers and has no lighting protocol: it is built for its fans and
+        // nothing else is sent to it.
         var enumerator = new FakeEnumerator(Device(0x7750, DevicePath));
         using LianLiPlugin plugin = NewPlugin(enumerator);
 
         plugin.Initialize();
 
-        // The controller is still registered: fan control is unaffected by the lighting skip.
         var container = new FakeSensorsContainer();
         plugin.Load(container);
         Assert.Equal(4, container.ControlSensors.Count);
 
         plugin.Close(); // stop the worker before inspecting the transport
         FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
-        // Lighting colours are the only output reports (fan control is all feature reports), so an
-        // empty output log means no lighting was applied for this unsupported family.
         Assert.Empty(transport.Writes);
+        Assert.Empty(transport.Features);
     }
 
     [Fact]

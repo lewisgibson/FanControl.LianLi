@@ -6,6 +6,7 @@ What the plugin does for each Lian Li device it supports, which of them have bee
 
 - **UNI FAN SL-Infinity**: verified end to end on real hardware, fan control, RPM and lighting replay included. It is the maintainer's own kit.
 - **GALAHAD II Trinity**: the fan and pump commands and the RPM readback were confirmed on a real cooler at the wire level by a community member in [#30](https://github.com/lewisgibson/FanControl.LianLi/issues/30).
+- **The original Uni Hub** (`0x0CF2:0x7750`, the controller sold with the first UNI FAN SL120s): fan control and RPM confirmed on a real hub by a community member, firmware `e0.50.16.1.3`. Its HID interface refuses every report, so it is driven over its WinUSB interface instead (see [protocol.md](protocol.md#the-original-uni-hub-vendor-control-transfers-over-winusb)).
 - **UNI FAN SL, AL, SL V2, AL V2, Redragon edition**: fan control is long-standing and well proven in the field; the lighting replay for these families is reproduced from L-Connect and not yet confirmed on that exact hardware.
 - **GALAHAD II Vision and HydroShift LCD**: earlier releases never found either cooler, because they looked for the separate command interface the Trinity has and these coolers have none. Two community members have since tried their own patched builds of the plugin, not this one. On a GALAHAD II Vision `0x7395` the contributor's build found the cooler's single HID interface, the pump RPM and the coolant temperature matched the cooler's own screen, and a pump command with the motherboard-sync flag set handed the pump to the motherboard header. The two commands this plugin actually sends, the fan command and a pump duty with the sync flag at 0, have not been tried on it yet. On a HydroShift LCD `0x7398` a locally modified build found the same single interface, and the pump and radiator fan RPM moved with the commanded duty. Everything else about these coolers, the GALAHAD II Vision `0x7391`, the HydroShift LCD `0x7399` and `0x739A`, the lighting replay and the coolant temperature on the HydroShift LCD among it, has not been confirmed on hardware yet.
 - **Everything else**: the UNI FAN TL, the HydroShift II OLED Curve pump, the STRIMER Plus lighting, the FLEX receivers over USB and the whole wireless range are built to match what Lian Li's own L-Connect 3 (2.1.29) sends, to the byte, by decompiling it, and are tested against that. None of them has been confirmed on that hardware yet. If you have one, it should just work; please [open an issue](https://github.com/lewisgibson/FanControl.LianLi/issues) with your plugin log if anything looks off.
@@ -18,11 +19,17 @@ A fan the plugin can't measure at the moment (a cooler or hub that hasn't answer
 
 ## UNI FAN hubs
 
-The UNI FAN SL, AL, SL-Infinity, SL V2, AL V2, SL Redragon edition and the older Uni Hub are four-channel USB controllers. Each channel is a control you can put on a curve, and each reports its RPM.
+The UNI FAN SL, AL, SL-Infinity, SL V2, AL V2, SL Redragon edition and the original Uni Hub are four-channel USB controllers. Each channel is a control you can put on a curve, and each reports its RPM.
 
 - **Only the channels with a fan plugged in are shown.** The plugin probes each channel at startup and hides the empty ones, so you get one control per real fan , not four slots with three dead ones. A fan that is present but stopped at that moment may be hidden until it next spins. If detection is inconclusive the plugin shows all four rather than hide anything.
 - **Start/stop (zero RPM).** If you turned on L-Connect's start/stop switch for a fan group, the plugin honours it and the fans that support it stop at 0%. Without it, a 0% curve point sends the controller's own minimum: the SL-Infinity floors at about 210 rpm, while the SL V2 does stop.
 - **Identity.** Every UNI FAN unit reports the same USB serial, so the plugin tells controllers apart by the Windows device they are plugged into, never by serial. Each controller keeps its index across reboots, sleep and hibernate, so your bindings stay with the same physical port.
+
+**The original Uni Hub** differs from the later hubs in three ways:
+
+- **It is driven over WinUSB, not HID.** Windows binds its interface 0 to WinUSB by itself (the hub's own WCID descriptor asks for it), so there is nothing to install. Its HID interface (interface 1) is passed over.
+- **Its speeds are targets in rpm.** 0% asks for 800 rpm and 100% for 1900 rpm, an SL120's range; there is no stop.
+- **No lighting in any build.** The plugin sends it fan commands only. Another lighting tool can set its lighting, but not while FanControl runs: only one program at a time can hold a WinUSB device open, and the plugin holds it for as long as it runs. Close FanControl, set the lighting, close the other tool completely, then start FanControl again.
 
 ## UNI FAN TL
 
