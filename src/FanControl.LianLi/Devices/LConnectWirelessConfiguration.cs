@@ -46,6 +46,17 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     // RFController.LockDevice and CheckLockAndInitData.
     private const string LockedDevicesFileName = "savedDevices.config";
 
+    // ConfigFile.BackupPath: L-Connect 2.2.1 writes this mirror of an effect or the locked list
+    // before every save of the file itself.
+    private const string MirrorSuffix = ".bak";
+
+    // CheckLockAndInitData's repair for a device saved without four target speeds.
+    private const byte RepairedTargetPwm = 100;
+
+    // WirelessLCDTemplateParams.Brightness's default since L-Connect 2.2.1, which is also what
+    // migrateWirelessLCDBrightness gives a brightness of 0 the user never set.
+    private const byte FreshBrightness = 100;
+
     // MainService.handleSetMotherboardARGBSyncRequest saves the switch for a wireless device as
     // DeviceSetting<bool> { DeviceID = its RF address, Type = "MotherboardARGBSync", Data = value },
     // and LWirelessController.ResumeSuspend reads it back with TryParseData<bool>.
@@ -109,13 +120,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             return null;
         }
 
-        string path = Path.Combine(_wirelessDirectory, macText + ".effect");
-        try {
-            return File.Exists(path) ? ParseEffect(LConnectFile.ReadPlainText(path)) : null;
-        } catch (Exception ex) when (IsSettingsFault(ex)) {
-            Report("lighting effect for " + macText, path, ex);
-            return null;
-        }
+        return ReadMirrored(Path.Combine(_wirelessDirectory, macText + ".effect"), "lighting effect for " + macText, ParseEffect);
     }
 
     /// <inheritdoc />
@@ -161,32 +166,41 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             throw new ArgumentNullException(nameof(masterMacText));
         }
 
-        string path = Path.Combine(_wirelessDirectory, LockedDevicesFileName);
-        try {
-            return File.Exists(path) ? ParseLockedDevices(LConnectFile.ReadPlainText(path), masterMacText) : null;
-        } catch (Exception ex) when (IsSettingsFault(ex)) {
-            Report("locked device list", path, ex);
-            return null;
-        }
+        return ReadMirrored(Path.Combine(_wirelessDirectory, LockedDevicesFileName), "locked device list", json => {
+            var problems = new List<string>();
+            IReadOnlyList<WirelessLockedDevice>? locked = ParseLockedDevices(json, masterMacText, problems);
+            foreach (string problem in problems) {
+                _log.Write("wireless: locked device list: " + problem + "; that device is left out of the list, as L-Connect leaves it out");
+            }
+
+            return locked;
+        });
     }
 
     /// <summary>
     /// Parse L-Connect's locked device list: its <c>rfList</c>, serialised with <c>System.Text.Json</c>
     /// as a list of <c>RfDevice</c>, whose byte arrays are base64 strings. L-Connect writes it with
     /// <c>ReferenceHandler.Preserve</c>, so the root is an object whose <c>$values</c> member is
-    /// the array; older releases wrote the array itself, and both are read. As
-    /// <c>RFController.CheckLockAndInitData</c> reads it, empty text or an empty list is no lock,
-    /// and a list whose first device names another master is not this master's lock. Throws
-    /// <see cref="FormatException"/> for a list that is not what L-Connect writes, which L-Connect
-    /// treats as no lock too.
+    /// the array; older releases wrote the array itself, and both are read. As L-Connect 2.2.1's
+    /// <c>RFController.CheckLockAndInitData</c> reads it: a device whose own or master address is
+    /// missing or not six bytes is left out, with the reason added to <paramref name="problems"/>;
+    /// a device saved without four target speeds gets 100 in each; empty text, an empty list or one
+    /// with no device left is no lock; and the list is this master's lock when its first device
+    /// names this master or was saved in sync mode (<c>IsSync</c>, a device an ARGB sync box held).
+    /// Throws <see cref="FormatException"/> for a list that is not what L-Connect writes, which
+    /// L-Connect treats as no lock too.
     /// </summary>
-    public static IReadOnlyList<WirelessLockedDevice>? ParseLockedDevices(string json, string masterMacText) {
+    public static IReadOnlyList<WirelessLockedDevice>? ParseLockedDevices(string json, string masterMacText, ICollection<string> problems) {
         if (json is null) {
             throw new ArgumentNullException(nameof(json));
         }
 
         if (masterMacText is null) {
             throw new ArgumentNullException(nameof(masterMacText));
+        }
+
+        if (problems is null) {
+            throw new ArgumentNullException(nameof(problems));
         }
 
         if (json.Trim().Length == 0) {
@@ -201,18 +215,30 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             }
         }
 
+        var locked = new List<WirelessLockedDevice>();
+        JsonValue? first = null;
         IReadOnlyList<JsonValue> entries = root.Elements;
-        if (entries.Count == 0) {
+        for (int i = 0; i < entries.Count; i++) {
+            string? malformed = MalformedAddress(entries[i], "mac_addr") ?? MalformedAddress(entries[i], "master_mac_addr");
+            if (malformed != null) {
+                problems.Add(string.Format(CultureInfo.InvariantCulture, "device {0}: {1}", i, malformed));
+                continue;
+            }
+
+            locked.Add(ParseLockedDevice(entries[i]));
+            first ??= entries[i];
+        }
+
+        if (first is null) {
             return null;
         }
 
-        var locked = new List<WirelessLockedDevice>();
-        foreach (JsonValue entry in entries) {
-            locked.Add(ParseLockedDevice(entry));
+        if (first.Member("IsSync")?.AsBool() == true) {
+            return locked;
         }
 
-        string first = entries[0].Member("MasterMacStr")?.AsString() ?? throw Missing("MasterMacStr");
-        return NormaliseAddress(first) == masterMacText ? locked : null;
+        string firstMaster = first.Member("MasterMacStr")?.AsString() ?? throw Missing("MasterMacStr");
+        return NormaliseAddress(firstMaster) == masterMacText ? locked : null;
     }
 
     /// <summary>
@@ -369,8 +395,10 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     }
 
     // One LWirelessLCDConfig. A missing member reads as System.Text.Json leaves it: a document
-    // without TemplateParams is a fresh template (themes 0, brightness 0, rotation 3), IsAdvanceMode
-    // is false, and a colour is 0. FanSettings is keyed by the fan index and TemplateFanSettings by
+    // without TemplateParams is a fresh template (themes 0, brightness 100, rotation 3), IsAdvanceMode
+    // and IsBrightnessConfigured are false, and a colour is 0. A brightness the user never set
+    // (IsBrightnessConfigured false) of 0 is 100, as LWirelessController.migrateWirelessLCDBrightness
+    // makes it on load; once configured, 0 is sent as 0. FanSettings is keyed by the fan index and TemplateFanSettings by
     // "index:theme" (LWirelessController.buildTemplateFanSettingKey). The fan setting chosen for a
     // fan also carries its theme's colours (WirelessFanInfoDto's eight uints); a fan with none gets
     // L-Connect's own colours for its theme.
@@ -410,10 +438,12 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             }
         }
 
+        byte brightness = OptionalByte(template, "Brightness", FreshBrightness);
+        bool brightnessConfigured = OptionalFlag(template, "IsBrightnessConfigured");
         return new WirelessFanScreenPresentation(
             themes,
             dataSources,
-            OptionalByte(template, "Brightness", 0),
+            brightness == 0 && !brightnessConfigured ? FreshBrightness : brightness,
             WirelessFanScreenPresentation.DirectionFromRotation(OptionalByte(template, "Rotation", 3)),
             device.Member("IsAdvanceMode")?.AsBool() ?? false,
             colours);
@@ -433,6 +463,12 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
         }
 
         return (uint)value;
+    }
+
+    // A bool member System.Text.Json would leave false when absent, and refuse when it is not a bool.
+    private static bool OptionalFlag(JsonValue? parent, string name) {
+        JsonValue? member = parent?.Member(name);
+        return member is not null && (member.AsBool() ?? throw Missing(name));
     }
 
     // A byte member System.Text.Json would leave at its default when absent, and refuse when it is
@@ -471,11 +507,17 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     // should be on (_target_rx_type) and the speeds it was driven at (target_fans_pwm). fan_num is
     // stored already less the ten a right-hand end-cap adds, and which side the end cap is on is
     // stored beside it (isINFRightAttach), which an older list may lack.
+    // One saved RfDevice. fan_num is a byte, saved as RefreshList left it; the FanNum getter takes
+    // ten off a value of ten or more, as on the radio, and no device has more than the four slots its
+    // record carries, so anything beyond is clamped as WirelessProtocol.DecodeRecord clamps it, not
+    // trusted and not a reason to drop the list.
     private static WirelessLockedDevice ParseLockedDevice(JsonValue device) {
-        int fanCount = Number(device, "fan_num");
-        if (fanCount < 0 || fanCount > WirelessProtocol.SlotsPerGroup) {
-            throw new FormatException("\"fan_num\" is not 0-" + WirelessProtocol.SlotsPerGroup + ".");
+        int fanCount = Byte(device, "fan_num");
+        if (fanCount >= WirelessProtocol.RightAttachOffset) {
+            fanCount -= WirelessProtocol.RightAttachOffset;
         }
+
+        fanCount = Math.Min(fanCount, WirelessProtocol.SlotsPerGroup);
 
         var record = new WirelessDeviceRecord(
             Base64(device, "mac_addr"),
@@ -493,7 +535,33 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             device.Member("isINFRightAttach")?.AsBool() ?? false,
             0,
             false);
-        return new WirelessLockedDevice(record, Byte(device, "_target_rx_type"), Base64(device, "target_fans_pwm"));
+        return new WirelessLockedDevice(record, Byte(device, "_target_rx_type"), TargetPwm(device), device.Member("IsSync")?.AsBool() ?? false);
+    }
+
+    // Why CheckLockAndInitData would leave a device out for the named address, or null when it is
+    // six bytes: missing, null and the wrong length are dropped; text that is not base64 fails the
+    // whole list, as it fails L-Connect's deserialiser.
+    private static string? MalformedAddress(JsonValue device, string name) {
+        string? text = device.Member(name)?.AsString();
+        if (text is null) {
+            return "\"" + name + "\" is missing";
+        }
+
+        return Convert.FromBase64String(text).Length == WirelessProtocol.MacLength
+            ? null
+            : "\"" + name + "\" is not " + WirelessProtocol.MacLength + " bytes";
+    }
+
+    // target_fans_pwm, or CheckLockAndInitData's repair (100 in each slot) when it is missing or
+    // not four bytes.
+    private static byte[] TargetPwm(JsonValue device) {
+        string? text = device.Member("target_fans_pwm")?.AsString();
+        byte[]? saved = text is null ? null : Convert.FromBase64String(text);
+        if (saved is null || saved.Length != WirelessProtocol.SlotsPerGroup) {
+            return new[] { RepairedTargetPwm, RepairedTargetPwm, RepairedTargetPwm, RepairedTargetPwm };
+        }
+
+        return saved;
     }
 
     private static byte Byte(JsonValue parent, string name) {
@@ -572,6 +640,53 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("fan screen settings", path, ex);
             return none;
+        }
+    }
+
+    // ConfigFile.LoadText, which L-Connect 2.2.1 reads an effect and the locked list through: a file
+    // that is damaged (LConnectFile.CheckMirroredText) or does not parse is set aside and its mirror
+    // "<file>.bak" read instead. A missing file is nothing saved, whatever mirror there is. The
+    // plugin only reads L-Connect's files, so it sets nothing aside: it reads the mirror and says so.
+    private T? ReadMirrored<T>(string path, string what, Func<string, T?> parse)
+        where T : class {
+        if (!File.Exists(path)) {
+            return null;
+        }
+
+        string mirror = path + MirrorSuffix;
+        try {
+            string text = LConnectFile.ReadPlainText(path);
+
+            // An empty or blank file with no mirror beside it is nothing saved, as v1.1.47 read it:
+            // L-Connect sets it aside and finds no mirror either, and a line at every build would
+            // only say so again.
+            if (text.Trim().Length == 0 && !File.Exists(mirror)) {
+                return null;
+            }
+
+            return parse(LConnectFile.CheckMirroredText(path, text));
+        } catch (Exception ex) when (IsSettingsFault(ex)) {
+            if (!File.Exists(mirror)) {
+                Report(what, path, ex);
+                return null;
+            }
+
+            try {
+                T? recovered = parse(LConnectFile.ReadMirroredText(mirror));
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "wireless: saved {0} unusable ({1}): {2}: {3}; read from its mirror {4} instead, as L-Connect does",
+                    what,
+                    path,
+                    ex.GetType().Name,
+                    ex.Message,
+                    mirror));
+                return recovered;
+            } catch (Exception mirrorEx) when (IsSettingsFault(mirrorEx)) {
+                Report(what, path, ex);
+                Report(what, mirror, mirrorEx);
+                return null;
+            }
         }
     }
 

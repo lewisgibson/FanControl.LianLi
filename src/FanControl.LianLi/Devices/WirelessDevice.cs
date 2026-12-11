@@ -24,6 +24,7 @@ internal sealed class WirelessDevice {
     public WirelessDevice(WirelessDeviceRecord record) {
         Record = record ?? throw new ArgumentNullException(nameof(record));
         Live = MaximumMissedReads;
+        IsSync = record.ReceiverType == WirelessProtocol.SyncReceiverType;
     }
 
     /// <summary>The latest record the receiver reported for the device.</summary>
@@ -43,6 +44,15 @@ internal sealed class WirelessDevice {
     /// through anything but an unbind - which the plugin never sends, so it is never cleared.
     /// </summary>
     public bool IsBound { get; set; }
+
+    /// <summary>
+    /// L-Connect 2.2.1's <c>IsSync</c>: whether an ARGB sync box holds the device. Set from every
+    /// record the receiver reports (<c>RfDevice.rx_type</c>'s setter: the receiver slot is
+    /// <see cref="WirelessProtocol.SyncReceiverType"/>), and, for a device restored from the locked
+    /// list, from what was saved with it until it is heard, since <c>ApplyWiredlessRxType</c> may have
+    /// saved such a device on another slot. A device in sync mode never counts down.
+    /// </summary>
+    public bool IsSync { get; set; }
 
     /// <summary>Whether this master already had its limit of bound devices when this one appeared (see <see cref="WirelessDeviceTable"/>).</summary>
     public bool IsRefused { get; set; }
@@ -300,6 +310,7 @@ internal sealed class WirelessDevice {
     public void Update(WirelessDeviceRecord record) {
         Record = record ?? throw new ArgumentNullException(nameof(record));
         Live = MaximumMissedReads;
+        IsSync = record.ReceiverType == WirelessProtocol.SyncReceiverType;
     }
 
     /// <summary>

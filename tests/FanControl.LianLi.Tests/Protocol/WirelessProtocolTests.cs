@@ -477,19 +477,22 @@ public sealed class WirelessProtocolTests {
     public void ScreenColoursMarker_IsOneToTwoHundredAndFiftyThree_FromTheSequence(int sequence, int marker)
         => Assert.Equal((byte)marker, WirelessProtocol.ScreenColoursMarker((byte)sequence));
 
-    // TryRestoreWirelessThemeSwitches asks for every fan whose bit is clear, fan i at bit
-    // max(count, 3) - 1 - i (ToThemeSwitchPlayIndex), ored over what the device reports
-    // (PlayWiredlessThemeSwitch's target starts from WiredlessThemeSwitch).
+    // L-Connect 2.2.1's TryRestoreWirelessThemeSwitches asks for every fan whose bit is clear, fan
+    // i at bit i (isThemeSwitchOpen; ToThemeSwitchPlayIndex and PlayWiredlessThemeSwitch each
+    // reverse the index, which cancels out), ored over what the device reports
+    // (PlayWiredlessThemeSwitch's target starts from WiredlessThemeSwitch). For one and two fans
+    // this is the mask that loop asks for, which 2.2.1's own range check then refuses to send.
     [Theory]
     [InlineData(0b0000, 4, 0b1111)]
     [InlineData(0b0000, 3, 0b0111)]
-    [InlineData(0b0000, 2, 0b0110)]
-    [InlineData(0b0000, 1, 0b0100)]
+    [InlineData(0b0000, 2, 0b0011)]
+    [InlineData(0b0000, 1, 0b0001)]
     [InlineData(0b0000, 0, 0b0000)]
     [InlineData(0b0101, 3, 0b0111)]
-    [InlineData(0b1000, 2, 0b1110)]
+    [InlineData(0b1000, 2, 0b1011)]
+    [InlineData(0b0100, 1, 0b0101)]
     [InlineData(0b0111, 3, 0b0111)]
-    public void ThemeSwitchesForAllScreens_SetsEveryFansBitInTheFirmwaresOrder(int reported, int fans, int expected) {
+    public void ThemeSwitchesForAllScreens_SetsBitIForFanI(int reported, int fans, int expected) {
         Assert.Equal((byte)expected, WirelessProtocol.ThemeSwitchesForAllScreens((byte)reported, fans));
         Assert.Throws<ArgumentOutOfRangeException>(() => WirelessProtocol.ThemeSwitchesForAllScreens(0, 5));
         Assert.Throws<ArgumentOutOfRangeException>(() => WirelessProtocol.ThemeSwitchesForAllScreens(0, -1));
@@ -644,7 +647,7 @@ public sealed class WirelessProtocolTests {
         => Assert.Equal(expected, WirelessProtocol.PumpRpmFromDuty(duty, (byte)deviceType));
 
     // LWirelessController.getTemperatureDuty: a zero speed is 5% with no floor, anything else
-    // max(floor, duty); startWriteFanSpeed maps it with NumberHelper.Map(0-100 -> 0-255) and truncates.
+    // max(floor, duty); writeSoftwareFanSpeeds maps it with NumberHelper.Map(0-100 -> 0-255) and truncates.
     [Theory]
     [InlineData(0, 14, 12)]
     [InlineData(-3, 14, 12)]
@@ -674,7 +677,7 @@ public sealed class WirelessProtocolTests {
         => Assert.Equal((byte)expected, WirelessProtocol.CasePwm(duty));
 
     // LWirelessController.convertFanType (slot 0's family and size, any slot's BindLcd from
-    // RfDevice.InitAttr) and startWriteFanSpeed's floor per LWirelessFanType.
+    // RfDevice.InitAttr) and writeSoftwareFanSpeeds's floor per LWirelessFanType.
     [Theory]
     [InlineData(20, 0, 14)]  // SLV3Fan120LED
     [InlineData(24, 0, 14)]  // SLV3Fan120LCD
@@ -698,8 +701,12 @@ public sealed class WirelessProtocolTests {
     [InlineData(43, 0, 10)]  // SLINFFlexFan120LCD
     [InlineData(45, 0, 10)]  // SLINFFlexFan120LED
     [InlineData(50, 0, 10)]  // SLINFFlexFan140LED
-    [InlineData(51, 0, 11)]  // TLFlexFan120LED (InitAttr sizes every TL FLEX code as 120)
-    [InlineData(58, 0, 11)]  // TLFlexFanReverse120LED
+    [InlineData(51, 0, 11)]  // TLFlexFan120LED: a 120 mm TL FLEX group is never an LCD type
+    [InlineData(54, 51, 11)]
+    [InlineData(55, 0, 10)]  // 2.2.1 sizes 55-58 as 140 mm: TLFlexFan140LCD with an LCD fan
+    [InlineData(57, 56, 10)]
+    [InlineData(57, 0, 11)]  // TLFlexFan140LED
+    [InlineData(58, 53, 11)]
     [InlineData(59, 0, 14)]  // SLV4Fan120LED
     [InlineData(60, 0, 14)]  // SLV4FanReverse120LED
     [InlineData(61, 0, 10)]  // SL V4 140: convertFanType has no 140 branch, None
@@ -711,13 +718,29 @@ public sealed class WirelessProtocolTests {
     public void GroupDutyFloor_IsPickedFromTheFirstSlotLikeConvertFanType(int first, int second, int expected)
         => Assert.Equal(expected, WirelessProtocol.GroupDutyFloor(Group(first, second, 0, 0)));
 
-    // getTemperatureDuty: a curve speed of 0 is 1 for P28V2Fan120 and 5 for everything else.
+    // L-Connect 2.2.1's getTemperatureDuty: a curve speed of 0 is 1 for the LWirelessFanType
+    // values 13-19 and 24-30 (TL FLEX, SL-INF FLEX, P28 V2, SL FLEX 120 mm and CL FLEX 120 mm,
+    // which convertFanType never gives a CL FLEX group) and 5 for everything else.
     [Theory]
-    [InlineData(63, 1)]
-    [InlineData(20, 5)]
-    [InlineData(51, 5)]
+    [InlineData(63, 1)]  // P28V2Fan120
+    [InlineData(51, 1)]  // TLFlexFan120LED
+    [InlineData(56, 1)]  // TLFlexFan140LCD
+    [InlineData(58, 1)]  // TLFlexFan140LED
+    [InlineData(43, 1)]  // SLINFFlexFan120LCD
+    [InlineData(46, 1)]  // SLINFFlexFanReverse120LED
+    [InlineData(50, 1)]  // SLINFFlexFan140LED
+    [InlineData(59, 1)]  // SLV4Fan120LED
+    [InlineData(60, 1)]  // SLV4FanReverse120LED
+    [InlineData(61, 5)]  // SL V4 140: None
+    [InlineData(62, 5)]
+    [InlineData(126, 5)] // CL V2: None
+    [InlineData(127, 5)]
+    [InlineData(20, 5)]  // SLV3Fan120LED
+    [InlineData(28, 5)]  // TLV2Fan120LED
+    [InlineData(36, 5)]  // SLINFWFan120LED
+    [InlineData(41, 5)]  // CL
     [InlineData(0, 5)]
-    public void GroupIdleDuty_IsOneForP28V2AndFiveForTheRest(int first, int expected)
+    public void GroupIdleDuty_IsOneForTheFlexTypesAndFiveForTheRest(int first, int expected)
         => Assert.Equal(expected, WirelessProtocol.GroupIdleDuty(Group(first, 0, 0, 0)));
 
     [Fact]
@@ -725,11 +748,34 @@ public sealed class WirelessProtocolTests {
         => Assert.Equal(5, WirelessProtocol.GroupIdleDuty(
             Decode(new FakeWirelessRecord(GroupMac, MasterMac) { DeviceType = 10, FanTypes = B(63, 0, 0, 0) })));
 
-    // A P28 V2 group at 0 is sent 1%, which NumberHelper.Map truncates to PWM 2.
+    // RfDevice.InitAttr's BindLcd: the LCD variants of SL V3 and TL V2, and of the FLEX families.
+    [Theory]
+    [InlineData(23, true)]
+    [InlineData(27, true)]
+    [InlineData(32, true)]
+    [InlineData(35, true)]
+    [InlineData(43, true)]
+    [InlineData(48, true)]
+    [InlineData(51, true)]
+    [InlineData(56, true)]
+    [InlineData(22, false)]
+    [InlineData(28, false)]
+    [InlineData(36, false)]
+    [InlineData(45, false)]
+    [InlineData(53, false)]
+    [InlineData(57, false)]
+    [InlineData(63, false)]
+    [InlineData(0, false)]
+    public void IsLcdFan_IsTheFanTypesInitAttrGivesAScreen(int fanType, bool expected)
+        => Assert.Equal(expected, WirelessProtocol.IsLcdFan(fanType));
+
+    // A FLEX group at 0 is sent 1%, which NumberHelper.Map truncates to PWM 2; 10% is 25 and 11% is 28.
     [Theory]
     [InlineData(0, 1, 2)]
     [InlineData(0, 5, 12)]
     [InlineData(4, 1, 20)]
+    [InlineData(10, 1, 25)]
+    [InlineData(11, 1, 28)]
     public void FanPwm_TakesTheGroupsIdleDuty(int duty, int idle, int expected)
         => Assert.Equal((byte)expected, WirelessProtocol.FanPwm(duty, 8, idle));
 

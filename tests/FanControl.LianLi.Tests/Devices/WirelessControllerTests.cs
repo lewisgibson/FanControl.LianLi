@@ -784,7 +784,8 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Empty(SpeedPayloads());
     }
 
-    // getTemperatureDuty: 0 -> 5% with no floor; otherwise the group's floor from convertFanType.
+    // getTemperatureDuty: 0 -> 5% with no floor, or 1% for a FLEX type since 2.2.1; otherwise the
+    // group's floor from convertFanType.
     [Theory]
     [InlineData(20, 0, 12)]
     [InlineData(20, 5, 35)]
@@ -792,7 +793,12 @@ public sealed class WirelessControllerTests : IDisposable {
     [InlineData(27, 5, 25)]
     [InlineData(36, 100, 255)]
     [InlineData(51, 5, 28)]  // TL FLEX floors at 11
+    [InlineData(51, 0, 2)]   // and idles at 1%, in all four slots
+    [InlineData(55, 5, 25)]  // a TL FLEX 140 mm LCD group floors at 10
+    [InlineData(45, 0, 2)]   // SL-INF FLEX idles at 1%
     [InlineData(59, 5, 35)]  // SL FLEX 120 at 14
+    [InlineData(59, 0, 2)]   // and idles at 1%
+    [InlineData(61, 0, 12)]  // SL FLEX 140 still idles at 5%
     [InlineData(63, 0, 2)]   // P28 V2 idles at 1%
     [InlineData(63, 5, 20)]  // and floors at 8
     public void TheDuty_FollowsTheServicesIdleAndFloorRules(int fanType, int duty, int pwm) {
@@ -1475,7 +1481,7 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Assert.Empty(Payloads(0x27));
         Assert.Equal(2, Assert.Single(Payloads(0x29)).Payload[17]);
-        Assert.Contains("W4:a00000000001 switching its screens onto their wireless themes (switches 0x0 against 0x6)", _log.Messages);
+        Assert.Contains("W4:a00000000001 switching its screens onto their wireless themes (switches 0x0 against 0x3)", _log.Messages);
     }
 
     // A dongle that came back frees the device's sequence with everything else it resets, so the
@@ -1553,12 +1559,12 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Assert.NotEmpty(Payloads(0x14));
         Assert.Equal(
-            Expected(240, (0, B(0x12, 0x29)), (2, Mac(1)), (8, Master), (14, B(3, 8, 0, 1)), (20, B(0b0110))), // fans 0-1 are bits 2-1 (max(2, 3) - 1 - i)
+            Expected(240, (0, B(0x12, 0x29)), (2, Mac(1)), (8, Master), (14, B(3, 8, 0, 1)), (20, B(0b0011))), // fans 0-1 are bits 0-1 (2.2.1's isThemeSwitchOpen)
             Assert.Single(Payloads(0x29)).Payload);
-        Assert.Contains("W4:a00000000001 switching its screens onto their wireless themes (switches 0x0 against 0x6)", _log.Messages);
+        Assert.Contains("W4:a00000000001 switching its screens onto their wireless themes (switches 0x0 against 0x3)", _log.Messages);
 
         group.Sequence = 1;
-        group.RpmHighNibbles = B(0, 0x6, 0, 0); // the screens report their switches
+        group.RpmHighNibbles = B(0, 0x3, 0, 0); // the screens report their switches
         Tick(); // one more send, then the list read hears both
         Tick(); // acknowledged
         ClearWrites();
@@ -1566,7 +1572,7 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Assert.Empty(Payloads(0x29));
         Assert.Single(Payloads(0x15));
-        Assert.Contains("W4:a00000000001 screens all show their wireless themes again (switches 0x6); asked every device to save", _log.Messages);
+        Assert.Contains("W4:a00000000001 screens all show their wireless themes again (switches 0x3); asked every device to save", _log.Messages);
         Tick();
         Assert.Single(Payloads(0x15));
     }
@@ -1622,10 +1628,10 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.DoesNotContain(_log.Messages, m => m.Contains("wireless themes"));
     }
 
-    // The switch's fan bits are the firmware's, which reverses the service's order over at least
-    // three: a lone screen is bit 2, and the mask keeps whatever bits the group already reports.
+    // Fan i is bit i (L-Connect 2.2.1): a lone screen is bit 0, and the mask keeps whatever bits
+    // the group already reports.
     [Fact]
-    public void TheThemeSwitch_KeepsTheBitsReported_AndSetsTheGroupsOwnInTheFirmwaresOrder() {
+    public void TheThemeSwitch_KeepsTheBitsReported_AndSetsBitIForFanI() {
         _configuration.FanScreens[MacText(1)] = new WirelessFanScreenPresentation(B(1, 2, 3, 4), B(0, 0, 0, 0), 60, 1, false);
         _processState.MarkScreensColoured(MacText(1), 0);
         FakeWirelessRecord group = Group(1, fans: 1, fanType: 51);
@@ -1635,7 +1641,7 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Tick();
 
-        Assert.Equal(0b1100, Assert.Single(Payloads(0x29)).Payload[20]);
+        Assert.Equal(0b1001, Assert.Single(Payloads(0x29)).Payload[20]);
     }
 
     // A group heard again after being dropped has its screens switched onto their themes again,
@@ -1651,7 +1657,7 @@ public sealed class WirelessControllerTests : IDisposable {
         Build();
         Tick();
         group.Sequence = 1;
-        group.RpmHighNibbles = B(0, 0x6, 0, 0);
+        group.RpmHighNibbles = B(0, 0x3, 0, 0);
         Tick();
         Tick();
         Tick();
@@ -1705,7 +1711,7 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.True(_processState.AreScreensColoured(MacText(1)));
         byte[] theme = Assert.Single(Payloads(0x29)).Payload;
         Assert.Equal(2, theme[17]);
-        Assert.Equal(0b100, theme[20]);
+        Assert.Equal(0b001, theme[20]);
         Assert.Equal(0, topologyChanges);
     }
 
@@ -1721,7 +1727,7 @@ public sealed class WirelessControllerTests : IDisposable {
         _rig.Records.Add(group);
         Build();
         Tick(); // the first send
-        Assert.Equal(0b100, Assert.Single(Payloads(0x29)).Payload[20]);
+        Assert.Equal(0b001, Assert.Single(Payloads(0x29)).Payload[20]);
         group.FanCountByte = 0;
         Tick(); // the second send; the read hears no fan
         Tick(); // the third, by the device's own bookkeeping
@@ -1734,12 +1740,12 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Empty(Payloads(0x15));
 
         group.FanCountByte = 1;
-        group.RpmHighNibbles = B(0, 0x4, 0, 0); // back, and the screen reports its switch
+        group.RpmHighNibbles = B(0, 0x1, 0, 0); // back, and the screen reports its switch
         Tick(); // the read hears it
         Tick(); // confirmed against what the screen reports
 
         Assert.Equal(4, Payloads(0x29).Count);
-        Assert.Contains("W4:a00000000001 screens all show their wireless themes again (switches 0x4); asked every device to save", _log.Messages);
+        Assert.Contains("W4:a00000000001 screens all show their wireless themes again (switches 0x1); asked every device to save", _log.Messages);
         Assert.Single(Payloads(0x15));
     }
 
@@ -1993,7 +1999,7 @@ public sealed class WirelessControllerTests : IDisposable {
             // the slot: acknowledged and confirmed here, so the colours' turn comes as they are due.
             Assert.Single(Payloads(0x29));
             group.Sequence = 1;
-            group.RpmHighNibbles = B(0, 0x4, 0, 0);
+            group.RpmHighNibbles = B(0, 0x1, 0, 0);
         } else {
             Assert.Empty(Payloads(0x29));
         }
@@ -2036,7 +2042,7 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(B(6, 0, 0, 0), Payloads(0x14).Single().Payload[64..68]); // the later group's theme on the shared slot
         Assert.Equal(Mac(1), Assert.Single(Payloads(0x29)).Payload[2..8]); // the earlier group's switch, not held behind colours it is not owed
         earlier.Sequence = 1;
-        earlier.RpmHighNibbles = B(0, 0x4, 0, 0);
+        earlier.RpmHighNibbles = B(0, 0x1, 0, 0);
         Tick(); // the switch's second send; the read hears its acknowledgement and the screen on its theme
         Tick(); // the switch's round ends; the later group's colours are due
         Assert.Equal(Mac(2), Assert.Single(Payloads(0x28)).Payload[2..8]);
@@ -2046,7 +2052,7 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Assert.True(_processState.AreScreensColoured(MacText(2)));
         Assert.False(_processState.AreScreensColoured(MacText(1)));
-        Assert.Contains("W4:a00000000001 screens all show their wireless themes again (switches 0x4); asked every device to save", _log.Messages);
+        Assert.Contains("W4:a00000000001 screens all show their wireless themes again (switches 0x1); asked every device to save", _log.Messages);
         Assert.All(Payloads(0x14), p => Assert.Equal(6, p.Payload[64]));
         Assert.All(Payloads(0x28), p => Assert.Equal(2, p.Payload[7]));
 
@@ -2167,7 +2173,7 @@ public sealed class WirelessControllerTests : IDisposable {
         if (command == 0x27) {
             expected[20] = 1;
         } else if (command == 0x29) {
-            expected[20] = 6;
+            expected[20] = 3;
         } else if (command == 0x28) {
             byte[] colours = B(0x99, 0x2E, 0x63, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 1);
             Array.Copy(colours, 0, expected, 39, colours.Length);
@@ -2553,8 +2559,8 @@ public sealed class WirelessControllerTests : IDisposable {
 
     // ---------- L-Connect's locked device list (RFController.CheckLockAndInitData) ----------
 
-    private static WirelessLockedDevice Locked(FakeWirelessRecord record)
-        => new WirelessLockedDevice(FakeWirelessRecords.Decode(record), record.Receiver, record.Pwm);
+    private static WirelessLockedDevice Locked(FakeWirelessRecord record, bool isSync = false)
+        => new WirelessLockedDevice(FakeWirelessRecords.Decode(record), record.Receiver, record.Pwm, isSync);
 
     [Fact]
     public void ALockedList_IsDrivenInItsOrder_AndADevicePairedSinceIsLeftAlone() {
@@ -2584,8 +2590,80 @@ public sealed class WirelessControllerTests : IDisposable {
         _rig.Records.Add(Group(3, receiver: 3));
         Tick();
 
-        Assert.Single(_log.Messages, m => m == "W4: no device on L-Connect's locked list names this master any more; the list is no longer kept");
+        Assert.Single(_log.Messages, m => m == "W4: no device on L-Connect's locked list names this master or an ARGB sync box any more; the list is no longer kept");
         Assert.Contains(Enumerable.Range(0, Controller.ChannelCount), c => Controller.Describe(c).ControlId.Contains(MacText(3)));
+    }
+
+    // MasterDevice.Run (2.2.1) keeps the lock while a device names this master or the ARGB sync box
+    // that answered at L-Connect's start. The plugin takes the box's address from a device heard in
+    // sync mode, on slot 0xF0, which names the box as its master; once no device is in sync mode and
+    // none names this master, the list is let go.
+    [Fact]
+    public void ALockedListHeldByTheSyncBox_IsKept_UntilItsDevicesLeaveSyncMode() {
+        _configuration.LockedDevices["112233445566"] = new[] { Locked(Group(1, master: Other, receiver: 3), isSync: true), Locked(Group(2, master: Other, receiver: 4)) };
+        _rig.Records.Add(Group(1, master: Other, receiver: 0xF0));
+        _rig.Records.Add(Group(2, master: Other, receiver: 4));
+        Build();
+
+        for (int second = 0; second < 3; second++) {
+            Tick();
+        }
+
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("is no longer kept", StringComparison.Ordinal));
+
+        _rig.Records.Clear();
+        _rig.Records.Add(Group(1, master: Other, receiver: 3));
+        _rig.Records.Add(Group(2, master: Other, receiver: 4));
+        Tick();
+        Tick();
+
+        Assert.Single(_log.Messages, m => m == "W4: no device on L-Connect's locked list names this master or an ARGB sync box any more; the list is no longer kept");
+    }
+
+    // A device saved in sync mode that the receiver never reports shows no box is there: L-Connect,
+    // with no box answering at its start, has no box address, so such a device holds nothing. It is
+    // given the usual thirty list reads to be reported first, and a list whose other devices name
+    // another master is let go once it has not been.
+    [Fact]
+    public void ALockedListWhoseOnlySyncDeviceIsNeverHeard_IsLetGo_AfterThirtyListReads() {
+        _configuration.LockedDevices["112233445566"] = new[] { Locked(Group(1, master: Other, receiver: 3), isSync: true), Locked(Group(2, master: Other, receiver: 4)) };
+        _rig.Records.Add(Group(2, master: Other, receiver: 4));
+        Build();
+
+        // The build's list read is the first; the twenty-ninth second's is the thirtieth.
+        for (int second = 0; second < 28; second++) {
+            Tick();
+        }
+
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("is no longer kept", StringComparison.Ordinal));
+        Tick();
+        Assert.Equal(
+            new[] {
+                "W4:" + MacText(1) + " not heard for 30 list reads; reading no speed until it is",
+                "W4: no device on L-Connect's locked list names this master or an ARGB sync box any more; the list is no longer kept",
+            },
+            _log.Messages.Skip(_log.Messages.Count - 2));
+    }
+
+    // MasterDevice.Run keeps a list whose devices all name the box from its first second when the box
+    // answered at L-Connect's start. The plugin's master answers only after the controller is built,
+    // and the device in sync mode is reported a second later: the list is still kept.
+    [Fact]
+    public void ALockedListSavedByTheSyncBox_IsKept_WhenTheMasterAndItsDevicesAnswerLate() {
+        _configuration.LockedDevices["112233445566"] = new[] { Locked(Group(1, master: Other, receiver: 3), isSync: true), Locked(Group(2, master: Other, receiver: 4)) };
+        _rig.MasterAnswers = false;
+        Build();
+
+        _rig.MasterAnswers = true;
+        Tick();
+        _rig.Records.Add(Group(1, master: Other, receiver: 0xF0));
+        _rig.Records.Add(Group(2, master: Other, receiver: 4));
+        for (int second = 0; second < 120; second++) {
+            Tick();
+        }
+
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("is no longer kept", StringComparison.Ordinal));
+        Assert.Contains(_log.Messages, m => m.Contains("L-Connect's device list is locked; its 2 device(s)", StringComparison.Ordinal));
     }
 
     // ---------- the channel across FanControl's refreshes ----------
@@ -2628,7 +2706,7 @@ public sealed class WirelessControllerTests : IDisposable {
     public void ALockedDeviceNotHeardYet_IsSentNothing_UntilItIs() {
         // Saved with targets that differ from its speeds, so a driven device would be sent them.
         _configuration.LockedDevices["112233445566"] = new[] {
-            new WirelessLockedDevice(FakeWirelessRecords.Decode(Group(1, receiver: 2)), 2, B(200, 200, 200, 200)),
+            new WirelessLockedDevice(FakeWirelessRecords.Decode(Group(1, receiver: 2)), 2, B(200, 200, 200, 200), false),
         };
         _rig.Records.Add(Group(2, receiver: 3)); // the receiver hears something, but not device 1
         for (int second = 0; second < 5; second++) {
@@ -3462,7 +3540,7 @@ public sealed class WirelessControllerTests : IDisposable {
         var otherRig = new FakeWirelessRig();
         using WirelessController other = OtherController(otherRig);
         FakeWirelessRecord record = LookDevice(pump);
-        record.RpmHighNibbles = B(0, 0x4, 0, 0); // a group's one screen shows its theme: no switch to take the sequence after the colours
+        record.RpmHighNibbles = B(0, 0x1, 0, 0); // a group's one screen shows its theme: no switch to take the sequence after the colours
         _rig.Records.Add(record);
         Build();
         DriveLook(pump);
@@ -3864,7 +3942,8 @@ public sealed class WirelessControllerTests : IDisposable {
     // RFController.UpdateSensorDataByWiredLess: the clock's screen table carries an entry for every
     // bound LCD FLEX group on its receiver slot, one per fan from the saved settings, the fans
     // numbered in reverse of the service's (UpdateSensorSettingByWiredLess) except on a
-    // left-attached SL-INF FLEX group; a group with nothing saved gets 255 / 0 / 60; a group on a
+    // left-attached SL-INF FLEX group, at the saved brightness, 0 included (L-Connect 2.2.1); a
+    // group with nothing saved gets 255 / 0 / 60; a group on a
     // slot the table has no place for, a group without screens, and another master's are left out.
     [Fact]
     public void TheClock_CarriesEveryLcdFlexGroupsScreens_FromTheSavedSettings() {
@@ -3884,7 +3963,7 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(
             ClockPayload(
                 _clock.UtcNow,
-                (64, B(9, 10, 0, 0, 0x20, 0x20, 0, 0, 60)), // slot 1: fans 0-1 in order, brightness 0 -> 60, direction 1
+                (64, B(9, 10, 0, 0, 0x20, 0x20, 0, 0, 0)), // slot 1: fans 0-1 in order, brightness 0 as saved, direction 1
                 (64 + 24, B(7, 6, 5, 0, 0x43, 0x42, 0x41, 0, 80)), // slot 3: fan 2 first, direction 2 << 5 | source
                 (64 + 144, B(255, 255, 0, 0, 0, 0, 0, 0, 60))), // slot 13: the default entry
             Assert.Single(Payloads(0x14)).Payload);

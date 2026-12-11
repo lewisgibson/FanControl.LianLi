@@ -20,14 +20,21 @@ public sealed class WirelessFanScreenPresentationTests {
         Assert.True(new WirelessFanScreenPresentation(new byte[4], new byte[4], 60, 0, true).AdvanceMode);
     }
 
-    // applyWirelessLCDMode: FanBrightness = brightness > 0 ? brightness : 60.
+    // L-Connect 2.2.1's applyWirelessLCDMode: FanBrightness = TemplateParams.Brightness, 0 included
+    // (2.1.29 sent a 0 as 60).
     [Theory]
-    [InlineData(0, 60)]
-    [InlineData(1, 1)]
-    [InlineData(100, 100)]
-    [InlineData(255, 255)]
-    public void AZeroBrightness_IsSixty(int saved, int expected)
-        => Assert.Equal((byte)expected, new WirelessFanScreenPresentation(new byte[4], new byte[4], saved, 0, false).Brightness);
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(100)]
+    [InlineData(255)]
+    public void TheBrightness_IsSentAsGiven_ZeroIncluded(int saved)
+        => Assert.Equal((byte)saved, new WirelessFanScreenPresentation(new byte[4], new byte[4], saved, 0, false).Brightness);
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(256)]
+    public void ABrightnessThatIsNotAByte_IsRefused(int brightness)
+        => Assert.Throws<ArgumentOutOfRangeException>(() => new WirelessFanScreenPresentation(new byte[4], new byte[4], brightness, 0, false));
 
     // InitSensorDataByWiredLess's entry for a group with nothing saved: 255, 0, brightness 60, direction 0.
     [Fact]

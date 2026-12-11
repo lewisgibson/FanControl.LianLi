@@ -14,7 +14,7 @@ internal sealed class WirelessFanScreenPresentation {
     /// <summary>The theme byte L-Connect writes for a fan it has no saved theme for: no wireless theme.</summary>
     public const byte NoTheme = 255;
 
-    /// <summary>The brightness L-Connect writes for a fan with no saved brightness, and for a saved brightness of 0.</summary>
+    /// <summary>The brightness L-Connect writes for a group it has no saved settings for at all (<c>RFController.InitSensorDataByWiredLess</c>).</summary>
     public const byte DefaultBrightness = 60;
 
     // A group has at most four screens, one per slot.
@@ -26,9 +26,11 @@ internal sealed class WirelessFanScreenPresentation {
     /// Create a presentation: the theme and data source per fan (in the service's fan order, index
     /// 0-3), the brightness, the direction byte the screens are told to face, and whether the group
     /// is saved in advance mode (<c>LWirelessLCDConfig.IsAdvanceMode</c>: its screens play content
-    /// streamed from the PC, and L-Connect does not switch them onto their wireless themes). A
-    /// brightness of 0 is sent as 60, as <c>applyWirelessLCDMode</c> sends it. Each screen's theme
-    /// gets L-Connect's own colours for it, as a fan with no saved setting does.
+    /// streamed from the PC, and L-Connect does not switch them onto their wireless themes). The
+    /// brightness (0-255) is sent as it is given, 0 included, as L-Connect 2.2.1's
+    /// <c>applyWirelessLCDMode</c> sends the saved value; what an unconfigured 0 becomes is the
+    /// reader's business. Each screen's theme gets L-Connect's own colours for it, as a fan with no
+    /// saved setting does.
     /// </summary>
     public WirelessFanScreenPresentation(byte[] themes, byte[] dataSources, int brightness, byte direction, bool advanceMode)
         : this(themes, dataSources, brightness, direction, advanceMode, null) {
@@ -44,7 +46,11 @@ internal sealed class WirelessFanScreenPresentation {
         byte[] themes, byte[] dataSources, int brightness, byte direction, bool advanceMode, WirelessThemeColours[]? colours) {
         _themes = Copy(themes, nameof(themes));
         _dataSources = Copy(dataSources, nameof(dataSources));
-        Brightness = brightness > 0 ? unchecked((byte)brightness) : DefaultBrightness;
+        if (brightness < 0 || brightness > byte.MaxValue) {
+            throw new ArgumentOutOfRangeException(nameof(brightness), "A brightness is a byte.");
+        }
+
+        Brightness = (byte)brightness;
         Direction = direction;
         AdvanceMode = advanceMode;
         _colours = new WirelessThemeColours[WirelessProtocol.SlotsPerGroup];
@@ -64,7 +70,7 @@ internal sealed class WirelessFanScreenPresentation {
     public static WirelessFanScreenPresentation Default { get; } = new WirelessFanScreenPresentation(
         new[] { NoTheme, NoTheme, NoTheme, NoTheme }, new byte[WirelessProtocol.SlotsPerGroup], DefaultBrightness, 0, advanceMode: false);
 
-    /// <summary>The screen brightness, 1-255.</summary>
+    /// <summary>The screen brightness, 0-255.</summary>
     public byte Brightness { get; }
 
     /// <summary>

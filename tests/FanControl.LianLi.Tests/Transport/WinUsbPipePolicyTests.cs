@@ -6,7 +6,7 @@ namespace FanControl.LianLi.Tests.Transport;
 /// <summary>
 /// The pipe timings L-Connect gives each WinUSB device: the dongles' (WinUsb.RfSend and ReadAll),
 /// the pump MCU's (lcd207's WinUsbHS2.SendAndReadLed and WinUsb.Read) and a FLEX receiver's
-/// (WinUsbLed.SendAndRead and Led_Read), and which device gets which.
+/// (WinUsbLed.SendAndRead, and GetLedStatus's 300 ms read), and which device gets which.
 /// </summary>
 public class WinUsbPipePolicyTests {
     [Fact]
@@ -27,12 +27,14 @@ public class WinUsbPipePolicyTests {
         Assert.False(policy.ReadsWholeReply);
     }
 
+    // L-Connect 2.2.1 waits 300 ms for a receiver's status reply (GetLedStatus) and 100 ms for any
+    // other; the pipe has one timeout, so every reply gets the status read's 300 ms.
     [Fact]
-    public void AFlexReceiver_Gets2000msWrites_100msForItsOnePacket_AndNoDrain() {
+    public void AFlexReceiver_Gets2000msWrites_300msForItsOnePacket_AndNoDrain() {
         WinUsbPipePolicy policy = WinUsbPipePolicy.FlexReceiver;
 
         Assert.Equal(2000u, policy.WriteTimeoutMilliseconds);
-        Assert.Equal(100u, policy.ReadTimeoutMilliseconds);
+        Assert.Equal(300u, policy.ReadTimeoutMilliseconds);
         Assert.False(policy.ReadsWholeReply);
     }
 

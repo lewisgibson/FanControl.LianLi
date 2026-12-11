@@ -78,6 +78,27 @@ internal static class LConnectFile {
     }
 
     /// <summary>
+    /// The text of one of the plain documents L-Connect 2.2.1 saves with a <c>.bak</c> mirror (a
+    /// wireless effect, the locked device list), read as <see cref="ReadPlainText"/> reads it and
+    /// refused with <see cref="InvalidDataException"/> when <c>ConfigFile.LoadText</c> would call
+    /// it damaged and read the mirror instead: empty, only whitespace, or holding a NUL byte, which
+    /// a file of zeros does.
+    /// </summary>
+    public static string ReadMirroredText(string path) => CheckMirroredText(path, ReadPlainText(path));
+
+    /// <summary>
+    /// <paramref name="text"/>, read from <paramref name="path"/>, refused as <see cref="ReadMirroredText"/> refuses it.
+    /// </summary>
+    public static string CheckMirroredText(string path, string text) {
+        if (text.IndexOf('\0') >= 0 || text.Trim().Length == 0) {
+            throw new InvalidDataException(string.Format(
+                CultureInfo.InvariantCulture, "L-Connect file {0} is empty, blank or holds NUL bytes.", Path.GetFileName(path)));
+        }
+
+        return text;
+    }
+
+    /// <summary>
     /// The lowercase hex MD5 of a string, which is how L-Connect names the directories and files
     /// under its <c>device</c> folder and its start/stop profiles. This reproduces L-Connect's own
     /// naming scheme, not a security context, so MD5 is the required algorithm.

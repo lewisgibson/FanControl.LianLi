@@ -207,9 +207,9 @@ public class WindowsDeviceEnumeratorTests {
         using IDeviceTransport transport = Enumerator().Open(new LocatedDevice(0x43A8, 0x0105, ReceiverPath, null));
 
         Assert.IsType<WinUsbTransport>(Assert.IsType<ClaimedTransport>(transport).Inner);
-        // Under a receiver's pipe policy (WinUsbLed.SendAndRead's 2000 ms write, Led_Read's 100 ms).
+        // Under a receiver's pipe policy (WinUsbLed.SendAndRead's 2000 ms write, GetLedStatus's 300 ms read).
         Assert.Contains("SetPipeTransferTimeout interface0 0x01 2000", _winUsb.Calls);
-        Assert.Contains("SetPipeTransferTimeout interface0 0x81 100", _winUsb.Calls);
+        Assert.Contains("SetPipeTransferTimeout interface0 0x81 300", _winUsb.Calls);
         Assert.Equal("OpenDevice " + ReceiverPath, _winUsb.Calls[0]);
         Assert.Empty(_hid.Calls);
     }

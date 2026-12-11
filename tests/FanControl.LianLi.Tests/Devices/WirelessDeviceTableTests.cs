@@ -144,9 +144,9 @@ public sealed class WirelessDeviceTableTests {
     [Fact]
     public void Apply_TakesARefusedDevice_OnceABoundDeviceIsDroppedAndThereIsRoom() {
         var (table, log) = NewTable();
-        FakeWirelessRecord v150 = Rec(1, type: 66, receiver: 1);
+        FakeWirelessRecord quiet = Rec(1, receiver: 1);
         FakeWirelessRecord[] others = Enumerable.Range(2, 11).Select(i => Rec(i, receiver: (byte)i)).ToArray();
-        Read(table, others.Prepend(v150).ToArray());
+        Read(table, others.Prepend(quiet).ToArray());
         Assert.True(table.Devices[11].IsRefused);
 
         for (int read = 0; read <= WirelessDevice.MaximumMissedReads; read++) {
@@ -160,8 +160,8 @@ public sealed class WirelessDeviceTableTests {
         Assert.Contains(log.Messages, m => m.Contains("W3:a0000000000c bound to this master (refused earlier, now there is room)"));
     }
 
-    // RefreshList: live-- for every device but a Lancool 217 (RecType[0] != LC217), before the
-    // read; FindDev resets it; every device at zero is removed.
+    // RefreshList: live-- for every device but a Lancool 217, a V150 and a device in sync mode,
+    // before the read; FindDev resets it; every device at zero is removed.
     [Fact]
     public void Apply_DropsAnUnboundDeviceAfterThirtyReadsUnheard() {
         var (table, _) = NewTable();
@@ -223,17 +223,24 @@ public sealed class WirelessDeviceTableTests {
         Assert.Single(log.Messages, m => m.EndsWith(" heard again", StringComparison.Ordinal));
     }
 
+    // L-Connect 2.2.1's RefreshList exempts a V150 from the countdown as it exempts a Lancool 217
+    // (2.1.29 counted it down), and a device last heard on receiver slot 0xF0, which a sync box
+    // holds (IsSync); both keep their place and so the bind index of every device after them. A
+    // device heard on 0xF0 and then on an ordinary slot counts down again.
     [Fact]
-    public void Apply_DropsEvenABoundV150AfterThirtyReadsUnheard() {
+    public void Apply_NeverDropsAV150_OrADeviceInSyncMode_ButStillMarksThemLost() {
         var (table, log) = NewTable();
-        Read(table, Rec(1, type: 66), Rec(9));
+        Read(table, Rec(1, type: 66), Rec(2, Other, receiver: 0xF0), Rec(3, Other, receiver: 0xF0), Rec(4), Rec(9));
+        Read(table, Rec(3, Other, receiver: 2), Rec(9));
 
-        for (int read = 0; read < 30; read++) {
+        for (int read = 0; read < 40; read++) {
             Read(table, Rec(9));
         }
 
-        Assert.Equal("a00000000009", Assert.Single(table.Devices).MacText);
-        Assert.Contains(log.Messages, m => m.StartsWith("W3:a00000000001 not heard for 30 list reads; dropped", StringComparison.Ordinal));
+        Assert.Equal(new[] { "a00000000001", "a00000000002", "a00000000009" }, table.Devices.Select(d => d.MacText));
+        Assert.True(table.Devices[0].IsLost);
+        Assert.Contains(log.Messages, m => m.StartsWith("W3:a00000000004 not heard for 30 list reads; dropped", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Messages, m => m.StartsWith("W3:a00000000001 not heard for 30 list reads; dropped", StringComparison.Ordinal));
     }
 
     // RefreshList's RemoveAll: every expired device goes in the same read.
@@ -477,8 +484,8 @@ public sealed class WirelessDeviceTableTests {
 
     // ---------- L-Connect's locked device list (lock_list) ----------
 
-    private static WirelessLockedDevice Locked(FakeWirelessRecord record, byte targetReceiver = 1, byte pwm = 80)
-        => new WirelessLockedDevice(FakeWirelessRecords.Decode(record), targetReceiver, new[] { pwm, pwm, pwm, pwm });
+    private static WirelessLockedDevice Locked(FakeWirelessRecord record, byte targetReceiver = 1, byte pwm = 80, bool isSync = false)
+        => new WirelessLockedDevice(FakeWirelessRecords.Decode(record), targetReceiver, new[] { pwm, pwm, pwm, pwm }, isSync);
 
     // CheckLockAndInitData: rfList becomes the saved list, in its order, every device bound.
     [Fact]
@@ -503,9 +510,9 @@ public sealed class WirelessDeviceTableTests {
         var (table, log) = NewTable();
         FakeWirelessRecord group = Rec(1);
         group.FanTypes = new byte[] { 36, 36, 0, 0 };
-        // 3 shares 1's receiver slot, and the V150 (5) counts down unheard: unlocked, the one would
-        // be resolved as a conflict and the other dropped.
-        table.Lock(new[] { Locked(group), Locked(Rec(3)), Locked(Rec(5, type: 66)) });
+        // 3 shares 1's receiver slot, and the fan group 5 counts down unheard: unlocked, the one
+        // would be resolved as a conflict and the other dropped.
+        table.Lock(new[] { Locked(group), Locked(Rec(3)), Locked(Rec(5, receiver: 2)) });
 
         FakeWirelessRecord heard = Rec(1, type: 3);
         heard.FanTypes = new byte[] { 20, 20, 20, 0 };
@@ -523,6 +530,34 @@ public sealed class WirelessDeviceTableTests {
         Assert.False(table.IsLocked);
         Assert.Equal(3, table.Devices[0].Record.DeviceType);
         Assert.Contains(table.Devices, d => d.MacText == "a00000000009");
+    }
+
+    // A device saved in sync mode keeps its saved IsSync, not one worked out from its slot, which
+    // ApplyWiredlessRxType may have moved off 0xF0 before the save: it never counts down while unheard,
+    // as RefreshList exempts it. Once heard, its IsSync is the record's again (rx_type's setter), so
+    // heard on an ordinary slot it counts down. A device on 0xF0 saved without IsSync counts down.
+    [Fact]
+    public void ALockedDeviceSavedInSyncMode_KeepsItsSavedIsSync_UntilItIsHeard() {
+        var (table, _) = NewTable();
+        table.Lock(new[] {
+            Locked(Rec(1, Other, receiver: 3), isSync: true),
+            Locked(Rec(2, Other, receiver: 0xF0)),
+            Locked(Rec(3, Other, receiver: 4), isSync: true),
+        });
+
+        for (int read = 0; read < 5; read++) {
+            Read(table, Rec(3, Other, receiver: 4));
+        }
+
+        Assert.True(table.Devices[0].IsSync);
+        Assert.Equal(WirelessDevice.MaximumMissedReads, table.Devices[0].Live);
+        Assert.False(table.Devices[1].IsSync);
+        Assert.Equal(WirelessDevice.MaximumMissedReads - 5, table.Devices[1].Live);
+        Assert.False(table.Devices[2].IsSync); // heard on slot 4: no longer in sync mode
+
+        table.Apply(null, Master, 5000);
+        Assert.Equal(WirelessDevice.MaximumMissedReads, table.Devices[0].Live);
+        Assert.Equal(WirelessDevice.MaximumMissedReads - 1, table.Devices[2].Live);
     }
 
     // A water block's and a case's slots carry live readings, so they are read even while locked.

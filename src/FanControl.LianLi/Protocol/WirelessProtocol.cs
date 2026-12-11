@@ -94,6 +94,13 @@ internal static class WirelessProtocol {
     public const int BroadcastReceiverType = 0xFF;
 
     /// <summary>
+    /// The receiver slot a device reports while an ARGB sync box (<c>0x1A86:0xE306</c>) holds it in
+    /// sync mode (<c>RfDevice.rx_type</c>'s setter: <c>IsSync = value == 240</c>, L-Connect 2.2.1).
+    /// Such a device names the box as its master.
+    /// </summary>
+    public const int SyncReceiverType = 0xF0;
+
+    /// <summary>
     /// The slot a water block reports its pump in: its RPM in the fourth RPM slot and the coolant
     /// temperature in the fourth type byte (<c>RFController.GetAioTemp</c> reads <c>fans_type[3]</c>),
     /// which leaves the first three slots for fans.
@@ -155,9 +162,11 @@ internal static class WirelessProtocol {
     // The last byte of a valid list record.
     private const byte RecordMarker = 0x1C;
 
-    // A group reporting ten or more fans is flagged as having its SL-Infinity end-cap on the right;
-    // the count is the value less ten.
-    private const int RightAttachOffset = 10;
+    /// <summary>
+    /// A group reporting ten or more fans is flagged as having its SL-Infinity end-cap on the right
+    /// (<c>isINFRightAttach</c>); the count is the value less ten.
+    /// </summary>
+    public const int RightAttachOffset = 10;
 
     // What RefreshList reads a device reporting no PWM while spinning as.
     private const byte UnreportedPwm = 100;
@@ -178,18 +187,20 @@ internal static class WirelessProtocol {
     private const byte P28V2FanType = 63;
 
     // The duty L-Connect's service sends when a curve asks for nothing: getTemperatureDuty and
-    // calculateDuty both return 5 for a zero speed, below every floor; a P28 V2 group alone idles
-    // at 1 (getTemperatureDuty's P28V2Fan120 case), which maps to PWM 2.
+    // calculateDuty both return 5 for a zero speed, below every floor; since 2.2.1 a TL FLEX,
+    // SL-INF FLEX, SL FLEX 120 mm or P28 V2 group idles at 1, which maps to PWM 2 and is how
+    // L-Connect asks those fans to stop (the SL FLEX 140 mm and CL FLEX codes reach no fan type in
+    // convertFanType, so they stay at 5).
     private const int IdleDuty = 5;
-    private const int P28V2IdleDuty = 1;
+    private const int FlexIdleDuty = 1;
 
     // LWirelessController.startWriteCaseSpeed floors every curve of a case device (the Lancool 217's
     // two and the V150's two) at 11.
     private const int CaseDutyFloor = 11;
 
-    // LWirelessController.startWriteFanSpeed's floors by LWirelessFanType: SL V3 and SL V4 120 mm
-    // 14; TL V2 LED, SL-Infinity and TL FLEX 11; P28 V2 8; TL V2 LCD, SL-INF FLEX, CL, CL FLEX and
-    // everything else 10.
+    // LWirelessController.writeSoftwareFanSpeeds's floors by LWirelessFanType: SL V3 and SL V4 120 mm
+    // 14; TL V2 LED, SL-Infinity and TL FLEX 11, except a TL FLEX 140 mm group with an LCD fan, 10;
+    // P28 V2 8; TL V2 LCD, SL-INF FLEX, CL, CL FLEX and everything else 10.
     private const int SlV3DutyFloor = 14;
     private const int LedDutyFloor = 11;
     private const int DefaultDutyFloor = 10;
@@ -776,7 +787,7 @@ internal static class WirelessProtocol {
     /// (<c>MasterDevice.SyncControlInfo</c>'s <c>isPlayWirelessTheme</c> branch, queued by
     /// <c>RFController.PlayWiredlessThemeSwitch</c>): laid out as
     /// <see cref="EncodeWirelessThemePayload"/>, with the switch mask the group should hold at byte
-    /// 20 (<c>WiredlessThemeSwitchTarget</c>), one bit per screen in the firmware's order (see
+    /// 20 (<c>WiredlessThemeSwitchTarget</c>), one bit per screen (see
     /// <see cref="WirelessDeviceRecord.ThemeSwitches"/>).
     /// </summary>
     public static byte[] EncodeThemeSwitchPayload(
@@ -829,22 +840,18 @@ internal static class WirelessProtocol {
     /// The switch mask an LCD FLEX group holds once every one of its <paramref name="fanCount"/>
     /// screens shows its wireless theme, on top of the bits it reports now
     /// (<paramref name="reported"/>): <c>FlexLCDSdkHelper.TryRestoreWirelessThemeSwitches</c> asks
-    /// for the bit of every fan whose bit is clear, the service's fan <c>i</c> being the firmware's
-    /// <c>max(count, 3) - 1 - i</c> (<c>ToThemeSwitchPlayIndex</c>), and
-    /// <c>RFController.PlayWiredlessThemeSwitch</c> ors each into the target over what is reported.
+    /// for every fan whose bit is clear, the service's fan <c>i</c> being bit <c>i</c>
+    /// (<c>isThemeSwitchOpen</c>; <c>ToThemeSwitchPlayIndex</c> and
+    /// <c>RFController.PlayWiredlessThemeSwitch</c> each reverse the index and so cancel out), and
+    /// <c>PlayWiredlessThemeSwitch</c> ors each into the target over what is reported. So a group of
+    /// <c>count</c> fans uses bits 0 to <c>count - 1</c>.
     /// </summary>
     public static byte ThemeSwitchesForAllScreens(byte reported, int fanCount) {
         if (fanCount < 0 || fanCount > SlotsPerGroup) {
             throw new ArgumentOutOfRangeException(nameof(fanCount), "A group has 0-" + SlotsPerGroup + " fans.");
         }
 
-        int highest = Math.Max(fanCount, 3) - 1;
-        int target = reported;
-        for (int fan = 0; fan < fanCount; fan++) {
-            target |= 1 << (highest - fan);
-        }
-
-        return (byte)target;
+        return (byte)(reported | ((1 << fanCount) - 1));
     }
 
     /// <summary>
@@ -924,13 +931,14 @@ internal static class WirelessProtocol {
 
     /// <summary>
     /// The lowest duty percent L-Connect's service sends a device's fans, picked per device the way
-    /// <c>LWirelessController.convertFanType</c> and <c>startWriteFanSpeed</c> pick it: a fan group by
-    /// its first slot's family and size - SL V3 14, SL V4 120 mm 14 (its 140 mm codes fall through
-    /// to <c>None</c>, 10), SL-Infinity 11, TL FLEX 11, TL V2 11 or 10 if any slot is an LCD fan
-    /// (<c>RfDevice.InitAttr</c>'s <c>BindLcd</c>), P28 V2 8 - and 10 for everything else: SL-INF
-    /// FLEX, CL, CL FLEX (whose codes leave <c>DevSize</c> at 0, so <c>convertFanType</c> gives
-    /// <c>None</c>), RL120 and unrecognised fans, a water block (whose fans the service always
-    /// configures as <c>CLFan120LED</c>), a case device's fans and any unrecognised device.
+    /// <c>LWirelessController.convertFanType</c> and <c>writeSoftwareFanSpeeds</c> pick it: a fan
+    /// group by its first slot's family and size - SL V3 14, SL V4 120 mm 14 (its 140 mm codes fall
+    /// through to <c>None</c>, 10), SL-Infinity 11, TL FLEX 11 or 10 for a 140 mm group (codes 55-58)
+    /// with any LCD fan, TL V2 11 or 10 if any slot is an LCD fan (<c>RfDevice.InitAttr</c>'s
+    /// <c>BindLcd</c>), P28 V2 8 - and 10 for everything else: SL-INF FLEX, CL, CL FLEX (whose codes
+    /// leave <c>DevSize</c> at 0, so <c>convertFanType</c> gives <c>None</c>), RL120 and
+    /// unrecognised fans, a water block (whose fans the service always configures as
+    /// <c>CLFan120LED</c>), a case device's fans and any unrecognised device.
     /// </summary>
     public static int GroupDutyFloor(WirelessDeviceRecord record) {
         if (record is null) {
@@ -945,12 +953,13 @@ internal static class WirelessProtocol {
             case WirelessFanFamily.SlV3:
                 return SlV3DutyFloor;
             case WirelessFanFamily.SlV4:
-                // InitAttr: 59 and 60 are 120 mm, 61 and 62 are 140 mm.
-                return record.FanTypes[0] <= 60 ? SlV3DutyFloor : DefaultDutyFloor;
+                return IsSlV4Small(record.FanTypes[0]) ? SlV3DutyFloor : DefaultDutyFloor;
             case WirelessFanFamily.TlV2:
                 return AnyLcdFan(record.FanTypes) ? DefaultDutyFloor : LedDutyFloor;
-            case WirelessFanFamily.SlInfinity:
             case WirelessFanFamily.TlFlex:
+                // TLFlexFan140LCD, the one TL FLEX type in the 10% group, since 2.2.1 sizes 55-58 as 140 mm.
+                return IsTlFlexLarge(record.FanTypes[0]) && AnyLcdFan(record.FanTypes) ? DefaultDutyFloor : LedDutyFloor;
+            case WirelessFanFamily.SlInfinity:
                 return LedDutyFloor;
             case WirelessFanFamily.P28V2:
                 return P28V2DutyFloor;
@@ -960,18 +969,32 @@ internal static class WirelessProtocol {
     }
 
     /// <summary>
-    /// The duty percent L-Connect's service sends a device's fans when a curve asks for no speed:
-    /// 1 for a P28 V2 group and 5 for everything else (<c>getTemperatureDuty</c>, keyed on the first
-    /// slot's family through <c>convertFanType</c>).
+    /// The duty percent L-Connect's service sends a device's fans when a curve asks for no speed
+    /// (<c>getTemperatureDuty</c>, keyed on the first slot through <c>convertFanType</c>): 1 for a
+    /// TL FLEX, SL-INF FLEX, SL FLEX 120 mm or P28 V2 group, the fan types 2.2.1 lets stop, and 5
+    /// for everything else, the SL FLEX 140 mm and CL FLEX groups included (<c>convertFanType</c>
+    /// gives them <c>None</c>).
     /// </summary>
     public static int GroupIdleDuty(WirelessDeviceRecord record) {
         if (record is null) {
             throw new ArgumentNullException(nameof(record));
         }
 
-        return record.Kind == WirelessDeviceKind.FanGroup && FamilyOf(record.FanTypes[0]) == WirelessFanFamily.P28V2
-            ? P28V2IdleDuty
-            : IdleDuty;
+        if (record.Kind != WirelessDeviceKind.FanGroup) {
+            return IdleDuty;
+        }
+
+        byte first = record.FanTypes[0];
+        switch (FamilyOf(first)) {
+            case WirelessFanFamily.TlFlex:
+            case WirelessFanFamily.SlInfinityFlex:
+            case WirelessFanFamily.P28V2:
+                return FlexIdleDuty;
+            case WirelessFanFamily.SlV4:
+                return IsSlV4Small(first) ? FlexIdleDuty : IdleDuty;
+            default:
+                return IdleDuty;
+        }
     }
 
     /// <summary>
@@ -991,6 +1014,14 @@ internal static class WirelessProtocol {
         WirelessFanFamily family = FamilyOf(record.FanTypes[0]);
         return family == WirelessFanFamily.Cl || family == WirelessFanFamily.ClV2;
     }
+
+    /// <summary>
+    /// Whether a slot's fan type code is a fan with a screen, as <c>RfDevice.InitAttr</c> sets
+    /// <c>BindLcd</c> for it: the LCD variants of SL V3 and TL V2 (23-27, 32-35) and of the FLEX
+    /// families (43, 44, 47, 48, 51, 52, 55, 56).
+    /// </summary>
+    public static bool IsLcdFan(int fanType)
+        => (fanType >= 23 && fanType <= 27) || (fanType >= 32 && fanType <= 35) || IsFlexLcdFan(fanType);
 
     /// <summary>
     /// Whether the device is an LCD FLEX group whose screens read the clock broadcast's screen
@@ -1053,16 +1084,15 @@ internal static class WirelessProtocol {
     public static byte CasePwm(int dutyPercent) => FanPwm(dutyPercent, CaseDutyFloor);
 
     // NumberHelper.Map(duty, 0, 100, 0, 255), constrained to 0-255 and truncated to an integer, as
-    // startWriteFanSpeed and LWirelessDevice.SetCaseSpeed both write it.
+    // writeSoftwareFanSpeeds and LWirelessDevice.SetCaseSpeed both write it.
     private static byte PwmFromPercent(int dutyPercent) {
         double mapped = 0.0 + ((255.0 - 0.0) * ((dutyPercent - 0.0) / (100.0 - 0.0)));
         return (byte)(int)Math.Max(0.0, Math.Min(255.0, mapped));
     }
 
-    // RfDevice.InitAttr's BindLcd: the LCD variants of SL V3 and TL V2, and of the FLEX families.
     private static bool AnyLcdFan(byte[] fanTypes) {
         foreach (byte fanType in fanTypes) {
-            if ((fanType >= 23 && fanType <= 27) || (fanType >= 32 && fanType <= 35) || IsFlexLcdFan(fanType)) {
+            if (IsLcdFan(fanType)) {
                 return true;
             }
         }
@@ -1070,9 +1100,15 @@ internal static class WirelessProtocol {
         return false;
     }
 
+    // InitAttr sizes the SL V4 codes 59 and 60 as 120 mm and 61 and 62 as 140 mm.
+    private static bool IsSlV4Small(byte fanType) => fanType <= 60;
+
+    // InitAttr sizes the TL FLEX codes 51-54 as 120 mm and, since 2.2.1, 55-58 as 140 mm.
+    private static bool IsTlFlexLarge(byte fanType) => fanType >= 55;
+
     // InitAttr sets BindLcd for the SL-INF FLEX codes 43, 44, 47 and 48 and the TL FLEX codes 51,
     // 52, 55 and 56.
-    private static bool IsFlexLcdFan(byte fanType)
+    private static bool IsFlexLcdFan(int fanType)
         => fanType == 43 || fanType == 44 || fanType == 47 || fanType == 48
             || fanType == 51 || fanType == 52 || fanType == 55 || fanType == 56;
 }

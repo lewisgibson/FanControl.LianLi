@@ -115,10 +115,9 @@ internal sealed class WirelessDeviceRecord {
     /// <summary>
     /// L-Connect's <c>WiredlessThemeSwitch</c>: the high nibble of slot 1's RPM high byte on every
     /// device but a P28 V2 group, one bit per screen of an LCD FLEX group saying whether it shows
-    /// its wireless theme (set) or PC-streamed content (clear). The bits are in the firmware's fan
-    /// order, the reverse of the service's: the service's fan <c>i</c> is bit
-    /// <c>max(count, 3) - 1 - i</c> (<c>FlexLCDSdkHelper.ToThemeSwitchPlayIndex</c>). 0 on a P28 V2,
-    /// whose nibble carries its gear and sync line instead.
+    /// its wireless theme (set) or PC-streamed content (clear). The service's fan <c>i</c> is bit
+    /// <c>i</c> (<c>FlexLCDSdkHelper.isThemeSwitchOpen</c>, as L-Connect 2.2.1 reads it). 0 on a P28
+    /// V2, whose nibble carries its gear and sync line instead.
     /// </summary>
     public byte ThemeSwitches { get; }
 

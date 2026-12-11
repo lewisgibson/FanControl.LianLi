@@ -71,9 +71,10 @@ public sealed class WirelessDeviceTests {
     public void WirelessLockedDevice_RejectsMissingOrMisshapenParts() {
         WirelessDeviceRecord record = Record(1, 0, 0, 0, 0);
 
-        Assert.Throws<ArgumentNullException>(() => new WirelessLockedDevice(null!, 1, new byte[4]));
-        Assert.Throws<ArgumentNullException>(() => new WirelessLockedDevice(record, 1, null!));
-        Assert.Throws<ArgumentException>(() => new WirelessLockedDevice(record, 1, new byte[3]));
+        Assert.Throws<ArgumentNullException>(() => new WirelessLockedDevice(null!, 1, new byte[4], false));
+        Assert.Throws<ArgumentNullException>(() => new WirelessLockedDevice(record, 1, null!, false));
+        Assert.Throws<ArgumentException>(() => new WirelessLockedDevice(record, 1, new byte[3], false));
+        Assert.True(new WirelessLockedDevice(record, 1, new byte[4], true).IsSync);
     }
 
     // RFController raises targe_cmd_seq for every command it queues, one sequence per device, and

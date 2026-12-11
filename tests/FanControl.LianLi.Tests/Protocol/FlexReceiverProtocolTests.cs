@@ -8,8 +8,8 @@ namespace FanControl.LianLi.Tests.Protocol;
 
 /// <summary>
 /// Byte-level tests for the FLEX and P28 V2 USB receivers: the status request and its record
-/// decode (the wireless record one byte in, flag nibbles masked, the command echo required), each
-/// family's duty rule and rounding, the speed packet with its motherboard-sync scrub, and the
+/// decode (the wireless record one byte in, flag nibbles masked, a short reply or a zero address
+/// refused, the echo told apart), each family's duty rule as of L-Connect 2.2.1 and its rounding, the speed packet with its motherboard-sync scrub, and the
 /// reply check.
 /// </summary>
 public sealed class FlexReceiverProtocolTests {
@@ -64,55 +64,65 @@ public sealed class FlexReceiverProtocolTests {
     public void FamilyOf_RejectsAnyOtherProductId(int product)
         => Assert.Throws<ArgumentException>(() => FlexReceiverProtocol.FamilyOf(product));
 
+    // TLFLEXController 0 -> 5, floor 11; TLFLEXLCDController 0 -> 1, floor 10 (2.1.29: 5 and 11);
+    // SLINFFlexLCDController 0 -> 1 for a screen fan's slot and 5 for any other, floor 10;
+    // P28V2Controller 0 -> 1, floor 8.
     [Theory]
-    [InlineData("TlFlex", "UNI FAN TL FLEX", 11, 5)]
-    [InlineData("TlFlexLcd", "UNI FAN TL FLEX LCD", 11, 5)]
-    [InlineData("SlInfinityFlexLcd", "UNI FAN SL-INF FLEX LCD", 10, 5)]
-    [InlineData("P28V2", "UNI FAN P28 V2", 8, 1)]
-    public void EachFamily_HasItsNameFloorAndIdleDuty(string familyName, string name, int floor, int idle) {
+    [InlineData("TlFlex", "UNI FAN TL FLEX", 11, 5, 5)]
+    [InlineData("TlFlexLcd", "UNI FAN TL FLEX LCD", 10, 1, 1)]
+    [InlineData("SlInfinityFlexLcd", "UNI FAN SL-INF FLEX LCD", 10, 1, 5)]
+    [InlineData("P28V2", "UNI FAN P28 V2", 8, 1, 1)]
+    public void EachFamily_HasItsNameFloorAndIdleDuty(string familyName, string name, int floor, int lcdIdle, int plainIdle) {
         var family = Enum.Parse<FlexReceiverFamily>(familyName);
 
         Assert.Equal(name, FlexReceiverProtocol.ProductName(family));
         Assert.Equal(floor, FlexReceiverProtocol.DutyFloor(family));
-        Assert.Equal(idle, FlexReceiverProtocol.IdleDuty(family));
+        Assert.Equal(lcdIdle, FlexReceiverProtocol.IdleDuty(family, lcdFan: true));
+        Assert.Equal(plainIdle, FlexReceiverProtocol.IdleDuty(family, lcdFan: false));
     }
 
     // The service's rule per family, then Math.Round(q / 100.0 * 255.0) with halves to even, as
-    // checked in IEEE double: 10% is 26, 30% is 76, 50% is 128, 70% is 178, 90% is 230.
+    // checked in IEEE double: 1% is 3, 5% is 13, 10% is 26, 30% is 76, 50% is 128, 70% is 178,
+    // 90% is 230.
     [Theory]
-    [InlineData("TlFlex", 0, 13)]    // 0 is sent as 5%
-    [InlineData("TlFlex", -5, 13)]
-    [InlineData("TlFlex", 1, 28)]    // floored at 11%
-    [InlineData("TlFlex", 11, 28)]
-    [InlineData("TlFlex", 12, 31)]
-    [InlineData("TlFlex", 20, 51)]
-    [InlineData("TlFlex", 30, 76)]
-    [InlineData("TlFlex", 50, 128)]
-    [InlineData("TlFlex", 70, 178)]
-    [InlineData("TlFlex", 90, 230)]
-    [InlineData("TlFlex", 100, 255)]
-    [InlineData("TlFlex", 150, 255)] // capped, as the app caps before the service
-    [InlineData("TlFlexLcd", 0, 13)]
-    [InlineData("TlFlexLcd", 5, 28)]
-    [InlineData("SlInfinityFlexLcd", 0, 13)]
-    [InlineData("SlInfinityFlexLcd", 1, 26)]   // floored at 10%
-    [InlineData("SlInfinityFlexLcd", 10, 26)]
-    [InlineData("SlInfinityFlexLcd", 11, 28)]
-    [InlineData("P28V2", 0, 3)]      // 0 is sent as 1%
-    [InlineData("P28V2", 1, 20)]     // floored at 8%
-    [InlineData("P28V2", 8, 20)]
-    [InlineData("P28V2", 9, 23)]
-    [InlineData("P28V2", 100, 255)]
-    public void FanPwm_AppliesEachFamilysRule_ThenRoundsHalvesToEven(string familyName, int duty, int expected) {
+    [InlineData("TlFlex", 0, true, 13)]    // 0 is sent as 5%, screen or not
+    [InlineData("TlFlex", -5, false, 13)]
+    [InlineData("TlFlex", 1, false, 28)]   // floored at 11%
+    [InlineData("TlFlex", 11, false, 28)]
+    [InlineData("TlFlex", 12, false, 31)]
+    [InlineData("TlFlex", 20, false, 51)]
+    [InlineData("TlFlex", 30, false, 76)]
+    [InlineData("TlFlex", 50, false, 128)]
+    [InlineData("TlFlex", 70, false, 178)]
+    [InlineData("TlFlex", 90, false, 230)]
+    [InlineData("TlFlex", 100, false, 255)]
+    [InlineData("TlFlex", 150, false, 255)] // capped, as the app caps before the service
+    [InlineData("TlFlexLcd", 0, true, 3)]  // 0 is sent as 1%
+    [InlineData("TlFlexLcd", 0, false, 3)]
+    [InlineData("TlFlexLcd", 5, false, 26)] // floored at 10%
+    [InlineData("TlFlexLcd", 10, false, 26)]
+    [InlineData("TlFlexLcd", 11, false, 28)]
+    [InlineData("SlInfinityFlexLcd", 0, true, 3)]   // a screen fan's slot: 1%
+    [InlineData("SlInfinityFlexLcd", 0, false, 13)] // a plain fan's slot: 5%
+    [InlineData("SlInfinityFlexLcd", 1, true, 26)]  // floored at 10%
+    [InlineData("SlInfinityFlexLcd", 10, false, 26)]
+    [InlineData("SlInfinityFlexLcd", 11, true, 28)]
+    [InlineData("P28V2", 0, false, 3)]     // 0 is sent as 1%
+    [InlineData("P28V2", 1, false, 20)]    // floored at 8%
+    [InlineData("P28V2", 8, false, 20)]
+    [InlineData("P28V2", 9, false, 23)]
+    [InlineData("P28V2", 100, false, 255)]
+    public void FanPwm_AppliesEachFamilysRule_ThenRoundsHalvesToEven(string familyName, int duty, bool lcdFan, int expected) {
         var family = Enum.Parse<FlexReceiverFamily>(familyName);
-        Assert.Equal((byte)expected, FlexReceiverProtocol.FanPwm(family, duty));
+        Assert.Equal((byte)expected, FlexReceiverProtocol.FanPwm(family, duty, lcdFan));
     }
 
     [Fact]
     public void FanPwm_NeverProducesTheMotherboardSyncValue() {
         foreach (FlexReceiverFamily family in Enum.GetValues<FlexReceiverFamily>()) {
             for (int duty = -1; duty <= 101; duty++) {
-                Assert.NotEqual(FlexReceiverProtocol.MotherboardSyncPwm, FlexReceiverProtocol.FanPwm(family, duty));
+                Assert.NotEqual(FlexReceiverProtocol.MotherboardSyncPwm, FlexReceiverProtocol.FanPwm(family, duty, lcdFan: true));
+                Assert.NotEqual(FlexReceiverProtocol.MotherboardSyncPwm, FlexReceiverProtocol.FanPwm(family, duty, lcdFan: false));
             }
         }
 
@@ -160,15 +170,24 @@ public sealed class FlexReceiverProtocolTests {
         Assert.Equal(new byte[4], FlexReceiverProtocol.DecodeStatus(StatusReply(record))!.Pwm);
     }
 
+    // UsbRecevierController.StatusFailReason: a reply too short for the record or naming an
+    // all-zero address is no status; one whose first byte is not the echo is still decoded, as
+    // SetStatus takes it, and IsStatusEcho tells it apart.
     [Fact]
-    public void DecodeStatus_RefusesAReplyThatDoesNotEchoTheCommand_OrIsTooShort() {
+    public void DecodeStatus_RefusesAReplyTooShortOrWithNoAddress_AndLeavesTheEchoToIsStatusEcho() {
         var record = new FakeWirelessRecord(Mac, Master) { FanCountByte = 2 };
 
-        Assert.Null(FlexReceiverProtocol.DecodeStatus(StatusReply(record, echo: 0x13)));
+        Assert.Equal("a1b2c3d4e5f6", FlexReceiverProtocol.DecodeStatus(StatusReply(record, echo: 0x13))!.MacText);
+        Assert.False(FlexReceiverProtocol.IsStatusEcho(StatusReply(record, echo: 0x13)));
+        Assert.True(FlexReceiverProtocol.IsStatusEcho(StatusReply(record)));
+        Assert.False(FlexReceiverProtocol.IsStatusEcho(Array.Empty<byte>()));
         Assert.Null(FlexReceiverProtocol.DecodeStatus(new byte[64])); // a read that timed out, as L-Connect would parse it
+        Assert.Null(FlexReceiverProtocol.DecodeStatus(StatusReply(new FakeWirelessRecord(new byte[6], Master) { FanCountByte = 2 })));
+        Assert.NotNull(FlexReceiverProtocol.DecodeStatus(StatusReply(new FakeWirelessRecord(new byte[] { 0, 0, 0, 0, 0, 1 }, Master))));
         Assert.Null(FlexReceiverProtocol.DecodeStatus(StatusReply(record).Take(42).ToArray()));
         Assert.NotNull(FlexReceiverProtocol.DecodeStatus(StatusReply(record).Take(43).ToArray()));
         Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.DecodeStatus(null!));
+        Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.IsStatusEcho(null!));
     }
 
     [Fact]
@@ -182,21 +201,35 @@ public sealed class FlexReceiverProtocolTests {
         Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.EncodeSpeed(null!));
     }
 
+    // The whole 64-byte packet: one byte per fan, the rest zero. Fan types 43 and 48 are SL-INF FLEX
+    // LCD fans (BindLcd), 45 and 46 plain SL-INF FLEX, 51 a TL FLEX LCD fan, 63 a P28 V2.
     [Theory]
-    [InlineData("TlFlex", 50, 3, new[] { 128, 128, 128 })]
-    [InlineData("TlFlex", 0, 0, new[] { 13 })]            // no fan reported: one slot, as Math.Max(1, fanNum)
-    [InlineData("SlInfinityFlexLcd", 5, 4, new[] { 26, 26, 26, 26 })]
-    [InlineData("P28V2", 0, 1, new[] { 3 })]
-    public void EncodeSpeed_RepeatsTheFamilysPwmOncePerFan(string familyName, int duty, int fanCount, int[] expected) {
+    [InlineData("TlFlex", 50, 3, new byte[] { 51, 51, 51, 0 }, new[] { 128, 128, 128 })]
+    [InlineData("TlFlex", 0, 0, new byte[] { 0, 0, 0, 0 }, new[] { 13 })]   // no fan reported: one slot, as Math.Max(1, fanNum)
+    [InlineData("TlFlexLcd", 0, 2, new byte[] { 51, 53, 0, 0 }, new[] { 3, 3 })]
+    [InlineData("TlFlexLcd", 100, 2, new byte[] { 51, 53, 0, 0 }, new[] { 255, 255 })]
+    [InlineData("SlInfinityFlexLcd", 5, 4, new byte[] { 43, 45, 46, 48 }, new[] { 26, 26, 26, 26 })]
+    [InlineData("SlInfinityFlexLcd", 0, 4, new byte[] { 43, 45, 46, 48 }, new[] { 3, 13, 13, 3 })]
+    [InlineData("SlInfinityFlexLcd", 0, 0, new byte[] { 0, 0, 0, 0 }, new[] { 13 })] // the one slot of no fan: no screen
+    [InlineData("SlInfinityFlexLcd", 1, 2, new byte[] { 43, 45, 0, 0 }, new[] { 26, 26 })]
+    [InlineData("P28V2", 0, 1, new byte[] { 63, 0, 0, 0 }, new[] { 3 })]
+    [InlineData("P28V2", 11, 1, new byte[] { 63, 0, 0, 0 }, new[] { 28 })]
+    public void EncodeSpeed_GivesEachFanTheFamilysPwm(string familyName, int duty, int fanCount, byte[] fanTypes, int[] expected) {
         var family = Enum.Parse<FlexReceiverFamily>(familyName);
-        Assert.Equal(Packet(0x13, expected), FlexReceiverProtocol.EncodeSpeed(family, duty, fanCount));
+        Assert.Equal(Packet(0x13, expected), FlexReceiverProtocol.EncodeSpeed(family, duty, fanCount, fanTypes));
     }
 
     [Theory]
     [InlineData(-1)]
     [InlineData(5)]
     public void EncodeSpeed_RejectsAFanCountARecordCannotCarry(int fanCount)
-        => Assert.Throws<ArgumentOutOfRangeException>(() => FlexReceiverProtocol.EncodeSpeed(FlexReceiverFamily.TlFlex, 50, fanCount));
+        => Assert.Throws<ArgumentOutOfRangeException>(() => FlexReceiverProtocol.EncodeSpeed(FlexReceiverFamily.TlFlex, 50, fanCount, new byte[4]));
+
+    [Fact]
+    public void EncodeSpeed_RejectsFanTypesThatAreNotOnePerSlot() {
+        Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.EncodeSpeed(FlexReceiverFamily.TlFlex, 50, 1, null!));
+        Assert.Throws<ArgumentException>(() => FlexReceiverProtocol.EncodeSpeed(FlexReceiverFamily.TlFlex, 50, 1, new byte[3]));
+    }
 
     [Theory]
     [InlineData(new byte[] { 0x13, 0 }, true)]

@@ -909,22 +909,44 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     }
 
     // MasterDevice.Run's one-second block, after the clock: a locked list none of whose devices names
-    // this master any more is let go (RFController.LockDevice(false)). The plugin leaves L-Connect's
-    // file alone and only stops keeping the lock.
+    // this master or the ARGB sync box (2.2.1's ArgbSyncController.SyncMacStr) any more is let go
+    // (RFController.LockDevice(false)). L-Connect knows the box's address only from a box that
+    // answered at its start (ArgbSyncController.Init), before the first of these checks, so with the
+    // box connected a list whose devices all name the box is kept from the first second, and with no
+    // box it is let go at the first. The plugin never opens the box, so it takes the box's address
+    // from what shows a box is there: the master of a device the receiver has reported in sync mode,
+    // on slot 0xF0, which names the box as its master. Until the receiver has had the usual
+    // WirelessDevice.MaximumMissedReads list reads to report a device saved in sync mode, that
+    // device's saved master stands in for the box's, so a list read late, a slow start-up list or
+    // devices reported a few seconds after a wake does not let go of a list L-Connect would keep. A
+    // device saved in sync mode and still unheard after that holds nothing, as it holds nothing in
+    // L-Connect with no box connected. While a heard device is in sync mode the plugin keeps the lock
+    // as L-Connect keeps it with the box connected; it cannot tell a box unplugged since, which
+    // L-Connect does not tell either (SyncMacStr is never cleared). The plugin leaves L-Connect's file
+    // alone and only stops keeping the lock.
     private void ReleaseStaleLock(byte[] master) {
         if (!_table.IsLocked || _table.Devices.Count == 0) {
             return;
         }
 
+        var syncBoxes = new List<byte[]>();
         foreach (WirelessDevice device in _table.Devices) {
-            if (device.Record.IsBoundTo(master)) {
+            if (device.IsSync && (device.EverHeard || device.MissedReads < WirelessDevice.MaximumMissedReads)) {
+                syncBoxes.Add(device.Record.MasterMac);
+            }
+        }
+
+        foreach (WirelessDevice device in _table.Devices) {
+            if (device.Record.IsBoundTo(master) || syncBoxes.Exists(device.Record.IsBoundTo)) {
                 return;
             }
         }
 
         _table.Unlock();
         _log.Write(string.Format(
-            CultureInfo.InvariantCulture, "W{0}: no device on L-Connect's locked list names this master any more; the list is no longer kept", _index));
+            CultureInfo.InvariantCulture,
+            "W{0}: no device on L-Connect's locked list names this master or an ARGB sync box any more; the list is no longer kept",
+            _index));
     }
 
     // One list request (MasterDevice.GetDev and RefreshList): the page count asked for is the one

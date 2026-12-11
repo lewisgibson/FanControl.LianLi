@@ -10,7 +10,8 @@ namespace FanControl.LianLi.Protocol;
 /// id per product, driven by L-Connect's <c>slv3.WinUsbLed</c> through the service's
 /// <c>TLFLEXController</c>, <c>TLFLEXLCDController</c>, <c>SLINFFlexLCDController</c> and
 /// <c>P28V2Controller</c>. Every packet is 64 bytes with the command in byte 0 and no report id,
-/// and the receiver answers each with one 64-byte packet that echoes the command in byte 0. The
+/// and the receiver answers each with one 64-byte packet that echoes the command in byte 0 (L-Connect's
+/// <c>SetStatus</c> takes a status reply that does not, and 2.2.1 warns once when it sees one). The
 /// status reply carries the receiver's RF address, which is its identity in both modes, and the
 /// same 42-byte record the wireless list carries, one byte in. No I/O and no state.
 /// </summary>
@@ -50,14 +51,16 @@ internal static class FlexReceiverProtocol {
     // carries (UsbRecevierController.SetStatus reads mac_addr at 1, fans_speed at 29, cmd_seq at 41).
     private const int StatusRecordOffset = 1;
 
-    // The service's duty rules, per product: TLFLEXController.handleSetFanRPM and
-    // TLFLEXLCDController.pushFanRPMToHardware send a duty of 0 as 5 and floor the rest at 11;
-    // SLINFFlexLCDController.pushFanRPMToHardware floors at 10; P28V2Controller.handleSetFanRPM
-    // sends 0 as 1 and floors at 8.
-    private const int FlexIdleDuty = 5;
+    // The service's duty rules as of L-Connect 2.2.1, per product: TLFLEXController.handleSetFanRPM
+    // sends a duty of 0 as 5 and floors the rest at 11; TLFLEXLCDController.pushFanRPMToHardware
+    // sends 0 as 1 and floors at 10; SLINFFlexLCDController.pushFanRPMToHardware floors at 10 and
+    // sends 0 as 1 to a slot whose fan has a screen (UsbRecevierController.BindLcd) and 5 to any
+    // other; P28V2Controller.pushFanRPMToHardware sends 0 as 1 and floors at 8. A 1 is how
+    // L-Connect asks a fan to stop.
+    private const int PlainIdleDuty = 5;
+    private const int StopDuty = 1;
     private const int TlFlexDutyFloor = 11;
-    private const int SlInfinityFlexLcdDutyFloor = 10;
-    private const int P28V2IdleDuty = 1;
+    private const int LcdDutyFloor = 10;
     private const int P28V2DutyFloor = 8;
 
     /// <summary>Whether a vendor/product pair is a receiver the plugin drives over USB.</summary>
@@ -104,35 +107,45 @@ internal static class FlexReceiverProtocol {
 
     /// <summary>
     /// The lowest duty percent the service sends a family's fans for any non-zero duty: 11 for TL
-    /// FLEX and TL FLEX LCD, 10 for SL-INF FLEX LCD, 8 for the P28 V2.
+    /// FLEX, 10 for TL FLEX LCD and SL-INF FLEX LCD, 8 for the P28 V2.
     /// </summary>
     public static int DutyFloor(FlexReceiverFamily family) {
         switch (family) {
-            case FlexReceiverFamily.SlInfinityFlexLcd:
-                return SlInfinityFlexLcdDutyFloor;
+            case FlexReceiverFamily.TlFlex:
+                return TlFlexDutyFloor;
             case FlexReceiverFamily.P28V2:
                 return P28V2DutyFloor;
             default:
-                return TlFlexDutyFloor;
+                return LcdDutyFloor;
         }
     }
 
     /// <summary>
-    /// The duty percent the service sends a family's fans for a duty of 0, without the floor: 5 for
-    /// the FLEX families, 1 for the P28 V2. There is no stop command; whether either stops a fan is
-    /// the firmware's business.
+    /// The duty percent the service sends a fan of a family for a duty of 0, without the floor: 5
+    /// for TL FLEX, 1 for TL FLEX LCD and the P28 V2, and for SL-INF FLEX LCD 1 when the fan in
+    /// that slot has a screen (<paramref name="lcdFan"/>) and 5 when it does not. There is no stop
+    /// command; whether 1 stops a fan is the firmware's business, though it is how L-Connect asks.
     /// </summary>
-    public static int IdleDuty(FlexReceiverFamily family)
-        => family == FlexReceiverFamily.P28V2 ? P28V2IdleDuty : FlexIdleDuty;
+    public static int IdleDuty(FlexReceiverFamily family, bool lcdFan) {
+        switch (family) {
+            case FlexReceiverFamily.TlFlex:
+                return PlainIdleDuty;
+            case FlexReceiverFamily.SlInfinityFlexLcd:
+                return lcdFan ? StopDuty : PlainIdleDuty;
+            default:
+                return StopDuty;
+        }
+    }
 
     /// <summary>
-    /// The PWM byte for a family at a duty percent, as the service produces it: a duty of 0 becomes
-    /// <see cref="IdleDuty"/>, anything else is raised to <see cref="DutyFloor"/> (and capped at
-    /// 100, which the app does before the service sees it), then <c>Math.Round(q / 100.0 * 255.0)</c>
-    /// with halves to even, as <c>Math.Round</c> rounds: 10% is 26, 30% is 76, 50% is 128.
+    /// The PWM byte for a fan of a family at a duty percent, as the service produces it: a duty of 0
+    /// becomes <see cref="IdleDuty"/> for the fan, anything else is raised to <see cref="DutyFloor"/>
+    /// (and capped at 100, which the app does before the service sees it), then
+    /// <c>Math.Round(q / 100.0 * 255.0)</c> with halves to even, as <c>Math.Round</c> rounds: 1% is
+    /// 3, 10% is 26, 30% is 76, 50% is 128.
     /// </summary>
-    public static byte FanPwm(FlexReceiverFamily family, int dutyPercent) {
-        int duty = dutyPercent <= 0 ? IdleDuty(family) : Math.Max(DutyFloor(family), Math.Min(100, dutyPercent));
+    public static byte FanPwm(FlexReceiverFamily family, int dutyPercent, bool lcdFan) {
+        int duty = dutyPercent <= 0 ? IdleDuty(family, lcdFan) : Math.Max(DutyFloor(family), Math.Min(100, dutyPercent));
         return (byte)Math.Round(duty / 100.0 * 255.0);
     }
 
@@ -144,21 +157,37 @@ internal static class FlexReceiverProtocol {
     /// is bound to at 7-12, the fan count at 20, the per-slot fan types at 25-28, the RPMs at 29-36
     /// (twelve bits each, the high nibbles being flags and the firmware version, masked off as
     /// <c>SetStatus</c> masks them) and the PWMs at 37-40 - the wireless list record one byte in
-    /// (<see cref="WirelessProtocol.DecodeRecord(byte[], int)"/>). Null for a reply that does not
-    /// echo the command in byte 0, or is too short: L-Connect parses whatever it read, so a read
-    /// that timed out becomes a receiver at address 00:00:00:00:00:00 with no fans, and the plugin
-    /// does not copy that.
+    /// (<see cref="WirelessProtocol.DecodeRecord(byte[], int)"/>). Null for a reply too short to
+    /// hold the record or whose address is all zeros, which <c>UsbRecevierController.StatusFailReason</c>
+    /// refuses as well (a read that timed out). Whether byte 0 echoes the command is not checked
+    /// here: L-Connect 2.2.1 takes a reply that does not, and the caller decides with
+    /// <see cref="IsStatusEcho"/>.
     /// </summary>
     public static WirelessDeviceRecord? DecodeStatus(byte[] reply) {
         if (reply is null) {
             throw new ArgumentNullException(nameof(reply));
         }
 
-        if (reply.Length < StatusRecordOffset + WirelessProtocol.RecordLength || reply[0] != StatusCommand) {
+        if (reply.Length < StatusRecordOffset + WirelessProtocol.RecordLength) {
             return null;
         }
 
-        return WirelessProtocol.DecodeRecord(reply, StatusRecordOffset);
+        for (int i = StatusRecordOffset; i < StatusRecordOffset + WirelessProtocol.MacLength; i++) {
+            if (reply[i] != 0) {
+                return WirelessProtocol.DecodeRecord(reply, StatusRecordOffset);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Whether a status reply echoes the status command in byte 0, as the receivers are expected to.</summary>
+    public static bool IsStatusEcho(byte[] reply) {
+        if (reply is null) {
+            throw new ArgumentNullException(nameof(reply));
+        }
+
+        return reply.Length > 0 && reply[0] == StatusCommand;
     }
 
     /// <summary>
@@ -187,18 +216,27 @@ internal static class FlexReceiverProtocol {
     /// <summary>
     /// Encode the speed command for a whole chain at one duty, as every L-Connect sender builds it
     /// (<c>Enumerable.Repeat(duty, Math.Max(1, fanNum))</c>): <see cref="FanPwm"/> for the family
-    /// repeated once per fan, and once when no fan is reported. One duty per receiver is L-Connect's
-    /// granularity; it never sends the slots different values.
+    /// once per fan, and once when no fan is reported, each slot's fan taken from the status record's
+    /// per-slot type codes (<paramref name="fanTypes"/>), since an SL-INF FLEX LCD chain idles its
+    /// screen fans and its plain fans differently. One duty per receiver is L-Connect's
+    /// granularity; only a duty of 0 can come out as different bytes per slot.
     /// </summary>
-    public static byte[] EncodeSpeed(FlexReceiverFamily family, int dutyPercent, int fanCount) {
+    public static byte[] EncodeSpeed(FlexReceiverFamily family, int dutyPercent, int fanCount, byte[] fanTypes) {
         if (fanCount < 0 || fanCount > WirelessProtocol.SlotsPerGroup) {
             throw new ArgumentOutOfRangeException(nameof(fanCount), "A receiver reports 0-" + WirelessProtocol.SlotsPerGroup + " fans.");
         }
 
+        if (fanTypes is null) {
+            throw new ArgumentNullException(nameof(fanTypes));
+        }
+
+        if (fanTypes.Length != WirelessProtocol.SlotsPerGroup) {
+            throw new ArgumentException("A record carries " + WirelessProtocol.SlotsPerGroup + " fan types.", nameof(fanTypes));
+        }
+
         var pwms = new byte[Math.Max(1, fanCount)];
-        byte pwm = FanPwm(family, dutyPercent);
         for (int i = 0; i < pwms.Length; i++) {
-            pwms[i] = pwm;
+            pwms[i] = FanPwm(family, dutyPercent, WirelessProtocol.IsLcdFan(fanTypes[i]));
         }
 
         return EncodeSpeed(pwms);

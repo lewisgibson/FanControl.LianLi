@@ -24,7 +24,7 @@ internal enum WirelessFanFamily {
     /// <summary>UNI FAN SL-INF FLEX, 120 or 140 mm, LED or LCD. L-Connect's <c>SLINFV3</c>.</summary>
     SlInfinityFlex,
 
-    /// <summary>UNI FAN TL FLEX, LED or LCD. L-Connect's <c>TLV3</c>, which it sizes as 120 mm whatever the code.</summary>
+    /// <summary>UNI FAN TL FLEX, 120 or 140 mm, LED or LCD. L-Connect's <c>TLV3</c>: codes 51-54 are 120 mm and 55-58 140 mm.</summary>
     TlFlex,
 
     /// <summary>UNI FAN SL FLEX, 120 or 140 mm. L-Connect's <c>SLV4</c>.</summary>

@@ -86,6 +86,8 @@ There is no capture or import step. Design your lighting in L-Connect and apply 
 
 L-Connect's config lives under `C:\ProgramData\Lian-Li\L-Connect 3`; the plugin needs it to remain on disk. You can stop L-Connect from running, but do not delete its configuration - that is where the look is stored.
 
+L-Connect 2.2.1 can move that whole folder: a `lconnect-paths.json` beside its executables naming an absolute `AppDataDirectory` makes L-Connect keep its device settings, profiles and wireless files there instead (`AppDataDirectoryResolver`). The installer does not create that file, so a normal install is where it always was. **The plugin does not read `lconnect-paths.json`** and only looks under `C:\ProgramData\Lian-Li\L-Connect 3`, so if you moved the folder with it, the plugin finds no saved looks, no saved wireless channel or locked device list, and no start/stop switches, as if L-Connect had never been set up: the fans are still driven, but a wireless controller you put on another radio channel in L-Connect stays on the default channel 8, as it does when no channel was saved.
+
 ## Fail-safe behaviour
 
 Lighting is driven only when it can be done exactly. `LConnectConfigurationReader`, the per-family lighting encoders, and the plugin together guarantee:

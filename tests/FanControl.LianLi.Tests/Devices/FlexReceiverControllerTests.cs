@@ -33,15 +33,20 @@ public sealed class FlexReceiverControllerTests {
     private static byte[] Status(int fanCount, params int[] rpm)
         => Status(Mac, fanCount, rpm);
 
-    private static byte[] Status(byte[] mac, int fanCount, params int[] rpm) {
+    private static byte[] Status(byte[] mac, int fanCount, params int[] rpm)
+        => Status(mac, new byte[] { 51, 51, 51, 51 }, fanCount, 0x12, rpm);
+
+    private static byte[] Status(byte[] mac, byte[] fanTypes, int fanCount, byte echo, params int[] rpm) {
         var readings = new int[4];
         Array.Copy(rpm, readings, rpm.Length);
-        return FlexReceiverProtocolTests.StatusReply(new FakeWirelessRecord(mac, Master) {
-            FanCountByte = (byte)fanCount,
-            FanTypes = new byte[] { 51, 51, 51, 51 },
-            Rpm = readings,
-            RpmHighNibbles = new byte[] { 0xA, 0x3, 0x2, 0x6 },
-        });
+        return FlexReceiverProtocolTests.StatusReply(
+            new FakeWirelessRecord(mac, Master) {
+                FanCountByte = (byte)fanCount,
+                FanTypes = fanTypes,
+                Rpm = readings,
+                RpmHighNibbles = new byte[] { 0xA, 0x3, 0x2, 0x6 },
+            },
+            echo);
     }
 
     private static readonly byte[] SpeedTaken = { 0x13, 0 };
@@ -157,12 +162,164 @@ public sealed class FlexReceiverControllerTests {
         var rig = new Rig();
         rig.Transport.ReadReplies.Enqueue(new byte[] { 0x13, 0 });
         IOException wrongEcho = Assert.Throws<IOException>(() => rig.Build());
-        Assert.Equal("the receiver answered the status request with 13, not its status", wrongEcho.Message);
+        Assert.Equal("the receiver answered the status request with no address, not its status", wrongEcho.Message);
 
         // Nothing queued: the fake answers zeros, as L-Connect's own read returns for a reply
-        // that timed out. The real transport throws DeviceReplyMissingException ("returned no
-        // data") from Read instead, which fails the build the same way.
-        Assert.Contains("with 00, not its status", Assert.Throws<IOException>(() => rig.Build()).Message);
+        // that timed out, and the address is all zeros, which UsbRecevierController.StatusFailReason
+        // refuses too. The real transport throws DeviceReplyMissingException ("returned no data")
+        // from Read instead, which fails the build the same way.
+        Assert.Equal(
+            "the receiver answered the status request with no address, not its status",
+            Assert.Throws<IOException>(() => rig.Build()).Message);
+
+        // A build that fails is tried again as a new controller, so it logs nothing of its own.
+        Assert.Empty(rig.Logger.Messages);
+    }
+
+    // UsbRecevierController.SetStatus takes a status that does not echo the command at the first
+    // read as at every other, and warns once; so does the plugin, once a second read at the build has
+    // named the same receiver.
+    [Fact]
+    public void Constructor_TakesAStatusThatDoesNotEchoTheCommand_AsSetStatusDoes_AndSaysSoOnce() {
+        Rig rig = NewRig(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 900, 910));
+
+        FlexReceiverController controller = rig.Build();
+        controller.PollRpm();
+        controller.PollRpm();
+
+        Assert.Equal(MacText, controller.MacText);
+        Assert.Equal(910f, controller.GetFanSpeed(1));
+        Assert.Equal(
+            new[] {
+                "F0:a1b2c3d4e5f6 answers the status request with 00 a1 b2 c3 d4 e5 f6 11 22 33 44 55 66, not its echo; taken, as L-Connect 2.2.1 takes it (said once)",
+            },
+            rig.Logger.Messages);
+    }
+
+    // The build itself says it, before any poll.
+    [Fact]
+    public void Constructor_SaysAtTheBuild_ThatTheStatusDoesNotEchoTheCommand() {
+        Rig rig = NewRig(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 900, 910));
+
+        rig.Build();
+
+        Assert.Single(rig.Logger.Messages, m => m.Contains("not its echo", StringComparison.Ordinal));
+    }
+
+    // At the build no address is known yet, so a non-echo reply is a stray packet unless the status
+    // asked for again at once names the same receiver: one that does not fails the build, which is
+    // retried as a new controller, and nothing is logged for it.
+    [Fact]
+    public void Constructor_RefusesAStatusThatDoesNotEchoTheCommand_WhenTheNextReadDoesNotNameTheSameReceiver() {
+        Rig rig = NewRig(Status(2, 800, 810));
+        rig.Transport.ReplyFor = null;
+        rig.Transport.ReadReplies.Enqueue(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x13, 1, 1));
+        rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x12, 1, 1));
+
+        IOException refused = Assert.Throws<IOException>(() => rig.Build());
+
+        Assert.Equal("the receiver answered the status request without its echo, and did not name the same receiver again; not taken as its status", refused.Message);
+        Assert.Equal(2, rig.Transport.Writes.Count(w => w[0] == 0x12));
+        Assert.Empty(rig.Logger.Messages);
+    }
+
+    // The second reply at the build may itself be the echoing status: it is what the receiver is taken as.
+    [Fact]
+    public void Constructor_TakesTheSecondReply_WhenItNamesTheSameReceiver() {
+        Rig rig = NewRig(Status(2, 800, 810));
+        rig.Transport.ReplyFor = null;
+        rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 1, 1));
+        rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x12, 700, 710));
+
+        FlexReceiverController controller = rig.Build();
+
+        Assert.Equal(MacText, controller.MacText);
+        Assert.Empty(rig.Logger.Messages); // the reply taken echoed
+    }
+
+    // Once the address is known, a status that does not echo the command but names it is taken,
+    // as UsbRecevierController.SetStatus takes it, and said once.
+    [Fact]
+    public void PollRpm_TakesAStatusThatDoesNotEchoTheCommand_WhenItNamesThisReceiver_AndSaysSoOnce() {
+        Rig rig = NewRig(Status(2, 800, 810));
+        FlexReceiverController controller = rig.Build();
+
+        rig.Answer(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 820, 830));
+        controller.PollRpm();
+        controller.PollRpm();
+        Assert.Equal(830f, controller.GetFanSpeed(1));
+        Assert.Single(rig.Logger.Messages, m => m.Contains("not its echo", StringComparison.Ordinal));
+        Assert.Equal(2, rig.Transport.Writes.Count(w => w[0] == 0x12) - 1); // one request per poll
+    }
+
+    // A non-echo reply naming another address may be a stray reply: the status is asked for again
+    // at once, and the read refused when the second reply does not name that address too. The
+    // message is fixed text, whatever the replies carried, so the worker logs it once; the first
+    // refused reply's bytes are logged once on their own.
+    [Fact]
+    public void PollRpm_RefusesAStatusThatDoesNotEchoTheCommand_NamingAnotherReceiver_WhenTheNextReadDoesNotNameItToo() {
+        Rig rig = NewRig(Status(2, 800, 810));
+        FlexReceiverController controller = rig.Build();
+        rig.Transport.Clear();
+        const string refused = "the receiver answered the status request without its echo, naming another receiver, and did not name it again; not taken as its status";
+
+        rig.Transport.ReadReplies.Enqueue(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x13, 1, 1));
+        rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 1, 1));
+        Assert.Equal(refused, Assert.Throws<IOException>(controller.PollRpm).Message);
+        Assert.Equal(2, rig.Transport.Writes.Count);
+
+        rig.Transport.ReadReplies.Enqueue(Status(new byte[] { 1, 2, 3, 4, 5, 6 }, new byte[] { 51, 51, 0, 0 }, 2, 0x44, 1, 1));
+        rig.Transport.ReadReplies.Enqueue(new byte[] { 0x12 });
+        Assert.Equal(refused, Assert.Throws<IOException>(controller.PollRpm).Message);
+
+        Assert.Equal(810f, controller.GetFanSpeed(1));
+        Assert.True(controller.IsDrivingChain);
+        Assert.Empty(rig.Changes);
+        Assert.Equal(
+            new[] {
+                "F0:a1b2c3d4e5f6: a status reply was refused (" + refused + "); it began 13 a1 b2 c3 d4 e5 00 11 22 33 44 55 66 (said once)",
+            },
+            rig.Logger.Messages);
+    }
+
+    // Two non-echo replies naming the same other address are that receiver's: the path is given
+    // up as it is for an echoing one (two receivers swapped between ports while the host slept).
+    [Fact]
+    public void PollRpm_TakesAnotherReceiverThatDoesNotEchoTheCommand_WhenTheNextReadNamesItToo() {
+        Rig rig = NewRig(Status(2, 800, 810));
+        FlexReceiverController controller = rig.Build();
+        rig.Transport.Clear();
+
+        rig.Answer(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 1, 1));
+        rig.Transport.Generation = 1;
+        controller.PollRpm();
+
+        Assert.Equal(2, rig.Transport.Writes.Count);
+        Assert.Equal(new[] { FlexReceiverChange.AnotherReceiverAnswered }, rig.Changes);
+        Assert.False(controller.IsDrivingChain);
+        Assert.Null(controller.GetFanSpeed(0));
+        Assert.DoesNotContain(rig.Logger.Messages, m => m.Contains("not its echo", StringComparison.Ordinal));
+    }
+
+    // A reply with no address after the build is refused with the same fixed message, and its
+    // bytes are logged once.
+    [Fact]
+    public void PollRpm_RefusesAReplyWithNoAddress_AndLogsItsBytesOnce() {
+        Rig rig = NewRig(Status(2, 800, 810));
+        FlexReceiverController controller = rig.Build();
+
+        rig.Transport.ReadReplies.Enqueue(new byte[] { 0x12, 0, 0, 0, 0, 0, 0, 9 });
+        Assert.Equal(
+            "the receiver answered the status request with no address, not its status",
+            Assert.Throws<IOException>(controller.PollRpm).Message);
+        rig.Transport.ReadReplies.Enqueue(new byte[] { 0x13 });
+        Assert.Throws<IOException>(controller.PollRpm);
+
+        Assert.Equal(
+            new[] {
+                "F0:a1b2c3d4e5f6: a status reply was refused (the receiver answered the status request with no address, not its status); it began 12 00 00 00 00 00 00 09 00 00 00 00 00 (said once)",
+            },
+            rig.Logger.Messages);
     }
 
     [Fact]
@@ -254,7 +411,7 @@ public sealed class FlexReceiverControllerTests {
 
         Assert.Equal(new[] { FlexReceiverProtocol.EncodeSpeed(new byte[] { 128, 128, 128 }) }, rig.Transport.Writes);
         Assert.Equal(1, rig.Transport.InterruptReadCount);
-        Assert.Contains("Set F0:a1b2c3d4e5f6 = 50% (PWM 128 to 3 fan(s))", rig.Logger.Messages);
+        Assert.Contains("Set F0:a1b2c3d4e5f6 = 50% (PWM 128, 128, 128 to 3 fan(s))", rig.Logger.Messages);
     }
 
     // The duty is kept in the shared state, keyed on the chain's address: one the host gave to
@@ -275,10 +432,14 @@ public sealed class FlexReceiverControllerTests {
         Assert.Equal(-1, rig.State.ChainTarget(MacText));
     }
 
+    // As of L-Connect 2.2.1: TL FLEX LCD sends 0 as 1% (PWM 3) and floors at 10%; plain TL FLEX
+    // still sends 0 as 5% (PWM 13).
     [Theory]
     [InlineData("SlInfinityFlexLcd", 5, 26)]
     [InlineData("P28V2", 0, 3)]
-    [InlineData("TlFlexLcd", 0, 13)]
+    [InlineData("TlFlexLcd", 0, 3)]
+    [InlineData("TlFlexLcd", 5, 26)]
+    [InlineData("TlFlex", 0, 13)]
     public void ApplyPending_UsesTheFamilysDutyRule(string familyName, int duty, int pwm) {
         Rig rig = NewRig(Status(1, 500));
         FlexReceiverController controller = rig.Build(Enum.Parse<FlexReceiverFamily>(familyName));
@@ -287,6 +448,20 @@ public sealed class FlexReceiverControllerTests {
         controller.ApplyPending();
 
         Assert.Equal(new byte[] { 0x13, (byte)pwm, 0 }, rig.Transport.Writes[1].Take(3));
+    }
+
+    // SLINFFlexLCDController.pushFanRPMToHardware sends a 0 as 1% to a slot whose fan has a screen
+    // and 5% to any other, read from the last status record's fan types.
+    [Fact]
+    public void ApplyPending_StopsAnSlInfinityFlexLcdChain_ScreenFansAtOnePercentAndPlainFansAtFive() {
+        Rig rig = NewRig(Status(Mac, new byte[] { 43, 45, 48, 0 }, 3, 0x12, 900, 900, 900));
+        FlexReceiverController controller = rig.Build(FlexReceiverFamily.SlInfinityFlexLcd);
+
+        controller.SetTarget(0, 0);
+        controller.ApplyPending();
+
+        Assert.Equal(new byte[] { 0x13, 3, 13, 3, 0 }, rig.Transport.Writes[1].Take(5));
+        Assert.Contains("Set F0:a1b2c3d4e5f6 = 0% (PWM 3, 13, 3 to 3 fan(s))", rig.Logger.Messages);
     }
 
     [Fact]
@@ -379,6 +554,51 @@ public sealed class FlexReceiverControllerTests {
 
         controller.ApplyPending();
         Assert.Equal(2, rig.Transport.Writes.Count); // the generation is recorded; no second identification or replay
+    }
+
+    // A reconnect found by the poll's status read replays the registered work there, not a tick later.
+    [Fact]
+    public void PollRpm_AfterTheTransportReopened_ReplaysTheRegisteredWork() {
+        Rig rig = NewRig(Status(2, 1, 1));
+        FlexReceiverController controller = rig.Build();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return true;
+        });
+
+        rig.Transport.Generation = 1;
+        controller.PollRpm();
+
+        Assert.Equal(1, replays);
+    }
+
+    // The duty is re-sent after a reconnect whatever it is, a duty of 2% included.
+    [Fact]
+    public void ApplyPending_AfterAReopen_ResendsEveryDuty() {
+        Rig rig = NewRig(Status(2, 1, 1));
+        FlexReceiverController controller = rig.Build();
+        controller.SetTarget(0, 2);
+        controller.ApplyPending();
+        rig.Transport.Clear();
+
+        rig.Transport.Generation = 1;
+        controller.ApplyPending();
+
+        Assert.Single(rig.Transport.Writes, w => w[0] == 0x13);
+    }
+
+    // 0% is a duty like any other: only the chain's first duty is logged, even when it was 0%.
+    [Fact]
+    public void ApplyPending_AChangeFromAFirstDutyOfZero_IsNotLoggedAgain() {
+        Rig rig = NewRig(Status(3, 1000, 1000, 1000));
+        FlexReceiverController controller = rig.Build();
+        controller.SetTarget(0, 0);
+        controller.ApplyPending();
+        controller.SetTarget(0, 60);
+        controller.ApplyPending();
+
+        Assert.Single(rig.Logger.Messages, m => m.StartsWith("Set F0:a1b2c3d4e5f6 = ", StringComparison.Ordinal));
     }
 
     // Registered work that reports failure on the reopened path stays owed, and is tried again on
@@ -709,6 +929,168 @@ public sealed class FlexReceiverControllerTests {
 
         Assert.Single(rig.Transport.Writes); // the unchanged duty, since the radio may have changed the receiver's
         Assert.Equal(new[] { FlexReceiverChange.TakenByRadio, FlexReceiverChange.ReleasedByRadio }, rig.Changes);
+    }
+
+    private static byte[] SyncBoxStatus(byte receiver, params int[] rpm) {
+        var readings = new int[4];
+        Array.Copy(rpm, readings, rpm.Length);
+        return FlexReceiverProtocolTests.StatusReply(
+            new FakeWirelessRecord(Mac, Master) { FanCountByte = 2, FanTypes = new byte[] { 51, 51, 51, 51 }, Rpm = readings, Receiver = receiver },
+            0x12);
+    }
+
+    // A receiver on the ARGB sync box's slot (0xF0) is still sent its speed, as v1.1.47 sent it:
+    // L-Connect 2.2.1 refuses it a wired speed only while the box it names is connected, which the
+    // plugin cannot see. It is read and keeps its sensors, and each change of slot is said once.
+    [Fact]
+    public void ApplyPending_OnTheSyncBoxSlot_StillSendsTheSpeed_AndSaysEachChangeOfSlotOnce() {
+        Rig rig = NewRig(SyncBoxStatus(0xF0, 900, 910));
+        FlexReceiverController controller = rig.Build();
+        controller.SetTarget(0, 40);
+        controller.ApplyPending();
+        controller.PollRpm();
+        controller.PollRpm();
+
+        Assert.Single(rig.Transport.Writes, w => w[0] == 0x13);
+        Assert.True(controller.IsDrivingChain);
+        Assert.Equal(910f, controller.GetFanSpeed(1));
+        Assert.Equal(
+            "F0:a1b2c3d4e5f6 reports receiver slot 0xf0, the ARGB sync box's: its speed still goes out over USB, since whether the box is connected cannot be seen (L-Connect 2.2.1 drives it through the box when it is)",
+            Assert.Single(rig.Logger.Messages, m => m.Contains("0xf0", StringComparison.Ordinal)));
+        Assert.Single(rig.Logger.Messages, m => m.StartsWith("Set F0:a1b2c3d4e5f6 = 40%", StringComparison.Ordinal));
+
+        rig.Answer(SyncBoxStatus(3, 900, 910));
+        controller.PollRpm();
+        controller.PollRpm();
+        Assert.Equal("F0:a1b2c3d4e5f6 no longer reports the ARGB sync box's receiver slot", rig.Logger.Messages[^1]);
+
+        rig.Answer(SyncBoxStatus(0xF0, 900, 910));
+        controller.PollRpm();
+        controller.SetTarget(0, 60);
+        controller.ApplyPending();
+        Assert.Equal(2, rig.Transport.Writes.Count(w => w[0] == 0x13));
+        Assert.Equal(2, rig.Logger.Messages.Count(m => m.Contains("reports receiver slot 0xf0", StringComparison.Ordinal)));
+    }
+
+    // A chain on the sync box's slot when it is settled says so then, before any poll, and says
+    // nothing of leaving the slot.
+    [Fact]
+    public void SettleOwnership_OnTheSyncBoxSlot_SaysSoAtOnce() {
+        Rig rig = NewRig(SyncBoxStatus(0xF0, 900, 910));
+
+        rig.Build();
+
+        Assert.Equal(
+            "F0:a1b2c3d4e5f6 reports receiver slot 0xf0, the ARGB sync box's: its speed still goes out over USB, since whether the box is connected cannot be seen (L-Connect 2.2.1 drives it through the box when it is)",
+            Assert.Single(rig.Logger.Messages, m => m.Contains("sync box", StringComparison.Ordinal)));
+    }
+
+    // While the radio has the chain the sync box's slot is not looked at: the radio's chain is not
+    // this controller's to say anything about.
+    [Fact]
+    public void PollRpm_WhileTheRadioHasTheChain_SaysNothingOfTheSyncBox() {
+        Rig rig = NewRig(SyncBoxStatus(0xF0, 900, 910));
+        rig.RadioTakes();
+        FlexReceiverController controller = rig.Build();
+        controller.PollRpm();
+
+        Assert.DoesNotContain(rig.Logger.Messages, m => m.Contains("sync box", StringComparison.Ordinal));
+    }
+
+    // The status that identifies the receiver after a reopen is the chain's from then on: the speed
+    // sent straight after it is built from the fan types and count it reports, not the ones before.
+    [Fact]
+    public void ApplyPending_AfterAReopen_BuildsTheSpeedFromTheStatusThatIdentifiedTheReceiver() {
+        Rig rig = NewRig(Status(Mac, new byte[] { 43, 43, 0, 0 }, 2, 0x12, 900, 900));
+        FlexReceiverController controller = rig.Build(FlexReceiverFamily.SlInfinityFlexLcd);
+        controller.SetTarget(0, 0);
+        controller.ApplyPending();
+        Assert.Equal(new byte[] { 0x13, 3, 3, 0 }, rig.Transport.Writes[^1].Take(4));
+
+        rig.Answer(Status(Mac, new byte[] { 45, 43, 45, 0 }, 3, 0x12, 900, 900, 900));
+        rig.Transport.Generation = 1;
+        controller.ApplyPending();
+
+        Assert.Equal(new byte[] { 0x13, 13, 3, 13, 0 }, rig.Transport.Writes[^1].Take(5));
+        Assert.Equal(3, controller.FanCount);
+    }
+
+    [Fact]
+    public void LogVolume_ADayOfStatusRepliesThatDoNotEcho_ButNameThisReceiver_WritesNothingAfterTheBuild() {
+        Rig rig = NewRig(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 1200, 1150));
+        FlexReceiverController controller = rig.Build();
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        LongRun.Run(loop, rig.Clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(0, duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(rig.Logger, startup));
+        Assert.Single(rig.Logger.Messages, m => m.Contains("not its echo", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void LogVolume_ADayOnTheSyncBoxSlot_WritesNothingAfterTheBuild_AndTheSpeedGoesOut() {
+        Rig rig = NewRig(SyncBoxStatus(0xF0, 900, 910));
+        FlexReceiverController controller = rig.Build();
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        LongRun.Run(loop, rig.Clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(0, duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(rig.Logger, startup));
+        Assert.True(rig.Transport.Writes.Count(w => w[0] == 0x13) >= LongRun.Day / 15); // the refresh re-sent all day
+    }
+
+    // A day of status replies whose bytes change from read to read - never echoing, naming a different
+    // address at every read, or naming none - writes each kind of refusal once, the first refused
+    // reply's bytes once, and the recovery once.
+    [Fact]
+    public void LogVolume_ADayOfStatusRepliesThatChangeEveryRead_WritesEachRefusalOnce_ThenTheRecovery() {
+        Rig rig = NewRig(Status(2, 1200, 1150));
+        FlexReceiverController controller = rig.Build();
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        int reads = 0;
+        rig.Transport.ReplyFor = written => {
+            if (written[0] != 0x12) {
+                return SpeedTaken;
+            }
+
+            reads++;
+            if (reads % 3 == 0) {
+                return new byte[] { (byte)reads };
+            }
+
+            var other = new byte[] { 0x02, (byte)(reads >> 16), (byte)(reads >> 8), (byte)reads, 0x5A, 0xA5 };
+            return Status(other, new byte[] { 51, 51, 0, 0 }, 2, (byte)(reads | 0x20), 1, 1);
+        };
+        LongRun.Run(loop, rig.Clock, LongRun.Day, tick => controller.SetTarget(0, LongRun.MovingDuty(tick) ?? 50));
+        rig.Answer(Status(2, 1200, 1150));
+        LongRun.Run(loop, rig.Clock, LongRun.Hour);
+
+        LongRun.AssertLines(new[] {
+            "F0:a1b2c3d4e5f6: a status reply was refused (*",
+            "poll err C0: the receiver answered the status request without its echo, naming another receiver, and did not name it again; not taken as its status",
+            "poll err C0: the receiver answered the status request with no address, not its status",
+            "poll C0 recovered after 86400 failed tick(s)",
+        }, LongRun.Since(rig.Logger, startup));
+        Assert.True(controller.IsDrivingChain);
+        Assert.Empty(rig.Changes);
     }
 
     [Fact]

@@ -155,6 +155,70 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
         Assert.Contains(_log.Messages, m => m.Contains("saved lighting effect for a0000000000a unusable") && m.Contains("IOException"));
     }
 
+    // ConfigFile.LoadText (L-Connect 2.2.1): a main file that is empty, blank, zeros, holds a NUL or
+    // does not parse is set aside and its .bak mirror read instead; the plugin reads the mirror and
+    // says so, and moves nothing.
+    [Theory]
+    [InlineData("")]
+    [InlineData("  \r\n")]
+    [InlineData("\0\0\0\0")]
+    [InlineData("{\"data\":\0}")]
+    [InlineData("{\"data\":")]
+    public void FindEffect_ADamagedFile_IsReadFromItsMirror_AndSaidSo(string damaged) {
+        string path = Path.Combine(_wireless, "a0000000000a.effect");
+        File.WriteAllText(path, damaged);
+        File.WriteAllText(path + ".bak", SavedEffect);
+
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, Configuration().FindEffect("a0000000000a")!.Data);
+        string said = Assert.Single(_log.Messages);
+        Assert.StartsWith("wireless: saved lighting effect for a0000000000a unusable (" + path + "): ", said, StringComparison.Ordinal);
+        Assert.EndsWith("; read from its mirror " + path + ".bak instead, as L-Connect does", said, StringComparison.Ordinal);
+        Assert.Equal(damaged, File.ReadAllText(path));
+    }
+
+    // A missing main file is nothing saved, whatever mirror is beside it, as ConfigFile.LoadBytes
+    // returns before it looks at the mirror.
+    [Fact]
+    public void FindEffect_AMissingFile_IsNothingSaved_WhateverItsMirror() {
+        File.WriteAllText(Path.Combine(_wireless, "a0000000000a.effect.bak"), SavedEffect);
+
+        Assert.Null(Configuration().FindEffect("a0000000000a"));
+        Assert.Empty(_log.Messages);
+    }
+
+    // An empty or blank file with no mirror is nothing saved, as v1.1.47 read it, and is not said at
+    // every build: L-Connect sets it aside and finds no mirror either.
+    [Theory]
+    [InlineData("")]
+    [InlineData("  \r\n")]
+    public void FindEffect_AnEmptyFileWithNoMirror_IsNothingSaved_AndNotSaid(string blank) {
+        File.WriteAllText(Path.Combine(_wireless, "a0000000000a.effect"), blank);
+
+        Assert.Null(Configuration().FindEffect("a0000000000a"));
+        Assert.Empty(_log.Messages);
+    }
+
+    [Fact]
+    public void FindEffect_AFileAndItsMirrorBothDamaged_AreBothLogged_AndCostOnlyTheLook() {
+        string path = Path.Combine(_wireless, "a0000000000a.effect");
+        File.WriteAllText(path, string.Empty);
+        File.WriteAllText(path + ".bak", "{\"data\":");
+
+        Assert.Null(Configuration().FindEffect("a0000000000a"));
+        Assert.Contains(_log.Messages, m => m.StartsWith("wireless: saved lighting effect for a0000000000a unusable, ignored (" + path + "): InvalidDataException: ", StringComparison.Ordinal));
+        Assert.Contains(_log.Messages, m => m.StartsWith("wireless: saved lighting effect for a0000000000a unusable, ignored (" + path + ".bak): FormatException: ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FindLockedDevices_ADamagedList_IsReadFromItsMirror() {
+        string path = Path.Combine(_wireless, "savedDevices.config");
+        File.WriteAllBytes(path, new byte[64]);
+        File.WriteAllText(path + ".bak", "[" + LockedEntry("oAAAAAAB", MasterBase64) + "]");
+
+        Assert.Single(Configuration().FindLockedDevices("aabbccddeeff")!);
+        Assert.Contains(_log.Messages, m => m.StartsWith("wireless: saved locked device list unusable (" + path + "): InvalidDataException: ", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void FindChannel_ReadsThisMastersFile() {
         File.WriteAllText(Path.Combine(_wireless, "112233445566.config"), "21");
@@ -423,11 +487,14 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     // 0xAABBCCDDEEFF and 0xA00000000001 / 0xA00000000002 in base64.
     private const string MasterBase64 = "qrvM3e7/";
 
+    private static IReadOnlyList<WirelessLockedDevice>? Locked(string json, string masterMacText = "aabbccddeeff")
+        => LConnectWirelessConfiguration.ParseLockedDevices(json, masterMacText, new List<string>());
+
     [Fact]
     public void ParseLockedDevices_ReadsTheList_InItsOrder() {
         string json = "[" + LockedEntry("oAAAAAAC", MasterBase64) + "," + LockedEntry("oAAAAAAB", MasterBase64, devType: 10, fanNum: 1) + "]";
 
-        IReadOnlyList<WirelessLockedDevice> locked = LConnectWirelessConfiguration.ParseLockedDevices(json, "aabbccddeeff")!;
+        IReadOnlyList<WirelessLockedDevice> locked = Locked(json)!;
 
         Assert.Equal(new[] { "a00000000002", "a00000000001" }, locked.Select(d => d.Record.MacText));
         WirelessLockedDevice first = locked[0];
@@ -449,7 +516,7 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
         string json = "{\"$id\":\"1\",\"$values\":[" + LockedEntry("oAAAAAAC", MasterBase64).Replace("{\"changingEffect\"", "{\"$id\":\"2\",\"changingEffect\"")
             + "," + LockedEntry("oAAAAAAB", MasterBase64).Replace("{\"changingEffect\"", "{\"$id\":\"3\",\"isINFRightAttach\":true,\"changingEffect\"") + "]}";
 
-        IReadOnlyList<WirelessLockedDevice> locked = LConnectWirelessConfiguration.ParseLockedDevices(json, "aabbccddeeff")!;
+        IReadOnlyList<WirelessLockedDevice> locked = Locked(json)!;
 
         Assert.Equal(new[] { "a00000000002", "a00000000001" }, locked.Select(d => d.Record.MacText));
         Assert.Equal(4, locked[0].TargetReceiverType);
@@ -461,7 +528,7 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     [InlineData("{\"$id\":\"1\",\"$values\":{}}", "\"$values\" is not a list")]
     [InlineData("{\"$id\":\"1\"}", "is not a list")]
     public void ParseLockedDevices_AnObjectRootWithoutAList_Throws(string json, string reason)
-        => Assert.Contains(reason, Assert.Throws<FormatException>(() => LConnectWirelessConfiguration.ParseLockedDevices(json, "aabbccddeeff")).Message);
+        => Assert.Contains(reason, Assert.Throws<FormatException>(() => Locked(json)).Message);
 
     // CheckLockAndInitData: nothing, an empty list, or a list saved for another master is no lock.
     [Theory]
@@ -470,32 +537,101 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     [InlineData("[]")]
     [InlineData("{\"$id\":\"1\",\"$values\":[]}")]
     public void ParseLockedDevices_NothingSaved_IsNoLock(string json)
-        => Assert.Null(LConnectWirelessConfiguration.ParseLockedDevices(json, "aabbccddeeff"));
+        => Assert.Null(Locked(json));
 
     [Fact]
     public void ParseLockedDevices_AnotherMastersList_IsNoLock()
-        => Assert.Null(LConnectWirelessConfiguration.ParseLockedDevices(
-            "[" + LockedEntry("oAAAAAAB", MasterBase64, masterText: "11:22:33:44:55:66") + "]", "aabbccddeeff"));
+        => Assert.Null(Locked("[" + LockedEntry("oAAAAAAB", MasterBase64, masterText: "11:22:33:44:55:66") + "]"));
 
+    // L-Connect 2.2.1's CheckLockAndInitData also takes a list whose first device was saved in sync
+    // mode (IsSync, serialised since 2.2.1 beside _rx_type, which can then be 0xF0), whatever master
+    // it names.
+    [Fact]
+    public void ParseLockedDevices_AListWhoseFirstDeviceWasInSyncMode_IsALock_WhateverItsMaster() {
+        string synced = LockedEntry("oAAAAAAB", MasterBase64, masterText: "11:22:33:44:55:66")
+            .Replace("\"_rx_type\":3,", "\"_rx_type\":240,\"IsSync\":true,");
+
+        IReadOnlyList<WirelessLockedDevice> locked = Locked("[" + synced + "," + LockedEntry("oAAAAAAC", MasterBase64) + "]")!;
+        Assert.Equal(0xF0, locked[0].Record.ReceiverType);
+        Assert.True(locked[0].IsSync);
+        Assert.False(locked[1].IsSync);
+        Assert.Null(Locked("[" + synced.Replace("\"IsSync\":true", "\"IsSync\":false") + "]"));
+    }
+
+    // fan_num is a byte, saved as RefreshList left it, and the FanNum getter takes ten off a value of
+    // ten or more; L-Connect keeps any byte, so the list is kept, and the count is clamped to the
+    // four slots a record carries, as the list read clamps it.
+    [Theory]
+    [InlineData(4, 4)]
+    [InlineData(5, 4)]
+    [InlineData(9, 4)]
+    [InlineData(10, 0)]
+    [InlineData(12, 2)]
+    [InlineData(15, 4)]
+    [InlineData(255, 4)]
+    public void ParseLockedDevices_AnyFanNumByte_KeepsTheList_WithTheCountClamped(int fanNum, int fanCount)
+        => Assert.Equal(fanCount, Assert.Single(Locked("[" + LockedEntry("oAAAAAAB", MasterBase64, fanNum: fanNum) + "]")!).Record.FanCount);
+
+    // CheckLockAndInitData drops a device whose mac_addr or master_mac_addr is missing or not six
+    // bytes, and is no lock once none is left; it gives one saved without four target speeds 100
+    // in each.
+    [Fact]
+    public void ParseLockedDevices_LeavesOutADeviceWithABadAddress_AndRepairsMissingTargetSpeeds() {
+        var problems = new List<string>();
+        string noAddress = LockedEntry("oAAAAAAC", MasterBase64).Replace("\"mac_addr\":\"oAAAAAAC\",", string.Empty);
+        string shortMaster = LockedEntry("oAAAAAAD", "qrvM3e4=");
+        string noTargets = LockedEntry("oAAAAAAB", MasterBase64).Replace(",\"target_fans_pwm\":\"ZGRkZA==\"", string.Empty);
+        string shortTargets = LockedEntry("oAAAAAAE", MasterBase64).Replace("\"target_fans_pwm\":\"ZGRkZA==\"", "\"target_fans_pwm\":\"MjI=\"");
+        string savedTargets = LockedEntry("oAAAAAAF", MasterBase64).Replace("\"target_fans_pwm\":\"ZGRkZA==\"", "\"target_fans_pwm\":\"MjIyMg==\"");
+
+        IReadOnlyList<WirelessLockedDevice> locked = LConnectWirelessConfiguration.ParseLockedDevices(
+            "[" + noAddress + "," + shortMaster + "," + noTargets + "," + shortTargets + "," + savedTargets + ",null]", "aabbccddeeff", problems)!;
+
+        Assert.Equal(new[] { "a00000000001", "a00000000004", "a00000000005" }, locked.Select(d => d.Record.MacText));
+        Assert.Equal(new byte[] { 100, 100, 100, 100 }, locked[0].TargetPwm);
+        Assert.Equal(new byte[] { 100, 100, 100, 100 }, locked[1].TargetPwm);
+        Assert.Equal(new byte[] { 50, 50, 50, 50 }, locked[2].TargetPwm);
+        Assert.Equal(
+            new[] { "device 0: \"mac_addr\" is missing", "device 1: \"master_mac_addr\" is not 6 bytes", "device 5: \"mac_addr\" is missing" },
+            problems);
+        Assert.Null(Locked("[" + noAddress + "]"));
+    }
+
+    [Fact]
+    public void FindLockedDevices_LogsEachDeviceLeftOut() {
+        File.WriteAllText(
+            Path.Combine(_wireless, "savedDevices.config"),
+            "[" + LockedEntry("oAAAAAAB", MasterBase64) + "," + LockedEntry("oAAAAA==", MasterBase64) + "]");
+
+        Assert.Single(Configuration().FindLockedDevices("aabbccddeeff")!);
+        Assert.Contains(
+            "wireless: locked device list: device 1: \"mac_addr\" is not 6 bytes; that device is left out of the list, as L-Connect leaves it out",
+            _log.Messages);
+    }
+
+    // A device with good addresses but a member that is not what L-Connect writes fails the whole
+    // list, as it fails L-Connect's deserialiser; so does an address that is not base64.
     [Theory]
     [InlineData("{}")]
-    [InlineData("[{}]")]
-    [InlineData("[{\"fan_num\":9}]")]
-    [InlineData("[{\"fan_num\":-1}]")]
+    [InlineData("[{\"mac_addr\":\"oAAAAAAB\",\"master_mac_addr\":\"qrvM3e7/\"}]")]
+    [InlineData("[{\"mac_addr\":\"oAAAAAAB\",\"master_mac_addr\":\"qrvM3e7/\",\"fan_num\":256}]")]
+    [InlineData("[{\"mac_addr\":\"oAAAAAAB\",\"master_mac_addr\":\"qrvM3e7/\",\"fan_num\":-1}]")]
+    [InlineData("[{\"mac_addr\":\"***\"}]")]
     public void ParseLockedDevices_ThatIsNotWhatLConnectWrites_Throws(string json)
-        => Assert.Throws<FormatException>(() => LConnectWirelessConfiguration.ParseLockedDevices(json, "aabbccddeeff"));
+        => Assert.Throws<FormatException>(() => Locked(json));
 
     [Fact]
     public void ParseLockedDevices_AByteOutOfRange_OrAFirstEntryWithNoMaster_Throws() {
         string badChannel = LockedEntry("oAAAAAAB", MasterBase64).Replace("\"channel\":8", "\"channel\":300");
         string negativeChannel = LockedEntry("oAAAAAAB", MasterBase64).Replace("\"channel\":8", "\"channel\":-1");
-        Assert.Throws<FormatException>(() => LConnectWirelessConfiguration.ParseLockedDevices("[" + negativeChannel + "]", "aabbccddeeff"));
+        Assert.Throws<FormatException>(() => Locked("[" + negativeChannel + "]"));
         string noMaster = LockedEntry("oAAAAAAB", MasterBase64).Replace("\"MasterMacStr\":\"aa:bb:cc:dd:ee:ff\",", string.Empty);
 
-        Assert.Throws<FormatException>(() => LConnectWirelessConfiguration.ParseLockedDevices("[" + badChannel + "]", "aabbccddeeff"));
-        Assert.Throws<FormatException>(() => LConnectWirelessConfiguration.ParseLockedDevices("[" + noMaster + "]", "aabbccddeeff"));
-        Assert.Throws<ArgumentNullException>(() => LConnectWirelessConfiguration.ParseLockedDevices(null!, "aabbccddeeff"));
-        Assert.Throws<ArgumentNullException>(() => LConnectWirelessConfiguration.ParseLockedDevices("[]", null!));
+        Assert.Throws<FormatException>(() => Locked("[" + badChannel + "]"));
+        Assert.Throws<FormatException>(() => Locked("[" + noMaster + "]"));
+        Assert.Throws<ArgumentNullException>(() => LConnectWirelessConfiguration.ParseLockedDevices(null!, "aabbccddeeff", new List<string>()));
+        Assert.Throws<ArgumentNullException>(() => LConnectWirelessConfiguration.ParseLockedDevices("[]", null!, new List<string>()));
+        Assert.Throws<ArgumentNullException>(() => LConnectWirelessConfiguration.ParseLockedDevices("[]", "aabbccddeeff", null!));
     }
 
     // ---------- the LCD FLEX fan screen settings (the WirelessLCD document) ----------
@@ -590,8 +726,8 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     }
 
     // addWirelessLCDConfigIfApplicable creates a config with a fresh TemplateParams (themes 0,
-    // brightness 0, rotation 3), which is what a document without one reads as; a brightness of 0
-    // is sent as 60.
+    // brightness 100 since L-Connect 2.2.1, rotation 3), which is what a document without one
+    // reads as.
     [Fact]
     public void ParseFanScreenSettings_AConfigWithoutATemplate_IsAFreshOne() {
         WirelessFanScreenPresentation presentation = Assert.Contains(
@@ -600,13 +736,32 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
 
         Assert.Equal(new byte[4], Enumerable.Range(0, 4).Select(presentation.ThemeOf));
         Assert.Equal(new byte[4], Enumerable.Range(0, 4).Select(presentation.DataSourceOf));
-        Assert.Equal(60, presentation.Brightness);
+        Assert.Equal(100, presentation.Brightness);
         Assert.Equal(2, presentation.Direction); // rotation 3
+    }
+
+    // L-Connect 2.2.1: migrateWirelessLCDBrightness turns a brightness of 0 the user never set
+    // (IsBrightnessConfigured false or absent) into 100 on load; once configured, applyWirelessLCDMode
+    // sends the saved value, 0 included. A template saved without a brightness has the default 100.
+    [Theory]
+    [InlineData("\"Brightness\":0,\"IsBrightnessConfigured\":true", 0)]
+    [InlineData("\"Brightness\":0,\"IsBrightnessConfigured\":false", 100)]
+    [InlineData("\"Brightness\":0", 100)]
+    [InlineData("\"Brightness\":40", 40)]
+    [InlineData("\"Brightness\":40,\"IsBrightnessConfigured\":true", 40)]
+    [InlineData("\"Rotation\":3", 100)]
+    public void ParseFanScreenSettings_ReadsTheBrightnessAsLConnect221Sends(string template, int expected) {
+        WirelessFanScreenPresentation presentation = Assert.Contains(
+            "aabbccddeeff",
+            LConnectWirelessConfiguration.ParseFanScreenSettings("{\"Data\":{\"aabbccddeeff\":{\"TemplateParams\":{" + template + "}}}}", new List<string>()));
+
+        Assert.Equal(expected, presentation.Brightness);
     }
 
     [Theory]
     [InlineData("\"Theme2\":6", "\"Theme2\":256", "\"Theme2\" is not a byte.")]
     [InlineData("\"Brightness\":80", "\"Brightness\":-1", "\"Brightness\" is not a byte.")]
+    [InlineData("\"Brightness\":80", "\"Brightness\":80,\"IsBrightnessConfigured\":1", "\"IsBrightnessConfigured\" is missing or of the wrong type.")]
     [InlineData("\"Rotation\":1", "\"Rotation\":\"3\"", "\"Rotation\" is missing or of the wrong type.")]
     [InlineData("\"FanDataSourceIndex\":11", "\"FanDataSourceIndex\":300", "\"FanDataSourceIndex\" is not a byte.")]
     [InlineData("\"FanThemeIndex\":6,", "\"FanThemeIndex\":true,", "\"FanThemeIndex\" is missing or of the wrong type.")]

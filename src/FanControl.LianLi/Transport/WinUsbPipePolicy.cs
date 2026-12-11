@@ -24,9 +24,12 @@ internal sealed class WinUsbPipePolicy {
     private const uint PumpReadTimeoutMilliseconds = 200;
 
     // WinUsbLed.SendAndRead: writer.Write(sendBytes, 2000), since the receiver has to gather the
-    // chain's RF state to answer, then Led_Read with its default 100 ms.
+    // chain's RF state to answer. L-Connect 2.2.1 waits 300 ms for the status reply
+    // (GetLedStatus's SendAndReadStrict(array, 300)) and 100 ms for any other; the IN pipe has one
+    // timeout, so the plugin gives every reply the status read's 300 ms, which costs 200 ms more
+    // only for a speed reply that never comes.
     private const uint FlexReceiverWriteTimeoutMilliseconds = 2000;
-    private const uint FlexReceiverReadTimeoutMilliseconds = 100;
+    private const uint FlexReceiverReadTimeoutMilliseconds = 300;
 
     private WinUsbPipePolicy(uint writeTimeoutMilliseconds, uint readTimeoutMilliseconds, bool readsWholeReply) {
         WriteTimeoutMilliseconds = writeTimeoutMilliseconds;
@@ -42,7 +45,7 @@ internal sealed class WinUsbPipePolicy {
     public static WinUsbPipePolicy PumpMcu { get; } =
         new WinUsbPipePolicy(PumpWriteTimeoutMilliseconds, PumpReadTimeoutMilliseconds, readsWholeReply: false);
 
-    /// <summary>A FLEX or P28 V2 chain's USB receiver: 2000 ms per write, 100 ms for its one reply packet.</summary>
+    /// <summary>A FLEX or P28 V2 chain's USB receiver: 2000 ms per write, 300 ms for its one reply packet.</summary>
     public static WinUsbPipePolicy FlexReceiver { get; } =
         new WinUsbPipePolicy(FlexReceiverWriteTimeoutMilliseconds, FlexReceiverReadTimeoutMilliseconds, readsWholeReply: false);
 

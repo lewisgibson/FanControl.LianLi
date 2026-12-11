@@ -16,9 +16,11 @@ namespace FanControl.LianLi.Devices;
 /// <item>a device heard for the first time is appended; if it names this master it is taken as bound,
 /// its receiver slot remembered and its targets started from what it reports;</item>
 /// <item>a device's countdown restarts whenever it is heard, and counts down on every read for
-/// every device but a Lancool 217, bound or not; every one whose countdown has run out is dropped
-/// from the table before the read goes out, so a device that comes back is appended as new and
-/// numbered last, as L-Connect numbers it;</item>
+/// every device, bound or not, but a Lancool 217, a V150 and a device in sync mode
+/// (<see cref="WirelessDevice.IsSync"/>: last heard on the receiver slot
+/// <see cref="WirelessProtocol.SyncReceiverType"/>, or saved in sync mode on the locked list); every one whose countdown has run out is dropped from the table before the read
+/// goes out, so a device that comes back is appended as new and numbered last, as L-Connect
+/// numbers it;</item>
 /// <item>a bound device that shares its receiver slot with another of this master's devices more than
 /// four reads running is either a ghost - an address that differs from the other's only in a first
 /// byte of 1, which L-Connect removes and never re-adds - or a conflict L-Connect would resolve by unbinding.</item>
@@ -90,7 +92,7 @@ internal sealed class WirelessDeviceTable {
 
         _devices.Clear();
         foreach (WirelessLockedDevice saved in locked) {
-            var device = new WirelessDevice(saved.Record);
+            var device = new WirelessDevice(saved.Record) { IsSync = saved.IsSync };
             device.TakeAsBound(saved.TargetReceiverType, saved.TargetPwm);
             _devices.Add(device);
         }
@@ -99,8 +101,9 @@ internal sealed class WirelessDeviceTable {
     }
 
     /// <summary>
-    /// Stop keeping the locked list, as L-Connect does once none of its devices names this master
-    /// any more (<c>RFController.LockDevice(false)</c>); from the next read the table works as usual.
+    /// Stop keeping the locked list, as L-Connect does once none of its devices names this master or
+    /// the sync box any more (<c>RFController.LockDevice(false)</c>); from the next read the table
+    /// works as usual.
     /// </summary>
     public void Unlock() => IsLocked = false;
 
@@ -156,10 +159,13 @@ internal sealed class WirelessDeviceTable {
         }
 
         // RefreshList counts the read down before it is even sent, for every device but a Lancool
-        // 217 (RecType[0] != LC217), and drops whatever has run out before the request goes out, so a
-        // read that then fails still drops. A locked list drops nothing.
+        // 217, a V150 and a device in sync mode (2.2.1: RecType[0] != LC217 && != V150 && !IsSync;
+        // 2.1.29 counted the V150 down too), and drops whatever has run out before the request goes
+        // out, so a read that then fails still drops. A locked list drops nothing. Both removal
+        // passes also skip a device in sync mode, which never counts down and is at its full
+        // countdown whenever it was heard, so the countdown alone keeps it.
         foreach (WirelessDevice device in _devices) {
-            if (device.Kind != WirelessDeviceKind.CaseFans) {
+            if (CountsDown(device)) {
                 device.Live--;
             }
 
@@ -246,6 +252,11 @@ internal sealed class WirelessDeviceTable {
 
         return conflict;
     }
+
+    private static bool CountsDown(WirelessDevice device)
+        => device.Kind != WirelessDeviceKind.CaseFans
+            && device.Kind != WirelessDeviceKind.V150
+            && !device.IsSync;
 
     private void HearMaster(WirelessDeviceRecord record) {
         foreach (WirelessMaster master in _masters) {

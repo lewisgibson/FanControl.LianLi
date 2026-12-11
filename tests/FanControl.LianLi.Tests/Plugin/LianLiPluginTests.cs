@@ -932,7 +932,7 @@ public class LianLiPluginTests {
         plugin.Load(container);
 
         Assert.Empty(container.ControlSensors);
-        Assert.Contains(logger.Messages, m => m.Contains("open failed for fake/flex: the receiver answered the status request with 00, not its status"));
+        Assert.Contains(logger.Messages, m => m.Contains("open failed for fake/flex: the receiver answered the status request with no address, not its status"));
         Assert.True(Assert.Single(enumerator.Opened).IsDisposed);
     }
 
