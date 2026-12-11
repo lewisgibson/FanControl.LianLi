@@ -11,23 +11,26 @@ public sealed class DeviceCallThreadTests {
     private static readonly Action<Exception> NoLateFailure =
         failure => throw new InvalidOperationException("Unexpected late failure: " + failure.Message);
 
-    private static int RunOn(DeviceCallThreadPool pool) {
-        int threadId = 0;
+    // The thread itself, not its managed id: an id is reused once its thread has ended, so a new
+    // thread can carry the id of one given up on.
+    private static Thread RunOn(DeviceCallThreadPool pool) {
+        Thread? thread = null;
         Assert.True(BoundedDeviceCall.TryRun(
-            _ => threadId = Environment.CurrentManagedThreadId, 5000, () => { }, NoLateFailure, () => { }, new FakeThreadCanceller(), pool));
-        return threadId;
+            _ => thread = Thread.CurrentThread, 5000, () => { }, NoLateFailure, () => { }, new FakeThreadCanceller(), pool));
+        Assert.NotNull(thread);
+        return thread;
     }
 
     [Fact]
     public void ACallThatReturnsInTime_LeavesItsThreadForTheNextCall() {
         var pool = new DeviceCallThreadPool(DeviceCallThreadPool.DefaultMaximumIdle);
 
-        int first = RunOn(pool);
+        Thread first = RunOn(pool);
         Assert.Equal(1, pool.IdleCount);
-        int second = RunOn(pool);
+        Thread second = RunOn(pool);
 
-        Assert.Equal(first, second);
-        Assert.NotEqual(Environment.CurrentManagedThreadId, first);
+        Assert.Same(first, second);
+        Assert.NotSame(Thread.CurrentThread, first);
         Assert.Equal(1, pool.IdleCount);
     }
 
@@ -36,11 +39,11 @@ public sealed class DeviceCallThreadTests {
         var pool = new DeviceCallThreadPool(DeviceCallThreadPool.DefaultMaximumIdle);
         using var release = new ManualResetEventSlim(false);
         using var returned = new ManualResetEventSlim(false);
-        int abandonedId = 0;
+        Thread? abandoned = null;
 
         bool completed = BoundedDeviceCall.TryRun(
             _ => {
-                abandonedId = Environment.CurrentManagedThreadId;
+                abandoned = Thread.CurrentThread;
                 release.Wait(TimeSpan.FromSeconds(5), CancellationToken.None);
             },
             50,
@@ -54,7 +57,8 @@ public sealed class DeviceCallThreadTests {
         release.Set();
         Assert.True(returned.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
         Assert.Equal(0, pool.IdleCount);
-        Assert.NotEqual(abandonedId, RunOn(pool));
+        Assert.NotNull(abandoned);
+        Assert.NotSame(abandoned, RunOn(pool));
     }
 
     [Fact]
