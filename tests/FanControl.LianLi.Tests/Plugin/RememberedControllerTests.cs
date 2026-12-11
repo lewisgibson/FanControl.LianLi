@@ -67,6 +67,22 @@ public sealed class RememberedControllerTests {
         Assert.Throws<ArgumentNullException>(() => remembered.Without(null!));
     }
 
+    // A controller running and answering has the sensors its build reported seen now; the rest keep
+    // their times, and an id it does not have is not added.
+    [Fact]
+    public void Seen_MovesOnlyTheNamedSensorsItHas_ToNow() {
+        var remembered = new RememberedController(Plan(), 3, new FakeFanDevice("c0", "c1"), Now);
+        DateTime later = Now + TimeSpan.FromDays(10);
+
+        RememberedController seen = remembered.Seen(new[] { "c0", "other" }, later);
+
+        Assert.Equal(later, seen.LastSeenUtc("c0"));
+        Assert.Equal(Now, seen.LastSeenUtc("c1"));
+        Assert.Equal(remembered.Ids, seen.Ids);
+        Assert.Equal(3, seen.Index);
+        Assert.Throws<ArgumentNullException>(() => remembered.Seen(null!, later));
+    }
+
     [Fact]
     public void ForADeviceWithoutTemperatures_HasNone() {
         // A wired controller measures no temperatures at all.
@@ -178,6 +194,49 @@ public sealed class RememberedControllerTests {
         Assert.Empty(pruned.Temperatures);
         Assert.Equal(4, pruned.Index);
         Assert.Equal(Now.AddDays(-1), pruned.LastSeenUtc("b"));
+    }
+
+    // Time the plugin was not running counts towards no window, so a restore moves every sensor's
+    // time on by it; one already so far ahead it cannot move stays where it is.
+    // A sensor seen before the plugin last ran is moved on by the time since; one at or after it (here
+    // a damaged time at the end of the calendar) is taken as now, never moved past it.
+    [Fact]
+    public void Shifted_MovesEverySensorsTimeOn_KeepingEverythingElse() {
+        var seen = new Dictionary<string, DateTime>(StringComparer.Ordinal) {
+            ["a"] = Now.AddDays(-50),
+            ["a/fan"] = DateTime.MaxValue,
+        };
+        var remembered = new RememberedController(
+            Plan(),
+            4,
+            new[] { new ChannelDescriptor("a", "n", "a/fan", "n") },
+            new[] { new FanSpeedDescriptor("a/fan", "n") },
+            Array.Empty<TemperatureDescriptor>(),
+            seen);
+
+        RememberedController shifted = remembered.Shifted(Now.AddDays(-40), Now);
+
+        Assert.Equal(Now.AddDays(-10), shifted.LastSeenUtc("a"));
+        Assert.Equal(Now, shifted.LastSeenUtc("a/fan"));
+        Assert.Equal(4, shifted.Index);
+        Assert.Same(remembered.Plan, shifted.Plan);
+        Assert.Equal(remembered.Ids, shifted.Ids);
+    }
+
+    // With the clock behind when the plugin last ran (it went back since), nothing is moved on, and a
+    // time still ahead of now is taken as now.
+    [Theory]
+    [InlineData(-5, -5)]  // before now: as it is
+    [InlineData(2, 0)]    // after now, before the last run: now
+    [InlineData(10, 0)]   // at the last run: now
+    public void ShiftedTime_WithTheClockBehindTheLastRun_MovesNothingOn_AndNothingPastNow(int seenDays, int expectedDays) {
+        Assert.Equal(Now.AddDays(expectedDays), RememberedController.ShiftedTime(Now.AddDays(seenDays), Now.AddDays(10), Now));
+    }
+
+    [Fact]
+    public void ShiftedTime_OfTheEndOfTheCalendar_IsNow_AndDoesNotOverflow() {
+        Assert.Equal(Now, RememberedController.ShiftedTime(DateTime.MaxValue, Now.AddDays(-400), Now));
+        Assert.Equal(Now, RememberedController.ShiftedTime(DateTime.MaxValue, DateTime.MaxValue, Now));
     }
 
     [Fact]

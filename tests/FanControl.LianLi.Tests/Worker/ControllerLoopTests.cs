@@ -21,6 +21,27 @@ public sealed class ControllerLoopTests {
         Assert.True(device.IsDisposed);
     }
 
+    // Answering is the last poll going through: not before the first, and not after one that failed,
+    // whatever the apply does.
+    [Fact]
+    public void IsAnswering_FollowsTheLastPoll() {
+        var device = new FakeFanDevice("c0");
+        using var loop = new ControllerLoop(0, device, new FakeLogger(), 1000, _clock);
+        Assert.False(loop.IsAnswering);
+
+        device.ApplyFault = new InvalidOperationException("apply");
+        loop.Tick();
+        Assert.True(loop.IsAnswering);
+
+        device.PollFault = new InvalidOperationException("poll");
+        loop.Tick();
+        Assert.False(loop.IsAnswering);
+
+        device.PollFault = null;
+        loop.Tick();
+        Assert.True(loop.IsAnswering);
+    }
+
     [Fact]
     public void Started_StoppingWaitsForTheLoop_ThenReleasesTheController() {
         var device = new FakeFanDevice("c0");

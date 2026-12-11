@@ -208,6 +208,58 @@ internal sealed class RememberedController {
     }
 
     /// <summary>
+    /// This controller with the sensors in <paramref name="ids"/> it has seen at
+    /// <paramref name="nowUtc"/>: the controller is running and answering, and they are the ones its
+    /// latest build reported. An id it no longer has (another controller claimed it) is not added,
+    /// and the rest keep their times.
+    /// </summary>
+    public RememberedController Seen(IEnumerable<string> ids, DateTime nowUtc) {
+        if (ids is null) {
+            throw new ArgumentNullException(nameof(ids));
+        }
+
+        var seen = new Dictionary<string, DateTime>(_seenUtc, StringComparer.Ordinal);
+        foreach (string id in ids) {
+            if (seen.ContainsKey(id)) {
+                seen[id] = nowUtc;
+            }
+        }
+
+        return new RememberedController(Plan, Index, Channels, FanSpeeds, Temperatures, seen);
+    }
+
+    /// <summary>
+    /// This controller with every sensor's last-seen time moved on by the time the plugin was not
+    /// running, from <paramref name="lastRanUtc"/> to <paramref name="nowUtc"/>, which counts towards no
+    /// window (<see cref="ShiftedTime"/>).
+    /// </summary>
+    public RememberedController Shifted(DateTime lastRanUtc, DateTime nowUtc) {
+        var seen = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, DateTime> sensor in _seenUtc) {
+            seen[sensor.Key] = ShiftedTime(sensor.Value, lastRanUtc, nowUtc);
+        }
+
+        return new RememberedController(Plan, Index, Channels, FanSpeeds, Temperatures, seen);
+    }
+
+    /// <summary>
+    /// <paramref name="seenUtc"/> moved on by the time from <paramref name="lastRanUtc"/>, when the
+    /// plugin last ran, to <paramref name="nowUtc"/>. A time at or after <paramref name="lastRanUtc"/>
+    /// is taken as now: it was seen as the plugin last ran, or is one the file should not hold (a
+    /// damaged time, or one from a clock that was ahead). Nothing comes out later than now, so no time
+    /// is moved past <see cref="DateTime.MaxValue"/> and a controller is never kept for a time to come.
+    /// </summary>
+    public static DateTime ShiftedTime(DateTime seenUtc, DateTime lastRanUtc, DateTime nowUtc) {
+        if (seenUtc >= lastRanUtc) {
+            return nowUtc;
+        }
+
+        // seenUtc is before lastRanUtc, so with the clock gone on since, the sum is before now.
+        DateTime shifted = nowUtc > lastRanUtc ? seenUtc + (nowUtc - lastRanUtc) : seenUtc;
+        return shifted > nowUtc ? nowUtc : shifted;
+    }
+
+    /// <summary>
     /// This controller without the sensors no build has reported for longer than
     /// <paramref name="forgetAfter"/> at <paramref name="nowUtc"/>.
     /// </summary>

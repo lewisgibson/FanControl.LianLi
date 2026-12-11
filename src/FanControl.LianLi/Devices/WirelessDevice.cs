@@ -63,6 +63,14 @@ internal sealed class WirelessDevice {
     /// </summary>
     public byte TargetReceiverType { get; set; }
 
+    /// <summary>
+    /// Whether <see cref="TargetReceiverType"/> came from L-Connect's locked list as a value that was
+    /// never a slot (<see cref="WirelessProtocol.IsAssignedReceiverType"/>: the 254 <c>RfDevice</c>
+    /// starts with, or the 0 <c>unBind</c> leaves): it is not sent, and the first record naming this
+    /// master gives the device its target, as a device first heard is given it.
+    /// </summary>
+    public bool IsTargetReceiverTypeUnset { get; set; }
+
     /// <summary>L-Connect's <c>target_fans_pwm</c>: the four slot PWMs the device should be running, starting from what it reported when taken as bound.</summary>
     public byte[] TargetPwm { get; } = new byte[WirelessProtocol.SlotsPerGroup];
 

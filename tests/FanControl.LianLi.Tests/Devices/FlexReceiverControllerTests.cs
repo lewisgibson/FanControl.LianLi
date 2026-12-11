@@ -84,6 +84,9 @@ public sealed class FlexReceiverControllerTests {
 
         public void RadioTakes() => State.RecordBoundDevices(RadioOwner, new[] { MacText });
 
+        /// <summary>The log without the build's one dump of the first status reply, which has its own test.</summary>
+        public List<string> Lines => Logger.Messages.Where(m => !m.Contains(" status reply: ", StringComparison.Ordinal)).ToList();
+
         public void RadioLetsGo() => State.ForgetBoundDevices(RadioOwner);
     }
 
@@ -193,7 +196,7 @@ public sealed class FlexReceiverControllerTests {
             new[] {
                 "F0:a1b2c3d4e5f6 answers the status request with 00 a1 b2 c3 d4 e5 f6 11 22 33 44 55 66, not its echo; taken, as L-Connect 2.2.1 takes it (said once)",
             },
-            rig.Logger.Messages);
+            rig.Lines);
     }
 
     // The build itself says it, before any poll.
@@ -207,19 +210,21 @@ public sealed class FlexReceiverControllerTests {
     }
 
     // At the build no address is known yet, so a non-echo reply is a stray packet unless the status
-    // asked for again at once names the same receiver: one that does not fails the build, which is
-    // retried as a new controller, and nothing is logged for it.
+    // asked for again at once names the same receiver: one that does not fails that attempt, and the
+    // build fails once all three have, to be retried as a new controller, with nothing logged for it.
     [Fact]
     public void Constructor_RefusesAStatusThatDoesNotEchoTheCommand_WhenTheNextReadDoesNotNameTheSameReceiver() {
         Rig rig = NewRig(Status(2, 800, 810));
         rig.Transport.ReplyFor = null;
-        rig.Transport.ReadReplies.Enqueue(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x13, 1, 1));
-        rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x12, 1, 1));
+        for (int attempt = 0; attempt < 3; attempt++) {
+            rig.Transport.ReadReplies.Enqueue(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 1, 1));
+            rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x12, 1, 1));
+        }
 
         IOException refused = Assert.Throws<IOException>(() => rig.Build());
 
         Assert.Equal("the receiver answered the status request without its echo, and did not name the same receiver again; not taken as its status", refused.Message);
-        Assert.Equal(2, rig.Transport.Writes.Count(w => w[0] == 0x12));
+        Assert.Equal(6, rig.Transport.Writes.Count(w => w[0] == 0x12));
         Assert.Empty(rig.Logger.Messages);
     }
 
@@ -234,7 +239,7 @@ public sealed class FlexReceiverControllerTests {
         FlexReceiverController controller = rig.Build();
 
         Assert.Equal(MacText, controller.MacText);
-        Assert.Empty(rig.Logger.Messages); // the reply taken echoed
+        Assert.Empty(rig.Lines); // the reply taken echoed
     }
 
     // Once the address is known, a status that does not echo the command but names it is taken,
@@ -263,7 +268,7 @@ public sealed class FlexReceiverControllerTests {
         rig.Transport.Clear();
         const string refused = "the receiver answered the status request without its echo, naming another receiver, and did not name it again; not taken as its status";
 
-        rig.Transport.ReadReplies.Enqueue(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x13, 1, 1));
+        rig.Transport.ReadReplies.Enqueue(Status(OtherMac, new byte[] { 51, 51, 0, 0 }, 2, 0x45, 1, 1));
         rig.Transport.ReadReplies.Enqueue(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 1, 1));
         Assert.Equal(refused, Assert.Throws<IOException>(controller.PollRpm).Message);
         Assert.Equal(2, rig.Transport.Writes.Count);
@@ -277,9 +282,9 @@ public sealed class FlexReceiverControllerTests {
         Assert.Empty(rig.Changes);
         Assert.Equal(
             new[] {
-                "F0:a1b2c3d4e5f6: a status reply was refused (" + refused + "); it began 13 a1 b2 c3 d4 e5 00 11 22 33 44 55 66 (said once)",
+                "F0:a1b2c3d4e5f6: a status reply was refused (" + refused + "); it began 45 a1 b2 c3 d4 e5 00 11 22 33 44 55 66 (said once)",
             },
-            rig.Logger.Messages);
+            rig.Lines);
     }
 
     // Two non-echo replies naming the same other address are that receiver's: the path is given
@@ -319,7 +324,7 @@ public sealed class FlexReceiverControllerTests {
             new[] {
                 "F0:a1b2c3d4e5f6: a status reply was refused (the receiver answered the status request with no address, not its status); it began 12 00 00 00 00 00 00 09 00 00 00 00 00 (said once)",
             },
-            rig.Logger.Messages);
+            rig.Lines);
     }
 
     [Fact]
@@ -1073,7 +1078,8 @@ public sealed class FlexReceiverControllerTests {
 
             reads++;
             if (reads % 3 == 0) {
-                return new byte[] { (byte)reads };
+                // Never 0x12 or 0x13: a reply echoing the other command is a slip, drained (its own tests).
+                return new byte[] { (byte)(reads | 0x80) };
             }
 
             var other = new byte[] { 0x02, (byte)(reads >> 16), (byte)(reads >> 8), (byte)reads, 0x5A, 0xA5 };
@@ -1091,6 +1097,66 @@ public sealed class FlexReceiverControllerTests {
         }, LongRun.Since(rig.Logger, startup));
         Assert.True(controller.IsDrivingChain);
         Assert.Empty(rig.Changes);
+    }
+
+    // A receiver that stops answering for an hour, its handle fine, then answers again: the failures
+    // once each and their recovery, and nothing of the pipe, since a drain that finds nothing is silent.
+    [Fact]
+    public void LogVolume_AnHourOfMissingReplies_AndTheirRecovery_WriteTheFailuresOnce_AndNoDrain() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        var clock = new FakeClock();
+        var logger = new FakeLogger();
+        FlexReceiverController controller = Built(device, clock, logger);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+
+        device.Answers = false;
+        LongRun.Run(loop, clock, LongRun.Hour, tick => controller.SetTarget(0, LongRun.MovingDuty(tick) ?? 50));
+        device.Answers = true;
+        LongRun.Run(loop, clock, LongRun.Hour);
+
+        LongRun.AssertLines(new[] {
+            "apply err C0: WinUSB interrupt-IN read returned no data.",
+            "poll err C0: WinUSB interrupt-IN read returned no data.",
+            "apply C0 recovered after *", // the apply side fails only on the ticks it has a speed to send
+            "poll C0 recovered after 3600 failed tick(s)",
+        }, LongRun.Since(logger, startup));
+    }
+
+    // A receiver one of whose replies comes late every ten seconds, all day: each slip is one failed
+    // poll and one drain, the first three runs of each in an hour logged in full, then one line an
+    // hour for each, and nothing once the replies come on time.
+    [Fact]
+    public void LogVolume_AReplyLateEveryTenSeconds_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        var clock = new FakeClock();
+        var logger = new FakeLogger();
+        FlexReceiverController controller = Built(device, clock, logger);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, clock, late => device.LateReplies = late ? 1 : 0);
+
+        var expected = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            expected.Add("poll err C0: WinUSB interrupt-IN read returned no data.");
+            expected.Add(DrainedLine);
+            expected.Add(InTurnLine);
+            expected.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+
+        List<string> loopLines = LongRun.FlappingDayLines(Array.Empty<string>(), "poll: WinUSB interrupt-IN read returned no data.");
+        List<string> drains = LongRun.RunLogDayLines(Array.Empty<string>(), "F0", "reply order: replies left over");
+        for (int hour = 0; hour < loopLines.Count; hour++) {
+            expected.Add(loopLines[hour]);
+            expected.Add(drains[hour]);
+        }
+
+        LongRun.AssertLines(expected, LongRun.Since(logger, startup));
     }
 
     [Fact]
@@ -1111,6 +1177,198 @@ public sealed class FlexReceiverControllerTests {
         Assert.Throws<ArgumentNullException>(() => new FlexReceiverController(0, rig.Transport, FlexReceiverFamily.TlFlex, rig.Clock, null!, rig.State));
         Assert.Throws<ArgumentNullException>(() => new FlexReceiverController(0, rig.Transport, FlexReceiverFamily.TlFlex, rig.Clock, rig.Logger, null!));
         Assert.Throws<ArgumentNullException>(() => rig.Build().ReplayOnReconnect(null!));
+    }
+
+    // ---------- a reply that comes late or out of turn (L-Connect's ReadFlush) ----------
+
+    // A receiver whose IN endpoint holds each reply until a read takes it: the status request answered
+    // with status, the speed taken.
+    private static FakeOnePacketDevice Receiver(byte[] status)
+        => new FakeOnePacketDevice { Answer = written => written[0] == 0x12 ? status : SpeedTaken };
+
+    private static FlexReceiverController Built(FakeOnePacketDevice device, FakeClock clock, FakeLogger logger, WirelessProcessState? state = null) {
+        var controller = new FlexReceiverController(0, device, FlexReceiverFamily.TlFlex, clock, logger, state ?? new WirelessProcessState());
+        controller.SettleOwnership();
+        return controller;
+    }
+
+    private const string DrainedLine = "F0:a1b2c3d4e5f6: 1 reply packet(s) left over from earlier commands were drained from the receiver's pipe, as L-Connect drains it after every reply";
+    private const string InTurnLine = "F0:a1b2c3d4e5f6: the receiver's replies are in turn again";
+
+    // One status reply that comes after its read has given up stays in the endpoint. Without a drain
+    // every later exchange reads the reply to the command before it, for good; the next exchange
+    // drains it, so one late reply costs one exchange, as it costs L-Connect.
+    [Fact]
+    public void OneLateStatusReply_IsDrainedBeforeTheNextExchange_AndEveryLaterReplyIsInTurn() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        var clock = new FakeClock();
+        var logger = new FakeLogger();
+        FlexReceiverController controller = Built(device, clock, logger);
+        controller.SetTarget(0, 50);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.ApplyPending();
+        controller.PollRpm();
+
+        device.LateReplies = 1;
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.ApplyPending();
+        Assert.IsType<DeviceReplyMissingException>(Record.Exception(controller.PollRpm));
+
+        device.Answer = written => written[0] == 0x12 ? Status(2, 1500, 1450) : SpeedTaken;
+        controller.SetTarget(0, 60);
+        for (int tick = 0; tick < 10; tick++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            controller.ApplyPending();
+            controller.PollRpm();
+        }
+
+        Assert.Equal(1500f, controller.GetRpm(0));
+        Assert.Empty(device.Endpoint);
+        Assert.Equal(new[] { DrainedLine, InTurnLine }, logger.Messages.Where(m => m.Contains("pipe", StringComparison.Ordinal) || m.Contains("in turn", StringComparison.Ordinal)));
+    }
+
+    // A status reply already waiting when the receiver is opened is taken at the build; the speed
+    // command then reads the status the build asked for, which is a slip: refused, and the poll after
+    // it drains the speed's own reply before it asks for the status.
+    [Fact]
+    public void AStatusLeftInThePipeBeforeTheBuild_IsCaughtUpWith_AtTheFirstSpeed() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        device.Endpoint.Enqueue(Status(2, 900, 900));
+        var clock = new FakeClock();
+        var logger = new FakeLogger();
+        FlexReceiverController controller = Built(device, clock, logger);
+        controller.SetTarget(0, 50);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("a1b2c3d4e5f6 refused the speed write: reply 12 a1", Assert.Throws<IOException>(controller.ApplyPending).Message);
+        controller.PollRpm();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.ApplyPending();
+        controller.PollRpm();
+
+        Assert.Equal(1200f, controller.GetRpm(0));
+        Assert.Empty(device.Endpoint);
+        Assert.Equal(new[] { DrainedLine, InTurnLine }, logger.Messages.Where(m => m.Contains("pipe", StringComparison.Ordinal) || m.Contains("in turn", StringComparison.Ordinal)));
+        Assert.Single(logger.Messages, m => m.StartsWith("Set F0:", StringComparison.Ordinal));
+    }
+
+    // A receiver that stops answering leaves nothing in the pipe: every exchange's drain finds nothing,
+    // and only the failure itself is logged.
+    [Fact]
+    public void AReceiverThatStopsAnswering_DrainsNothing_AndSaysNothingOfThePipe() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        var clock = new FakeClock();
+        var logger = new FakeLogger();
+        FlexReceiverController controller = Built(device, clock, logger);
+
+        device.Answers = false;
+        Assert.Throws<DeviceReplyMissingException>(controller.PollRpm);
+        Assert.Throws<DeviceReplyMissingException>(controller.PollRpm);
+        device.Answers = true;
+        controller.PollRpm();
+
+        Assert.Equal(6, device.Reads); // the build, a miss, a drain that found nothing and a miss, a drain that found nothing and the status
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("pipe", StringComparison.Ordinal) || m.Contains("in turn", StringComparison.Ordinal));
+    }
+
+    // L-Connect asks a receiver for its status again every round until one is valid; the build asks
+    // up to three times, so a first reply that comes late does not leave the receiver unbuilt until
+    // FanControl's next refresh. The late reply is drained before the second request.
+    [Fact]
+    public void Constructor_AFirstStatusReplyThatIsLate_IsAskedForAgain_AndSaysSo() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        device.LateReplies = 1;
+        var logger = new FakeLogger();
+
+        FlexReceiverController controller = Built(device, new FakeClock(), logger);
+
+        Assert.Equal(MacText, controller.MacText);
+        Assert.Equal(1200f, controller.GetRpm(0));
+        Assert.Equal(2, device.Writes.Count);
+        Assert.Empty(device.Endpoint);
+        Assert.Equal(
+            "F0:a1b2c3d4e5f6 answered the status request at attempt 2 of 3; the first failed: WinUSB interrupt-IN read returned no data.",
+            logger.Messages[0]);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("pipe", StringComparison.Ordinal)); // a drain at the build is not logged
+    }
+
+    // A speed reply left in the pipe is read for the build's first status request: refused, and a slip,
+    // so the second request drains the status waiting behind it first.
+    [Fact]
+    public void Constructor_ASpeedReplyLeftInThePipe_IsDrained_AndTheStatusAskedForAgain() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        device.Endpoint.Enqueue(SpeedTaken);
+        var logger = new FakeLogger();
+
+        FlexReceiverController controller = Built(device, new FakeClock(), logger);
+
+        Assert.Equal(MacText, controller.MacText);
+        Assert.Empty(device.Endpoint);
+        Assert.Equal(
+            "F0:a1b2c3d4e5f6 answered the status request at attempt 2 of 3; the first failed: the receiver answered the status request with no address, not its status",
+            logger.Messages[0]);
+    }
+
+    // Two failures before the status comes: the line names the first, not the one just before it.
+    [Fact]
+    public void Constructor_AStatusAnsweredAtTheLastAttempt_NamesTheFirstFailure() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        device.Endpoint.Enqueue(SpeedTaken);
+        int requests = 0;
+        device.LateReplyFor = _ => ++requests == 2;
+        var logger = new FakeLogger();
+
+        FlexReceiverController controller = Built(device, new FakeClock(), logger);
+
+        Assert.Equal(MacText, controller.MacText);
+        Assert.Equal(3, device.Writes.Count);
+        Assert.Empty(device.Endpoint);
+        Assert.Equal(
+            "F0:a1b2c3d4e5f6 answered the status request at attempt 3 of 3; the first failed: the receiver answered the status request with no address, not its status",
+            logger.Messages[0]);
+    }
+
+    [Fact]
+    public void Constructor_AReceiverThatNeverAnswers_FailsTheBuild_AfterThreeRequests_LoggingNothing() {
+        FakeOnePacketDevice device = Receiver(Status(2, 1200, 1150));
+        device.Answers = false;
+        var logger = new FakeLogger();
+
+        Assert.Throws<DeviceReplyMissingException>(() => Built(device, new FakeClock(), logger));
+
+        Assert.Equal(3, device.Writes.Count);
+        Assert.Empty(logger.Messages);
+    }
+
+    // A failure that lost the handle is not asked again at the build: the transport reopens the path on
+    // its own backoff, and the scan's deadline is not spent on a device that is gone.
+    [Fact]
+    public void Constructor_AFailureThatFaultsTheHandle_FailsTheBuildAtOnce() {
+        var rig = new Rig();
+        int attempts = 0;
+        rig.Transport.FailWrite = _ => ++attempts > 0;
+        rig.Transport.IsFaulted = true;
+
+        Assert.Equal("simulated device write failure", Assert.Throws<IOException>(() => rig.Build()).Message);
+
+        Assert.Equal(1, attempts);
+        Assert.Empty(rig.Logger.Messages);
+    }
+
+    // The first status reply is written whole once for the process, so the first owner's log holds the
+    // bytes its record is decoded from, at the first build; a receiver built again after FanControl's
+    // refresh does not repeat it.
+    [Fact]
+    public void Constructor_LogsTheFirstStatusReplyWhole_OnceForTheProcess() {
+        Rig rig = NewRig(Status(2, 1200, 1150));
+
+        rig.Build();
+        string line = Assert.Single(rig.Logger.Messages, m => m.Contains(" status reply: ", StringComparison.Ordinal));
+        rig.Build();
+
+        Assert.Single(rig.Logger.Messages, m => m.Contains(" status reply: ", StringComparison.Ordinal));
+        Assert.StartsWith("F0:a1b2c3d4e5f6 status reply: 12 a1 b2 c3 d4 e5 f6 11 22 33 44 55 66 ", line, StringComparison.Ordinal);
+        Assert.Equal(64, line.Substring(line.IndexOf(": ", StringComparison.Ordinal) + 2).Split(' ').Length);
     }
 
     // ---------- log volume (operational-awareness.md, "Log Volume") ----------

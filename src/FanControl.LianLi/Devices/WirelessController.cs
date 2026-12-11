@@ -603,7 +603,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             return false;
         }
 
-        WirelessDeviceList? list = ReadList();
+        WirelessDeviceList? list = ReadList(master);
         _listRead = list != null;
         _table.Apply(list, master, _masterClock);
         // Only a device this pair drives and has heard ends the wait: an entry from L-Connect's locked
@@ -834,9 +834,11 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // the transmitter on it; the reply's clock is always taken, its address only once the clock runs.
     private void QueryMaster() {
         WirelessMasterReply? reply;
+        byte[] raw;
         try {
             _dongles.WriteTransmitter(WirelessProtocol.EncodeMasterQuery(Channel));
-            reply = WirelessProtocol.DecodeMasterQuery(_dongles.ReadTransmitter(WirelessProtocol.PacketLength));
+            raw = _dongles.ReadTransmitter(WirelessProtocol.PacketLength);
+            reply = WirelessProtocol.DecodeMasterQuery(raw);
         }
 #pragma warning disable CA1031 // resilience: a failed query is logged and retried next second, as L-Connect retries it
         catch (Exception ex) {
@@ -850,6 +852,8 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
+        // The echo, the address, the clock and the firmware version: bytes 0-12.
+        NoteBytes("wireless master reply", "W{0}: master reply: {1}", raw.Take(13));
         _masterClock = reply.ClockMilliseconds;
         if (!reply.IsClockRunning) {
             _faults.Failed("master", "the transmitter has not started its clock");
@@ -951,11 +955,13 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
     // One list request (MasterDevice.GetDev and RefreshList): the page count asked for is the one
     // the last reply needed. Null when the read failed or the reply was not a list.
-    private WirelessDeviceList? ReadList() {
+    private WirelessDeviceList? ReadList(byte[] master) {
         WirelessDeviceList? list;
+        byte[] raw;
         try {
             _dongles.WriteReceiver(WirelessProtocol.EncodeDeviceListRequest(_pages));
-            list = WirelessProtocol.DecodeDeviceList(_dongles.ReadReceiver(WirelessProtocol.DeviceListReplyLength(_pages)), _pages);
+            raw = _dongles.ReadReceiver(WirelessProtocol.DeviceListReplyLength(_pages));
+            list = WirelessProtocol.DecodeDeviceList(raw, _pages);
         }
 #pragma warning disable CA1031 // resilience: a failed read counts as a read in which nothing was heard, as RefreshList counts it
         catch (Exception ex) {
@@ -970,11 +976,63 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         _faults.Recovered("list");
+        NoteList(raw, list, master);
         if (list.Total > 0) {
             _pages = WirelessProtocol.PagesFor(list.Total);
         }
 
         return list;
+    }
+
+    // What the first hardware report needs and the table's own lines do not show, each written once
+    // for the process (WirelessProcessState.NoteOnce): the list reply's header, every device's first
+    // record as the receiver sent it, and a device heard naming no master or another, which this
+    // master does not drive, so a log whose controller has no device says why.
+    private void NoteList(byte[] raw, WirelessDeviceList list, byte[] master) {
+        NoteBytes("wireless list header", "W{0}: list reply header: {1}", raw.Take(WirelessProtocol.ListHeaderLength));
+        for (int i = 0; i < list.Total; i++) {
+            int offset = WirelessProtocol.ListHeaderLength + (i * WirelessProtocol.RecordLength);
+            if (offset + WirelessProtocol.RecordLength > raw.Length) {
+                break;
+            }
+
+            string address = WirelessDeviceRecord.FormatMac(raw.Skip(offset).Take(WirelessProtocol.MacLength).ToArray());
+            NoteBytes("wireless record " + address, "W{0}:" + address + " record: {1}", raw.Skip(offset).Take(WirelessProtocol.RecordLength));
+        }
+
+        foreach (WirelessDeviceRecord record in list.Records) {
+            if (record.Kind == WirelessDeviceKind.Master || record.IsBoundTo(master)) {
+                continue;
+            }
+
+            string named = WirelessDeviceRecord.FormatMac(record.MasterMac);
+            if (!_processState.NoteOnce("wireless heard " + record.MacText + " " + named)) {
+                continue;
+            }
+
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "W{0}:{1} heard {2}: type {3}, {4} fan(s), receiver slot {5}, channel {6}; not driven{7}",
+                _index,
+                record.MacText,
+                record.IsUnbound ? "bound to no master" : "bound to master " + named + ", not this one",
+                record.DeviceType,
+                record.FanCount,
+                record.ReceiverType,
+                record.Channel,
+                record.IsUnbound ? " until it is paired to this master in L-Connect" : string.Empty));
+        }
+    }
+
+    // One diagnostic line of raw bytes, written once for the process under key.
+    private void NoteBytes(string key, string format, IEnumerable<byte> bytes) {
+        if (_processState.NoteOnce(key)) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                format,
+                _index,
+                string.Join(" ", bytes.Select(b => b.ToString("x2", CultureInfo.InvariantCulture)))));
+        }
     }
 
     // MasterDevice.SyncPwm: number the bound devices that are neither mid-effect nor unbound, in
@@ -1708,7 +1766,8 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
-        _reconnectReplay.Owe();
+        // Both dongles' generations as one reconnect: either reopening is a new one.
+        _reconnectReplay.Owe(((long)transmitterGeneration << 32) | (uint)receiverGeneration);
         _reconnectReplay.Apply();
 
         // A reset dongle, or devices that came back with it, get their saved look tried again. A

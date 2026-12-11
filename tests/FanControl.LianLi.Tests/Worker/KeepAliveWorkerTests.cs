@@ -32,6 +32,8 @@ public class KeepAliveWorkerTests {
         Assert.Contains(logger.Messages, m => m.Contains("poll err C0"));
         // ...and the healthy controller was still polled despite the earlier fault.
         Assert.Equal(1500f, good.GetRpm(0));
+        Assert.False(worker.IsAnswering(0));
+        Assert.True(worker.IsAnswering(1));
     }
 
     [Fact]

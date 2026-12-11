@@ -298,7 +298,6 @@ public sealed class ControllerReconnectTests {
         var work = new List<KeyValuePair<bool, byte[]>> { new KeyValuePair<bool, byte[]>(false, new byte[] { 0x70, 1, 0, 0, 0, 0, 0, 0 }) };
         var controller = new HydroShiftCurveController(0, transport, _clock, _log);
         controller.ReplayOnReconnect(() => Replay(transport, work));
-        controller.AssertSoftwareControl();
         controller.SetTarget(0, 50);
         using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();

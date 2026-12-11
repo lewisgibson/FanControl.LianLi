@@ -116,6 +116,32 @@ public class HidTransportTests {
         Assert.Empty(_hid.HandlesOf("control"));
     }
 
+    // A CreateFile the bound cancels by thread fails with ERROR_OPERATION_ABORTED (995). That is the
+    // bound's own cancel, which the caller has already reported as a timeout, so it unwinds as the
+    // cancel: reported as a failure it would be logged again on every retry of a device whose open
+    // hangs.
+    [Theory]
+    [InlineData("OpenStreamHandle")]
+    [InlineData("HidD_SetNumInputBuffers")]
+    [InlineData("OpenControlHandle")]
+    public void Open_ANativeCallTheCancelCutShort_UnwindsAsTheCancel_AndReleasesWhatItOpened(string cut) {
+        using var abandonment = new CancellationTokenSource();
+        _hid.StreamOpenErrors.Enqueue(cut == "OpenStreamHandle" ? 995 : 0);
+        _hid.InputBufferError = cut == "HidD_SetNumInputBuffers" ? 995 : null;
+        _hid.ControlOpenErrors.Enqueue(cut == "OpenControlHandle" ? 995 : 0);
+        _hid.OnCall = call => {
+            if (call.StartsWith(cut, StringComparison.Ordinal)) {
+                abandonment.Cancel();
+            }
+        };
+
+        Assert.Throws<OperationCanceledException>(
+            () => HidTransport.Open(_device, _hid, _log, _gate, _delay, abandonment.Token));
+
+        Assert.StartsWith(cut, _hid.Calls.Last(), StringComparison.Ordinal);
+        Assert.All(_hid.Handles, handle => Assert.Equal(1, handle.Releases));
+    }
+
     [Fact]
     public void Open_AlreadyGivenUpOn_OpensNothing() {
         Assert.Throws<OperationCanceledException>(
@@ -795,6 +821,58 @@ public class HidTransportTests {
     }
 
     // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A controller back from sleep present to Windows but never completing an open: every reopen's
+    // CreateFile blocks past the bound, and the bound's cancel by thread makes it fail with 995. Over
+    // the real bound that cancelled open must not be logged as a late failure on every retry; the
+    // caller's own timeout line, which the controller loop logs once per outage, already says it.
+    // The open is held until the real 2000 ms bound has given up on it, then let return, and each retry
+    // waits for the abandoned open to have returned (a late failure is reported before that), so the
+    // run costs the two bounds and no fixed sleep.
+    [Fact]
+    public void LogVolume_AReopenCancelledAtItsBound_OnEveryRetry_WritesNoLateFailureLine() {
+        using var release = new SemaphoreSlim(0);
+        using var returned = new SemaphoreSlim(0);
+        var gate = new DeviceCallGate(new ReturnSignallingRunner(new BoundedDeviceCallRunner(_log, _clock), returned), _clock, _log);
+        using HidTransport transport = HidTransport.Open(_device, _hid, _log, gate, _delay, CancellationToken.None);
+        Fault(transport);
+        _hid.OnCall = call => {
+            if (call.StartsWith("OpenStreamHandle", StringComparison.Ordinal)) {
+                Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the open was let return"); // held past the 2000 ms reopen bound
+            }
+        };
+
+        for (int retry = 0; retry < 2; retry++) {
+            _hid.StreamOpenErrors.Enqueue(995);
+            IOException timedOut = Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+            Assert.Contains("timed out after 2000 ms", timedOut.Message);
+            release.Release(); // the abandoned open returns, failing with 995
+            Assert.True(returned.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the abandoned open returned");
+            _clock.NowMilliseconds += DoublingBackoff.DeviceMaximumGapMilliseconds;
+        }
+
+        Assert.DoesNotContain(_log.Messages, message => message.Contains("bound had already given up on it"));
+    }
+
+    // The production runner, signalling each reopen it is done with, so a test can wait for an
+    // abandoned reopen to return instead of sleeping for it.
+    private sealed class ReturnSignallingRunner : IDeviceCallRunner {
+        private readonly IDeviceCallRunner _runner;
+        private readonly SemaphoreSlim _returned;
+
+        public ReturnSignallingRunner(IDeviceCallRunner runner, SemaphoreSlim returned) {
+            _runner = runner;
+            _returned = returned;
+        }
+
+        public bool TryRun(string operation, Action<CancellationToken> call, int timeoutMilliseconds, Action onTimeout, Action onReturned)
+            => _runner.TryRun(operation, call, timeoutMilliseconds, onTimeout, () => {
+                onReturned();
+                if (operation.StartsWith("reopen", StringComparison.Ordinal)) {
+                    _ = _returned.Release();
+                }
+            });
+    }
 
     // A device that faults on every Nth transfer that reaches it, offered a transfer a second for an
     // hour. The seconds lost, the longest gap and the opens are the figures v1.1.47 measured on this

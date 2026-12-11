@@ -29,6 +29,7 @@ public class WindowsNativeApiTests {
     // CR_NO_SUCH_DEVNODE and ERROR_OPERATION_ABORTED.
     private const int CrNoSuchDeviceNode = 13;
     private const int ErrorOperationAborted = 995;
+    private const int ErrorNotFound = 1168;
 
     private static readonly WindowsHidApi Hid = WindowsHidApi.Instance;
     private static readonly WindowsConfigurationManagerApi ConfigurationManager = WindowsConfigurationManagerApi.Instance;
@@ -129,7 +130,16 @@ public class WindowsNativeApiTests {
                 continue;
             }
 
-            Assert.True(transfer.Cancel(out int cancelError), path + " cancel error " + cancelError);
+            if (!transfer.Cancel(out int cancelError)) {
+                // The device answered between the wait and the cancel, so there was nothing left to
+                // cancel (ERROR_NOT_FOUND): the read completed, as in the branch above.
+                Assert.Equal(ErrorNotFound, cancelError);
+                Assert.True(transfer.Wait(1000), path);
+                Assert.True(transfer.GetResult(out int completed, out int completedError) || completedError != 0, path);
+                Assert.InRange(completed, 0, buffer.Length);
+                continue;
+            }
+
             Assert.True(transfer.Wait(1000), path);
             Assert.False(transfer.GetResult(out _, out int error));
             Assert.Equal(ErrorOperationAborted, error);

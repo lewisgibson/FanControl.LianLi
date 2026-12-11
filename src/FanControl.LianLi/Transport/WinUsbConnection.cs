@@ -189,12 +189,17 @@ internal sealed class WinUsbConnection : IDisposable {
 
     // Open the device through its USB device interface and bind WinUSB to it, then run the
     // transport's setup. Anything opened is released if a later step fails, or if the bounded call
-    // running this has been given up on before the next step.
+    // running this has been given up on before the next step. A native call that fails once the
+    // token is cancelled was cut short by the bound's own cancel, so it unwinds as that cancel, not as
+    // a failure of the device that a retried open would log again each time.
     private static Handles OpenHandles(
         IWinUsbApi api, string devicePath, Setup setup, string? heldElsewhereHint, CancellationToken token) {
         token.ThrowIfCancellationRequested();
-        SafeHandle device = api.OpenDevice(devicePath, out int error)
-            ?? throw new IOException(OpenFailure(devicePath, error, heldElsewhereHint));
+        SafeHandle? device = api.OpenDevice(devicePath, out int error);
+        if (device is null) {
+            token.ThrowIfCancellationRequested();
+            throw new IOException(OpenFailure(devicePath, error, heldElsewhereHint));
+        }
 
         SafeHandle? usbInterface;
         try {
@@ -207,6 +212,7 @@ internal sealed class WinUsbConnection : IDisposable {
 
         if (usbInterface is null) {
             device.Dispose();
+            token.ThrowIfCancellationRequested();
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "WinUsb_Initialize failed for {0} (error {1}).", devicePath, error));
         }

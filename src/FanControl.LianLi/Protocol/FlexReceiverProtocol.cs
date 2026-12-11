@@ -191,6 +191,27 @@ internal static class FlexReceiverProtocol {
     }
 
     /// <summary>
+    /// Whether <paramref name="reply"/>, read for <paramref name="command"/>, echoes the receiver's
+    /// other command instead (a status reply read for a speed command, or a speed reply read for a
+    /// status request): a reply left in the pipe from an earlier exchange, with this one's still
+    /// waiting behind it. A reply echoing neither is not one, since a receiver may answer the status
+    /// request without its echo (<see cref="IsStatusEcho"/>).
+    /// </summary>
+    public static bool IsOtherCommandsReply(byte[] command, byte[] reply) {
+        if (command is null) {
+            throw new ArgumentNullException(nameof(command));
+        }
+
+        if (reply is null) {
+            throw new ArgumentNullException(nameof(reply));
+        }
+
+        return command.Length > 0 && reply.Length > 0
+            && (reply[0] == StatusCommand || reply[0] == SpeedCommand)
+            && reply[0] != command[0];
+    }
+
+    /// <summary>
     /// Encode the speed command (<c>WinUsbLed.SetFansRPM</c>): byte 0 the command, then one PWM byte
     /// per entry of <paramref name="pwms"/> at bytes 1 onward, any entry equal to
     /// <see cref="MotherboardSyncPwm"/> sent as 0, the rest of the packet zero. Throws

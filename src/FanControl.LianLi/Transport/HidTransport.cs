@@ -545,15 +545,24 @@ internal sealed class HidTransport : IDeviceTransport {
     }
 
     // Open a fresh stream and control handle on the device, leaving nothing open if any step fails or
-    // the bounded call running this has been given up on before the next one.
+    // the bounded call running this has been given up on before the next one. A native call that
+    // fails once the token is cancelled was cut short by the bound's own cancel (a CreateFile cancelled
+    // by thread fails with 995), so it unwinds as that cancel rather than as a failure of the device:
+    // the caller has already reported the timeout, and a stand-in for a device whose open hangs would
+    // otherwise log the cancelled open again on every retry.
     private static OpenedHandles OpenHandles(HidInterface device, IHidApi hid, CancellationToken token) {
         token.ThrowIfCancellationRequested();
-        SafeHandle stream = hid.OpenStreamHandle(device.DevicePath, out int error)
-            ?? throw new IOException(string.Format(
+        SafeHandle? stream = hid.OpenStreamHandle(device.DevicePath, out int error);
+        if (stream is null) {
+            token.ThrowIfCancellationRequested();
+            throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "Failed to open HID stream at {0} (error {1}).", device.DevicePath, error));
+        }
+
         try {
             token.ThrowIfCancellationRequested();
             if (!hid.SetInputBufferCount(stream, InputBufferCount, out error)) {
+                token.ThrowIfCancellationRequested();
                 throw new IOException(string.Format(
                     CultureInfo.InvariantCulture,
                     "HidD_SetNumInputBuffers failed for {0} (error {1}).",
@@ -562,9 +571,13 @@ internal sealed class HidTransport : IDeviceTransport {
             }
 
             token.ThrowIfCancellationRequested();
-            SafeHandle control = hid.OpenControlHandle(device.DevicePath, out error)
-                ?? throw new IOException(string.Format(
+            SafeHandle? control = hid.OpenControlHandle(device.DevicePath, out error);
+            if (control is null) {
+                token.ThrowIfCancellationRequested();
+                throw new IOException(string.Format(
                     CultureInfo.InvariantCulture, "Failed to open HID input handle at {0} (error {1}).", device.DevicePath, error));
+            }
+
             return new OpenedHandles(stream, control);
         } catch {
             stream.Dispose();

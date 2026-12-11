@@ -924,4 +924,15 @@ public sealed class WirelessProtocolTests {
         Assert.Throws<ArgumentNullException>(() => WirelessProtocol.HasScreens(null!));
         Assert.Throws<ArgumentNullException>(() => WirelessProtocol.ScreensNumberedInReverse(null!));
     }
+
+    // GetRxUnused hands out 1-13; 254 (RfDevice's start) and 0 (unBind) were never slots.
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(13, true)]
+    [InlineData(14, false)]
+    [InlineData(0xF0, false)]
+    [InlineData(254, false)]
+    public void IsAssignedReceiverType_IsOneToThirteen(int receiverType, bool expected)
+        => Assert.Equal(expected, WirelessProtocol.IsAssignedReceiverType(receiverType));
 }

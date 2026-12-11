@@ -147,4 +147,22 @@ public sealed class HydroShiftCurveProtocolTests {
         Assert.Equal(8, HydroShiftCurveProtocol.PacketLength);
         Assert.Equal(64, HydroShiftCurveProtocol.ReplyLength);
     }
+
+    // A reply echoing another of the MCU's four commands was left in the pipe by an earlier exchange.
+    [Fact]
+    public void IsOtherCommandsReply_IsAnotherCommandsEcho_Only() {
+        byte[] status = HydroShiftCurveProtocol.EncodeStatusRequest();
+
+        Assert.True(HydroShiftCurveProtocol.IsOtherCommandsReply(status, new byte[] { 0x61 }));
+        Assert.True(HydroShiftCurveProtocol.IsOtherCommandsReply(status, new byte[] { 0x62 }));
+        Assert.True(HydroShiftCurveProtocol.IsOtherCommandsReply(status, new byte[] { 0x64 }));
+        Assert.True(HydroShiftCurveProtocol.IsOtherCommandsReply(HydroShiftCurveProtocol.EncodePumpSpeedRequest(), new byte[] { 0x60 }));
+        Assert.False(HydroShiftCurveProtocol.IsOtherCommandsReply(status, new byte[] { 0x60 }));
+        Assert.False(HydroShiftCurveProtocol.IsOtherCommandsReply(status, new byte[] { 0x00 }));
+        Assert.False(HydroShiftCurveProtocol.IsOtherCommandsReply(status, new byte[] { 0x63 }));
+        Assert.False(HydroShiftCurveProtocol.IsOtherCommandsReply(status, Array.Empty<byte>()));
+        Assert.False(HydroShiftCurveProtocol.IsOtherCommandsReply(Array.Empty<byte>(), new byte[] { 0x60 }));
+        Assert.Throws<ArgumentNullException>(() => HydroShiftCurveProtocol.IsOtherCommandsReply(null!, status));
+        Assert.Throws<ArgumentNullException>(() => HydroShiftCurveProtocol.IsOtherCommandsReply(status, null!));
+    }
 }

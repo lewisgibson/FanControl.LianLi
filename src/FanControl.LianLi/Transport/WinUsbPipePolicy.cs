@@ -9,7 +9,9 @@ namespace FanControl.LianLi.Transport;
 /// gathers packets until one does not arrive (<c>WinUsb.ReadAll</c>); the HydroShift II OLED
 /// Curve's pump MCU and a FLEX receiver answer every command with exactly one packet
 /// (<c>WinUsbHS2.SendAndReadLed</c> and <c>WinUsbLed.SendAndRead</c>, each one write then one
-/// read), so a read takes that packet and does not wait for a second that never comes.
+/// read), so a read takes that packet and does not wait for a second that never comes. A reply that
+/// comes later than its read is left to the controller, which drains the pipe once it sees one
+/// (<c>Devices/StaleReplyDrain</c>).
 /// </summary>
 internal sealed class WinUsbPipePolicy {
     // L-Connect gives a dongle packet write 100 ms (WinUsb.RfSend: writer.Write(bytes, 100, ...)); a

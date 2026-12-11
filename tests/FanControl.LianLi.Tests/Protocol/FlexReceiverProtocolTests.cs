@@ -243,4 +243,23 @@ public sealed class FlexReceiverProtocolTests {
     [Fact]
     public void IsSpeedAccepted_RejectsNull()
         => Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.IsSpeedAccepted(null!));
+
+    // A status reply read for a speed command, or a speed reply read for a status request, was left in
+    // the pipe by an earlier exchange; a reply echoing neither (a receiver that does not echo the
+    // status request) is not one.
+    [Fact]
+    public void IsOtherCommandsReply_IsTheOtherCommandsEcho_Only() {
+        byte[] status = FlexReceiverProtocol.EncodeStatusRequest();
+        byte[] speed = FlexReceiverProtocol.EncodeSpeed(new byte[] { 50 });
+
+        Assert.True(FlexReceiverProtocol.IsOtherCommandsReply(speed, new byte[] { 0x12, 0xA1 }));
+        Assert.True(FlexReceiverProtocol.IsOtherCommandsReply(status, new byte[] { 0x13, 0 }));
+        Assert.False(FlexReceiverProtocol.IsOtherCommandsReply(speed, new byte[] { 0x13, 1 }));
+        Assert.False(FlexReceiverProtocol.IsOtherCommandsReply(status, new byte[] { 0x12 }));
+        Assert.False(FlexReceiverProtocol.IsOtherCommandsReply(status, new byte[] { 0x00, 0xA1 }));
+        Assert.False(FlexReceiverProtocol.IsOtherCommandsReply(status, Array.Empty<byte>()));
+        Assert.False(FlexReceiverProtocol.IsOtherCommandsReply(Array.Empty<byte>(), new byte[] { 0x13 }));
+        Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.IsOtherCommandsReply(null!, status));
+        Assert.Throws<ArgumentNullException>(() => FlexReceiverProtocol.IsOtherCommandsReply(status, null!));
+    }
 }

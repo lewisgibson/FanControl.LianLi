@@ -30,7 +30,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
 
     // A load that must have read the file (or found none).
     private IReadOnlyList<StoredController> Read() {
-        IReadOnlyList<StoredController>? read = File().Load(_log);
+        IReadOnlyList<StoredController>? read = File().Load(_log, out _);
         Assert.NotNull(read);
         return read;
     }
@@ -89,6 +89,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
                 OriginalUniHub(DeviceKind.UniFan, @"\\?\hid#vid_0cf2&pid_7750&mi_01"),
                 OriginalUniHub(DeviceKind.LegacyUniHub, @"\\?\usb#vid_0cf2&pid_7750&mi_00"),
             },
+            Seen,
             _log);
 
         IReadOnlyList<StoredController> read = Read();
@@ -102,7 +103,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
 
     [Fact]
     public void WhatIsSaved_ReadsBackExactly() {
-        File().Save(new[] { Wired(), Wireless() }, _log);
+        File().Save(new[] { Wired(), Wireless() }, Seen, _log);
 
         IReadOnlyList<StoredController> read = Read();
 
@@ -129,9 +130,9 @@ public sealed class RememberedControllerFileTests : IDisposable {
 
     [Fact]
     public void Save_ReplacesAnEarlierFile_AndLeavesNoTemporaryFileBehind() {
-        File().Save(new[] { Wired(), Wireless() }, _log);
+        Assert.True(File().Save(new[] { Wired(), Wireless() }, Seen, _log));
 
-        File().Save(new[] { Wireless() }, _log);
+        Assert.True(File().Save(new[] { Wireless() }, Seen, _log));
 
         Assert.Equal("usb/tx", Assert.Single(Read()).Key);
         Assert.Equal(new[] { File().FilePath }, Directory.GetFiles(_directory));
@@ -142,7 +143,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
         // The directory cannot be created where a file already is.
         System.IO.File.WriteAllText(_directory, "not a directory");
         try {
-            File().Save(new[] { Wired() }, _log);
+            Assert.False(File().Save(new[] { Wired() }, Seen, _log));
 
             Assert.Contains(_log.Messages, m => m.StartsWith("remembered controllers not saved to ", StringComparison.Ordinal));
         } finally {
@@ -170,7 +171,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
     // Locked (on Windows) or unreadable (elsewhere): worth reading again, so it is reported as null.
     [Fact]
     public void Load_AFileThatCannotBeReadNow_IsNull_AndLogged() {
-        File().Save(new[] { Wired() }, _log);
+        File().Save(new[] { Wired() }, Seen, _log);
         string path = File().FilePath;
         FileStream? held = null;
         if (OperatingSystem.IsWindows()) {
@@ -180,7 +181,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
         }
 
         try {
-            Assert.Null(File().Load(_log));
+            Assert.Null(File().Load(_log, out _));
             Assert.Contains(_log.Messages, m => m.EndsWith("; tried again at the next scan", StringComparison.Ordinal));
         } finally {
             held?.Dispose();
@@ -218,23 +219,24 @@ public sealed class RememberedControllerFileTests : IDisposable {
     [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":-1}")]
     [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"LightingOnly\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}]}")]
     [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[]}")]
+    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}]}")]
     [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"path\":\"p\"}]}")]
     [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"productId\":1,\"path\":\"p\"}]}")]
     [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"controlName\":\"b\",\"rpmId\":\"c\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"controlName\":\"b\",\"rpmName\":\"d\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"rpmId\":\"c\",\"rpmName\":\"d\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlName\":\"b\",\"rpmId\":\"c\",\"rpmName\":\"d\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"id\":\"a\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"name\":\"a\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"temperatures\":[{\"id\":\"a\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"temperatures\":[{\"name\":\"a\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"controlName\":\"b\",\"rpmId\":\"c\",\"rpmName\":\"d\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"id\":\"a\",\"name\":\"b\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"temperatures\":[{\"id\":\"a\",\"name\":\"b\"}]}")]
-    [InlineData("{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"id\":\"a\",\"name\":\"b\",\"lastSeen\":\"2026-09-01T12:00:00Z\"},{\"id\":\"a\",\"name\":\"b\",\"lastSeen\":\"2026-09-01T12:00:00Z\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"controlName\":\"b\",\"rpmId\":\"c\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"controlName\":\"b\",\"rpmName\":\"d\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"rpmId\":\"c\",\"rpmName\":\"d\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlName\":\"b\",\"rpmId\":\"c\",\"rpmName\":\"d\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"id\":\"a\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"name\":\"a\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"temperatures\":[{\"id\":\"a\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"temperatures\":[{\"name\":\"a\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"channels\":[{\"controlId\":\"a\",\"controlName\":\"b\",\"rpmId\":\"c\",\"rpmName\":\"d\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"id\":\"a\",\"name\":\"b\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"temperatures\":[{\"id\":\"a\",\"name\":\"b\"}]}")]
+    [InlineData("{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"UniFan\",\"index\":0,\"devices\":[{\"vendorId\":1,\"productId\":2,\"path\":\"p\"}],\"fanSpeeds\":[{\"id\":\"a\",\"name\":\"b\",\"lastSeen\":\"2026-09-01T12:00:00Z\"},{\"id\":\"a\",\"name\":\"b\",\"lastSeen\":\"2026-09-01T12:00:00Z\"}]}")]
     public void Load_AnEntryThisDidNotWrite_IsSkippedAndLogged_TheOthersKept(string badEntry) {
-        string good = RememberedControllerFile.Format(new[] { Wired() });
+        string good = RememberedControllerFile.Format(new[] { Wired() }, Seen);
         WriteText(good.Replace("\"controllers\":[", "\"controllers\":[" + badEntry + ",", StringComparison.Ordinal));
 
         StoredController kept = Assert.Single(Read());
@@ -243,9 +245,84 @@ public sealed class RememberedControllerFileTests : IDisposable {
         Assert.Contains("remembered controller 0 skipped: not an entry this plugin writes", _log.Messages);
     }
 
+    // A controller let go keeps only its index, in an array of its own: it reads back as that, and
+    // a version that knows nothing of kept indices reads the controllers alone, as before.
+    [Fact]
+    public void KeptIndices_ReadBack_BesideTheControllers_WhereAnEarlierVersionDoesNotLook() {
+        StoredController tl = new StoredController(
+            "usb/tl",
+            RememberedFixture.Of(
+                new ControllerPlan(DeviceKind.TlFan, new LocatedDevice(0x0416, 0x7372, "usb/tl", null)),
+                4,
+                Array.Empty<ChannelDescriptor>(),
+                Array.Empty<FanSpeedDescriptor>(),
+                Array.Empty<TemperatureDescriptor>(),
+                Seen),
+            Seen.AddDays(-1),
+            isReservation: true);
+        File().Save(new[] { Wired(), Wireless().AsReservation(), tl }, Seen, _log);
+
+        IReadOnlyList<StoredController> read = Read();
+
+        Assert.Empty(_log.Messages);
+        Assert.Equal(new[] { (Wired().Key, false), ("usb/tx", true), ("usb/tl", true) }, read.Select(stored => (stored.Key, stored.IsReservation)));
+        StoredController wireless = read[1];
+        Assert.Equal(0, wireless.Controller.Index);
+        Assert.Equal(DeviceKind.WirelessTransmitter, wireless.Controller.Plan.Kind);
+        Assert.Empty(wireless.Controller.Ids);
+        Assert.Equal(Seen.AddDays(-1), read[2].LastSeenUtc);
+        JsonValue written = JsonValue.Parse(System.IO.File.ReadAllText(File().FilePath));
+        JsonValue controller = Assert.Single(written.Member("controllers")?.Elements ?? Array.Empty<JsonValue>());
+        Assert.Equal(Wired().Key, controller.Member("key")?.AsString());
+    }
+
+    // The time the file was saved reads back. It is a member of its own, beside the controllers, so
+    // an earlier version, which reads only the version and the controllers, reads such a file as before.
+    [Fact]
+    public void TheTimeItWasSaved_ReadsBack_BesideTheControllers() {
+        File().Save(new[] { Wired() }, Seen.AddDays(3), _log);
+
+        IReadOnlyList<StoredController>? read = File().Load(_log, out DateTime? savedUtc);
+
+        Assert.Equal(Wired().Key, Assert.Single(read!).Key);
+        Assert.Equal(Seen.AddDays(3), savedUtc);
+        Assert.Equal(DateTimeKind.Utc, savedUtc!.Value.Kind);
+        Assert.Empty(_log.Messages);
+        JsonValue written = JsonValue.Parse(System.IO.File.ReadAllText(File().FilePath));
+        Assert.Equal(1, written.Member("version")?.AsInt());
+        Assert.Equal(Wired().Key, Assert.Single(written.Member("controllers")?.Elements ?? Array.Empty<JsonValue>()).Member("key")?.AsString());
+    }
+
+    // A file an earlier version saved has no saved time; one whose time does not read is logged.
+    // Either is aged from the newest time in it.
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("\"saved\":\"yesterday\",", true)]
+    [InlineData("\"saved\":null,", true)]
+    public void Load_AFileWithNoSavedTimeThatReads_HasNone(string saved, bool logged) {
+        WriteText("{\"version\":1," + saved + "\"controllers\":[{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"TlFan\",\"index\":1,\"devices\":[{\"vendorId\":1046,\"productId\":29554,\"path\":\"p\"}]}]}");
+
+        IReadOnlyList<StoredController>? read = File().Load(_log, out DateTime? savedUtc);
+
+        Assert.Equal("p", Assert.Single(read!).Key);
+        Assert.Null(savedUtc);
+        Assert.Equal(
+            logged ? new[] { "remembered controllers: the time they were saved does not read; they are aged from the newest time in them" } : Array.Empty<string>(),
+            _log.Messages);
+    }
+
+    [Fact]
+    public void Load_AKeptIndexThisDidNotWrite_IsSkippedAndLogged() {
+        string good = RememberedControllerFile.Format(new[] { Wired() }, Seen);
+        WriteText(good.Replace("\"reserved\":[", "\"reserved\":[{\"key\":\"k\"}", StringComparison.Ordinal));
+
+        Assert.Equal(Wired().Key, Assert.Single(Read()).Key);
+        Assert.Contains("kept index 0 skipped: not an entry this plugin writes", _log.Messages);
+    }
+
     [Fact]
     public void AMinimalEntry_ReadsWithEmptySensorLists() {
-        WriteText("{\"version\":1,\"controllers\":[{\"key\":\"k\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"TlFan\",\"index\":1,\"devices\":[{\"vendorId\":1046,\"productId\":29554,\"path\":\"p\"}]}]}");
+        WriteText("{\"version\":1,\"controllers\":[{\"key\":\"p\",\"lastSeen\":\"2026-09-01T12:00:00Z\",\"kind\":\"TlFan\",\"index\":1,\"devices\":[{\"vendorId\":1046,\"productId\":29554,\"path\":\"p\"}]}]}");
 
         StoredController entry = Assert.Single(Read());
 
@@ -293,9 +370,9 @@ public sealed class RememberedControllerFileTests : IDisposable {
     [Fact]
     public void RejectsMissingArguments() {
         Assert.Throws<ArgumentNullException>(() => new RememberedControllerFile(null!));
-        Assert.Throws<ArgumentNullException>(() => File().Load(null!));
-        Assert.Throws<ArgumentNullException>(() => File().Save(null!, _log));
-        Assert.Throws<ArgumentNullException>(() => File().Save(Array.Empty<StoredController>(), null!));
+        Assert.Throws<ArgumentNullException>(() => File().Load(null!, out _));
+        Assert.Throws<ArgumentNullException>(() => File().Save(null!, Seen, _log));
+        Assert.Throws<ArgumentNullException>(() => File().Save(Array.Empty<StoredController>(), Seen, null!));
         Assert.Throws<ArgumentNullException>(() => new StoredController(null!, Wired().Controller, Seen));
         Assert.Throws<ArgumentNullException>(() => new StoredController("k", null!, Seen));
     }
@@ -319,7 +396,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
                 ["t0"] = Seen,
                 ["t1"] = Seen.AddDays(-5),
             });
-        File().Save(new[] { new StoredController("p", older, Seen) }, _log);
+        File().Save(new[] { new StoredController("p", older, Seen) }, Seen, _log);
 
         RememberedController read = Assert.Single(Read()).Controller;
 

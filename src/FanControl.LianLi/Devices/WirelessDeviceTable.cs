@@ -94,6 +94,12 @@ internal sealed class WirelessDeviceTable {
         foreach (WirelessLockedDevice saved in locked) {
             var device = new WirelessDevice(saved.Record) { IsSync = saved.IsSync };
             device.TakeAsBound(saved.TargetReceiverType, saved.TargetPwm);
+
+            // L-Connect saves a device's target as it holds it, which is not always a slot: 254 for one
+            // it never bound itself (2.2.1 also saves the devices the ARGB sync box holds), 0 for one it
+            // was unbinding. SyncControlInfo replaces such a target before it sends one; the plugin
+            // takes the slot the device reports instead, since it never re-slots a device.
+            device.IsTargetReceiverTypeUnset = !WirelessProtocol.IsAssignedReceiverType(saved.TargetReceiverType);
             _devices.Add(device);
         }
 
@@ -233,6 +239,10 @@ internal sealed class WirelessDeviceTable {
                 TakeAsBound(device, first);
             }
 
+            if (device.IsTargetReceiverTypeUnset && record.IsBoundTo(masterMac)) {
+                TakeReportedSlot(device);
+            }
+
             // RefreshList checks receiver slots only while the list is not locked.
             if (device.IsBound && !IsLocked && CheckReceiverSlot(device, masterMac, ghosts)) {
                 conflict = true;
@@ -310,6 +320,20 @@ internal sealed class WirelessDeviceTable {
             device.Record.FanCount,
             device.Record.ReceiverType,
             device.Record.Channel));
+    }
+
+    // A device restored from the locked list with a target that was never a slot, now naming this
+    // master: its target is the slot it reports, as a device first heard is taken on the slot it reports.
+    private void TakeReportedSlot(WirelessDevice device) {
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "W{0}:{1} was saved on L-Connect's locked list with receiver slot {2}, which is not a slot; it is kept on slot {3}, the one it reports",
+            _index,
+            device.MacText,
+            device.TargetReceiverType,
+            device.Record.ReceiverType));
+        device.TargetReceiverType = device.Record.ReceiverType;
+        device.IsTargetReceiverTypeUnset = false;
     }
 
     // True when the device shares its receiver slot with another of this master's devices.

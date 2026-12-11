@@ -227,7 +227,7 @@ public class DeviceCallGateTests {
             using var release = new ManualResetEventSlim(false);
             using var running = new ManualResetEventSlim(false);
             var log = new FakeLogger();
-            var gate = new DeviceCallGate(new BoundedDeviceCallRunner(log), _clock, log);
+            var gate = new DeviceCallGate(new BoundedDeviceCallRunner(log, _clock), _clock, log);
 
             Assert.False(gate.TryRun(Device, "reopen on " + Device, _ => { running.Set(); release.Wait(CancellationToken.None); }, 50, () => { }));
 

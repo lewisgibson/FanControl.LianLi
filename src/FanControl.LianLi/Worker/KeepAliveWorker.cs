@@ -77,6 +77,12 @@ internal sealed class KeepAliveWorker : IDisposable {
     }
 
     /// <summary>
+    /// Whether the controller at <paramref name="index"/>, in the order the worker was given them,
+    /// answered its last poll (<see cref="ControllerLoop.IsAnswering"/>).
+    /// </summary>
+    public bool IsAnswering(int index) => _loops[index].IsAnswering;
+
+    /// <summary>
     /// Tick every controller now instead of at its next interval, because a target changed. Safe
     /// from any thread until <see cref="Dispose"/> is called; the caller must not wake a worker it
     /// has started disposing.

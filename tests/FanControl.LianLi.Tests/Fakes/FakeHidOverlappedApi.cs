@@ -61,6 +61,9 @@ internal sealed class FakeHidOverlappedApi : IHidOverlappedApi {
 
     public int? CancelError { get; set; }
 
+    /// <summary>Thrown by the cancel, as the real marshaller throws for a stream handle already closed.</summary>
+    public Exception? CancelFailure { get; set; }
+
     /// <summary>Signal the event while the completion wait is being registered, as an already-set event does.</summary>
     public bool CompletesOnRegister { get; set; }
 
@@ -157,6 +160,10 @@ internal sealed class FakeHidOverlappedApi : IHidOverlappedApi {
     public bool CancelTransfer(SafeHandle stream, IntPtr overlapped, out int error) {
         lock (_lock) {
             _calls.Add("CancelIoEx " + overlapped);
+            if (CancelFailure != null) {
+                throw CancelFailure;
+            }
+
             if (CancelError != null) {
                 error = CancelError.Value;
                 return false;

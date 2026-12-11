@@ -31,13 +31,23 @@ namespace FanControl.LianLi.Devices;
 /// FLEX chain can be driven by two controllers under one set of sensor ids, and the host's control
 /// for it is registered on one of them, so the duty is kept here by whichever the host gives it to
 /// (either controller, or the stand-in's control, <c>Plugin/ControlSensor</c>, while it stands in
-/// for one) and read by whichever drives the chain now.</item>
+/// for one) and read by whichever drives the chain now;</item>
+/// <item>which diagnostic lines have been written: the raw bytes of a dongle's or receiver's first
+/// replies and a device heard that this master does not drive, each written once for the process
+/// (<see cref="NoteOnce"/>), not once for every controller a refresh builds.</item>
 /// </list>
 ///
 /// Thread-safe; only one controller drives the dongles at a time.
 /// </summary>
 internal sealed class WirelessProcessState {
+    /// <summary>
+    /// How many different diagnostic lines the process writes at most, so that a radio that hears
+    /// many devices, or one whose devices keep changing master, cannot fill the log with them.
+    /// </summary>
+    public const int MaximumNotes = 64;
+
     private readonly object _gate = new object();
+    private readonly HashSet<string> _notes = new HashSet<string>(StringComparer.Ordinal);
     private readonly HashSet<string> _switchedScreens = new HashSet<string>(StringComparer.Ordinal);
     private readonly HashSet<string> _colouredScreens = new HashSet<string>(StringComparer.Ordinal);
     private readonly Dictionary<object, HashSet<string>> _boundDevices = new Dictionary<object, HashSet<string>>();
@@ -216,6 +226,21 @@ internal sealed class WirelessProcessState {
 
         lock (_gate) {
             _ = _boundDevices.Remove(owner);
+        }
+    }
+
+    /// <summary>
+    /// Whether the diagnostic line <paramref name="key"/> is to be written now: true the first time
+    /// the process asks for it, false every time after, and false for any new key once
+    /// <see cref="MaximumNotes"/> have been written.
+    /// </summary>
+    public bool NoteOnce(string key) {
+        if (key is null) {
+            throw new ArgumentNullException(nameof(key));
+        }
+
+        lock (_gate) {
+            return _notes.Count < MaximumNotes && _notes.Add(key);
         }
     }
 

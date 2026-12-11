@@ -443,6 +443,32 @@ public class HidDeviceLocatorTests {
         Assert.Equal(1, _hid.Handles[0].Releases);
     }
 
+    // A native call the bound cancels by thread fails with 995: that is the bound's own cancel, so it
+    // unwinds as the cancel rather than as a failure a retried open would log again on every attempt.
+    [Theory]
+    [InlineData("OpenQueryHandle")]
+    [InlineData("HidD_GetPreparsedData")]
+    public void ReadInterface_ANativeCallTheCancelCutShort_UnwindsAsTheCancel_AndClosesTheHandle(string cut) {
+        using var abandonment = new CancellationTokenSource();
+        if (cut == "OpenQueryHandle") {
+            _hid.QueryOpenErrors[UniPath] = 995;
+        } else {
+            _hid.CapabilityErrors[UniPath] = 995;
+        }
+
+        _hid.OnCall = call => {
+            if (call.StartsWith(cut, StringComparison.Ordinal)) {
+                abandonment.Cancel();
+            }
+        };
+
+        Assert.Throws<OperationCanceledException>(
+            () => Locator().ReadInterface(new LocatedDevice(0x0CF2, 0xA102, UniPath, null), abandonment.Token));
+
+        Assert.StartsWith(cut, _hid.Calls.Last(), StringComparison.Ordinal);
+        Assert.All(_hid.Handles, handle => Assert.Equal(1, handle.Releases));
+    }
+
     [Fact]
     public void ReadInterface_AlreadyGivenUpOn_OpensNothing() {
         Assert.Throws<OperationCanceledException>(

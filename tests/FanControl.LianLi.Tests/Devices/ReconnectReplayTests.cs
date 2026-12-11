@@ -20,7 +20,7 @@ public sealed class ReconnectReplayTests {
         int runs = 0;
 
         replay.Apply();
-        replay.Owe();
+        replay.Owe(1);
         Assert.False(replay.IsOwed);
         replay.Register(() => {
             runs++;
@@ -41,7 +41,7 @@ public sealed class ReconnectReplayTests {
             return true;
         });
 
-        replay.Owe();
+        replay.Owe(1);
         Assert.True(replay.IsOwed);
         replay.Apply();
         replay.Apply();
@@ -57,7 +57,7 @@ public sealed class ReconnectReplayTests {
         var replay = new ReconnectReplay(_clock);
         int runs = 0;
         replay.Register(() => runs++ >= 2);
-        replay.Owe();
+        replay.Owe(1);
 
         replay.Apply();
         _clock.Advance(TimeSpan.FromSeconds(14));
@@ -85,20 +85,56 @@ public sealed class ReconnectReplayTests {
             runs++;
             return false;
         });
-        replay.Owe();
+        replay.Owe(1);
         replay.Apply();
 
-        replay.Owe();
+        replay.Owe(2);
         replay.Apply();
 
         Assert.Equal(2, runs);
+    }
+
+    // A controller whose setup write after the replay is refused goes through the same reconnect
+    // again next tick: owing it again keeps the refused look on the keepalive interval, and a look
+    // already done for that reconnect is not owed again.
+    [Fact]
+    public void OwingTheSameReconnectAgain_ChangesNothing() {
+        var replay = new ReconnectReplay(_clock);
+        int runs = 0;
+        replay.Register(() => {
+            runs++;
+            return false;
+        });
+
+        for (int tick = 0; tick < 10; tick++) {
+            replay.Owe(1);
+            replay.Apply();
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1, runs);
+        Assert.True(replay.IsOwed);
+
+        var done = new ReconnectReplay(_clock);
+        int doneRuns = 0;
+        done.Register(() => {
+            doneRuns++;
+            return true;
+        });
+        done.Owe(1);
+        done.Apply();
+        done.Owe(1);
+        done.Apply();
+
+        Assert.Equal(1, doneRuns);
+        Assert.False(done.IsOwed);
     }
 
     [Fact]
     public void AReplayThatThrows_Propagates_AndStaysOwed() {
         var replay = new ReconnectReplay(_clock);
         replay.Register(() => throw new IOException("gone again"));
-        replay.Owe();
+        replay.Owe(1);
 
         Assert.Throws<IOException>(replay.Apply);
 

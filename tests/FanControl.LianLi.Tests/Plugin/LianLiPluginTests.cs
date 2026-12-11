@@ -195,6 +195,35 @@ public class LianLiPluginTests {
         Assert.Contains(logger.Messages, m => m.Contains("open failed for fake/wireless/tx: startup wait broke"));
     }
 
+    // The pair's saved settings are read only once both dongles are open, so a stand-in retrying a
+    // missing pair every thirty seconds does not write the settings' lines on every attempt.
+    [Fact]
+    public void ARebuildOfAMissingWirelessPair_ReadsNoSettings_UntilBothDonglesOpen() {
+        using var lConnect = new LConnectDirectory();
+        string pumpFile = lConnect.Locations.WirelessPumpSettingPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(pumpFile)!);
+        File.WriteAllText(pumpFile, "not gzip");
+        var enumerator = new FakeEnumerator(WirelessTransmitter(), WirelessReceiver()) {
+            ConfigureTransport = SeedWirelessDongles,
+            FailOpenWhen = info => info.ProductId == 0x8041,
+        };
+        var logger = new FakeLogger();
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, lConnect.Locations, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+        plugin.Initialize();
+        var plan = new ControllerPlan(DeviceKind.WirelessTransmitter, WirelessTransmitter(), WirelessReceiver());
+
+        for (int attempt = 0; attempt < 20; attempt++) {
+            _ = Assert.Throws<IOException>(() => plugin.Rebuild(plan, 0));
+        }
+
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("saved pump settings unusable"));
+        Assert.All(enumerator.Opened, transmitter => Assert.True(transmitter.IsDisposed));
+        enumerator.FailOpenWhen = null;
+        using IFanDevice controller = plugin.Rebuild(plan, 0);
+        Assert.Single(logger.Messages, m => m.Contains("saved pump settings unusable"));
+        plugin.Close();
+    }
+
     [Fact]
     public void Initialize_SkipsAWirelessDongleWithoutItsPartner() {
         var logger = new FakeLogger();
@@ -324,8 +353,8 @@ public class LianLiPluginTests {
     [Fact]
     public void InitializeThenLoad_RegistersThePumpAndCoolantTemperatureForAHydroShiftCurve() {
         // The 0x8051 pump MCU is a WinUSB device the plugin builds as a pump controller: one control
-        // with its rpm, and the liquid temperature as a curve source. Its first write takes the
-        // pump off the motherboard header.
+        // with its rpm, and the liquid temperature as a curve source. With no speed from FanControl
+        // the pump is left on the motherboard header: L-Connect takes it off only with a speed.
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(HydroShiftCurve());
         using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
@@ -342,7 +371,7 @@ public class LianLiPluginTests {
 
         // Close before reading the transport: the worker polls it until the plugin stops.
         plugin.Close();
-        Assert.Equal(new byte[] { 0x64, 1, 0, 0, 0, 0, 0, 0 }, enumerator.Opened[0].Writes[0]);
+        Assert.DoesNotContain(enumerator.Opened[0].Writes, write => write[0] == 0x64);
         Assert.Contains(logger.Messages, m => m.Contains("kind=HydroShiftCurve pump and liquid temperature path=fake/hydroshift-curve"));
     }
 
@@ -646,6 +675,7 @@ public class LianLiPluginTests {
                     Stored(DeviceKind.UniFan, 0x7750, HidHubPath, 0, "Lian Li Uni #1"),
                     Stored(DeviceKind.UniFan, 0xA102, SliPath, 1, "Lian Li Uni #2"),
                 },
+                clock.UtcNow,
                 new FakeLogger());
 
             var logger = new FakeLogger();
@@ -969,9 +999,9 @@ public class LianLiPluginTests {
     }
 
     [Fact]
-    public void AHydroShiftCurveWhoseSetupWriteIsRejected_StaysRegistered_AndLogsIt() {
-        // The MCU opens but rejects the software-control write. The pump must stay registered - the
-        // worker re-asserts it after a reconnect and when the pump reports it follows the header.
+    public void AHydroShiftCurveThatRejectsWrites_StaysRegistered_SinceItsBuildWritesNothing() {
+        // The MCU opens but rejects every write. The build writes nothing to it, so the pump stays
+        // registered, and software control goes out with its first speed instead.
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(HydroShiftCurve()) { FailWrites = true };
         using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
@@ -984,7 +1014,7 @@ public class LianLiPluginTests {
         Assert.Single(container.TempSensors);
 
         plugin.Close();
-        Assert.Contains(logger.Messages, m => m.Contains("software-control assert failed for fake/hydroshift-curve"));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("software-control"));
         Assert.All(enumerator.Opened, transport => Assert.True(transport.IsDisposed));
     }
 

@@ -15,7 +15,8 @@ namespace FanControl.LianLi.Devices;
 /// wired controllers drive it (<c>docs/protocol.md</c>, "The FLEX receivers over USB"): the status
 /// record read once a second for the fan count and each fan's RPM, and one speed command for the
 /// whole chain whenever its duty changes or is due its re-send. Each command is written and its
-/// one-packet reply read. A status reply too short for the record or naming no address is refused,
+/// one-packet reply read, and once a reply was missed or read out of turn the pipe is read empty
+/// before the next command (<see cref="StaleReplyDrain"/>). A status reply too short for the record or naming no address is refused,
 /// as L-Connect 2.2.1 refuses it; one that does not echo the command is taken, as 2.2.1 takes it,
 /// and said once, except that once the address is known one naming another is taken only when the
 /// next read names it too. A chain whose status puts it on receiver slot
@@ -95,9 +96,30 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     // Whether a reconnect is among the first three in an hour, and so logged with the re-send that follows it.
     private readonly RepeatWindow _reconnects;
 
+    // A reply that comes late stays in the receiver's IN endpoint and would be read as the next
+    // command's; once one is missed or read out of turn, the next exchange drains the pipe first.
+    private readonly StaleReplyDrain _drain;
+
+    // The runs of drains that found replies left over, logged under the Log Volume rule.
+    private readonly RunLog _runs;
+
+    // Set once the build has identified the receiver: a drain during the build is not logged, since a
+    // build that fails is retried as a new controller and one that succeeds says how many attempts it took.
+    private bool _identified;
+
+    // The status is asked for this many times at the build, a drain before each after a slip, so one
+    // late or stray reply does not leave the receiver unbuilt until FanControl's next refresh. L-Connect
+    // asks again on its receiver timer, every round, until a status is valid (SetStatus: "wait for the
+    // next round").
+    private const int BuildStatusAttempts = 3;
+
+    // RunLog key of a drain that found replies left over from earlier commands.
+    private const string ReplyOrderKey = "reply order";
+
     /// <summary>
-    /// Take ownership of the receiver and read its status once for its address and fan count.
-    /// Throws when the receiver does not answer, or answers with something other than its status.
+    /// Take ownership of the receiver and read its status for its address and fan count, asking up
+    /// to three times. Throws when the receiver does not answer, or answers with something other than
+    /// its status, at all three.
     /// The chain gets no sensors until <see cref="SettleOwnership"/> says it is driven here.
     /// </summary>
     public FlexReceiverController(
@@ -110,14 +132,44 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         _processState = processState ?? throw new ArgumentNullException(nameof(processState));
         _reconnectReplay = new ReconnectReplay(_clock);
         _reconnects = new RepeatWindow(_clock);
+        _drain = new StaleReplyDrain(_transport, FlexReceiverProtocol.PacketLength);
+        _runs = new RunLog("F" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
 
-        WirelessDeviceRecord status = ReadStatus(null, out byte[] reply);
+        WirelessDeviceRecord status;
+        byte[] reply;
+        string? firstFailure = null;
+        int attempt = 1;
+        while (true) {
+            try {
+                status = ReadStatus(null, out reply);
+                break;
+            } catch (IOException ex) when (attempt < BuildStatusAttempts && !_transport.IsFaulted) {
+                // Asked again, after a drain when the failure was a slip; the last attempt's failure fails
+                // the build, and so does one that lost the handle, which the transport reopens on its backoff.
+                firstFailure ??= ex.Message;
+                attempt++;
+            }
+        }
+
         _mac = status.Mac;
         MacText = status.MacText;
         _label = "Lian Li " + FlexReceiverProtocol.ProductName(family) + " USB " + MacText.Substring(MacText.Length - 6);
         _fanCount = status.FanCount;
         _lastStatus = status;
         _identifiedGeneration = _transport.Generation;
+        _identified = true;
+        if (firstFailure != null) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "F{0}:{1} answered the status request at attempt {2} of {3}; the first failed: {4}",
+                _index,
+                MacText,
+                attempt,
+                BuildStatusAttempts,
+                firstFailure));
+        }
+
+        NoteFirstStatus(reply);
         NoteNotEchoed(reply);
     }
 
@@ -367,6 +419,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     /// and notice the chain changing hands with the wireless controller.
     /// </summary>
     public void PollRpm() {
+        _runs.SumUpIfDue();
         if (_anotherReceiver || !TryReadStatus(out WirelessDeviceRecord status)) {
             return;
         }
@@ -414,6 +467,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     }
 
     public void Dispose() {
+        _runs.Flush();
         _transport.Dispose();
     }
 
@@ -424,10 +478,46 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     private string FanName(int slot) => _label + " Fan " + (slot + 1).ToString(CultureInfo.InvariantCulture) + " RPM";
 
     // Every command is answered with one packet, which is read and returned so it is never left in
-    // the pipe to be read as the next request's reply (SendAndRead reads after every write).
+    // the pipe to be read as the next request's reply (SendAndRead reads after every write). A reply
+    // that did not come, or that echoes the other command, is a slip: the reply it stands for may
+    // still be in the pipe, so the next exchange drains it first (StaleReplyDrain).
     private byte[] Exchange(byte[] command) {
+        int? drained = _drain.DrainIfSlipped();
+        if (drained > 0 && _identified) {
+            _runs.Failed(ReplyOrderKey, "replies left over", string.Format(
+                CultureInfo.InvariantCulture,
+                "F{0}:{1}: {2} reply packet(s) left over from earlier commands were drained from the receiver's pipe, as L-Connect drains it after every reply",
+                _index,
+                MacText,
+                drained));
+        }
+
         _transport.Write(command);
-        return _transport.Read(FlexReceiverProtocol.PacketLength);
+        byte[] reply;
+        try {
+            reply = _transport.Read(FlexReceiverProtocol.PacketLength);
+        } catch (DeviceReplyMissingException) {
+            _drain.Slipped();
+            throw;
+        }
+
+        if (FlexReceiverProtocol.IsOtherCommandsReply(command, reply)) {
+            _drain.Slipped();
+        } else if (_runs.IsFailing(ReplyOrderKey)) {
+            _runs.Recovered(ReplyOrderKey, string.Format(
+                CultureInfo.InvariantCulture, "F{0}:{1}: the receiver's replies are in turn again", _index, MacText));
+        }
+
+        return reply;
+    }
+
+    // The receiver's first status reply whole, once per process for each receiver, so the first
+    // owner's log holds the bytes the record is decoded from.
+    private void NoteFirstStatus(byte[] reply) {
+        if (_processState.NoteOnce("flex status " + MacText)) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture, "F{0}:{1} status reply: {2}", _index, MacText, Hex(reply)));
+        }
     }
 
     // The status record, refused when it is too short or names no address, as
@@ -541,8 +631,10 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     }
 
     // A reply's first bytes, for the said-once lines: the command byte, the address and the master.
-    private static string Head(byte[] reply)
-        => string.Join(" ", reply.Take(13).Select(b => b.ToString("x2", CultureInfo.InvariantCulture)));
+    private static string Head(byte[] reply) => Hex(reply.Take(13));
+
+    private static string Hex(IEnumerable<byte> bytes)
+        => string.Join(" ", bytes.Select(b => b.ToString("x2", CultureInfo.InvariantCulture)));
 
     // The status of the receiver on the path, which must name this address: false, with the
     // receiver given up on permanently, when it names another (two receivers swapped between ports while
@@ -568,7 +660,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         NoteNotEchoed(reply);
 
         if (generation != _identifiedGeneration) {
-            _reconnectReplay.Owe();
+            _reconnectReplay.Owe(generation);
             _reconnectReplay.Apply();
             bool logged = _reconnects.IsLogged();
             lock (_lock) {

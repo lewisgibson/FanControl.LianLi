@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using FanControl.LianLi.Logging;
 
@@ -14,10 +15,14 @@ internal interface IRememberedControllerStore {
     /// <summary>
     /// What was saved: empty when nothing was, or what was is not usable (logged); null when it
     /// could not be read just now (logged) and is worth reading again - it is not to be replaced
-    /// until it has been.
+    /// until it has been. <paramref name="savedUtc"/> is when it was saved, or null when that is not
+    /// known (nothing saved, or saved by an earlier version that did not record it).
     /// </summary>
-    IReadOnlyList<StoredController>? Load(ILog log);
+    IReadOnlyList<StoredController>? Load(ILog log, out DateTime? savedUtc);
 
-    /// <summary>Replace what is saved with <paramref name="controllers"/>; a failure is logged.</summary>
-    void Save(IReadOnlyList<StoredController> controllers, ILog log);
+    /// <summary>
+    /// Replace what is saved with <paramref name="controllers"/>, saved at <paramref name="savedUtc"/>,
+    /// and say whether it was; a failure is logged.
+    /// </summary>
+    bool Save(IReadOnlyList<StoredController> controllers, DateTime savedUtc, ILog log);
 }

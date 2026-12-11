@@ -761,4 +761,36 @@ public class TlFanControllerTests {
         controller.ApplyPending();
         Assert.Contains("T0 reconnected: setup replayed (transport generation 5)", log.Messages);
     }
+
+    // A reconnect that is not logged re-sends the speeds it had quietly, but a fan that had no speed
+    // then has nothing re-sent: the first speed FanControl gives it later is its first, and logged.
+    // A speed of 0% is a speed like any other: it is re-sent quietly, not logged again.
+    [Theory]
+    [InlineData(50)]
+    [InlineData(0)]
+    public void AFanWithNoSpeedAtAReconnectThatIsNotLogged_HasItsFirstSpeedLogged(int duty) {
+        var transport = new FakeDeviceTransport();
+        transport.ReplyFor = written => written[1] == 0xA1 ? HandshakeReply((0, 0, 1000), (0, 1, 1000)) : CommandPacket.Build(written[1], 0x00);
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        var controller = new TlFanController(0, transport, clock, log);
+        controller.SetTarget(0, duty);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+        }
+
+        int lines = log.Messages.Count;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count); // the fourth reconnect and the speed it re-sends, 0% as much as any
+
+        controller.SetTarget(1, 70);
+        controller.ApplyPending();
+
+        Assert.Equal(new[] { "Set T0:0/1 = 70%" }, log.Messages.Skip(lines));
+    }
 }

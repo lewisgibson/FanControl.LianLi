@@ -156,4 +156,20 @@ public sealed class WirelessProcessStateTests {
         Assert.Throws<ArgumentNullException>(() => state.ReleaseChainTarget(null!));
         Assert.Throws<ArgumentNullException>(() => state.ChainTarget(null!));
     }
+
+    // A diagnostic line is written once for the process, and no more than MaximumNotes different ones.
+    [Fact]
+    public void NoteOnce_IsTrueTheFirstTimeOnly_UpToTheCap() {
+        var state = new WirelessProcessState();
+
+        Assert.True(state.NoteOnce("a"));
+        Assert.False(state.NoteOnce("a"));
+        for (int i = 1; i < WirelessProcessState.MaximumNotes; i++) {
+            Assert.True(state.NoteOnce("key " + i));
+        }
+
+        Assert.False(state.NoteOnce("one too many"));
+        Assert.False(state.NoteOnce("a"));
+        Assert.Throws<ArgumentNullException>(() => state.NoteOnce(null!));
+    }
 }

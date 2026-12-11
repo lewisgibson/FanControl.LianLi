@@ -314,13 +314,15 @@ internal sealed class FanController : IFanDevice {
             return;
         }
 
-        _reconnectReplay.Owe();
+        _reconnectReplay.Owe(generation);
         _reconnectReplay.Apply();
         AssertManualMode();
         bool logged = _reconnects.IsLogged();
         lock (_lock) {
+            // Only a speed being re-sent is re-sent quietly: a channel with none keeps its first
+            // speed logged, however much later FanControl gives it one.
             for (int ch = 0; ch < Channels; ch++) {
-                _lastWritten[ch] = logged ? -2 : ChannelWriteDecision.ResendQuietly;
+                _lastWritten[ch] = logged || _target[ch] < 0 ? -2 : ChannelWriteDecision.ResendQuietly;
             }
         }
 

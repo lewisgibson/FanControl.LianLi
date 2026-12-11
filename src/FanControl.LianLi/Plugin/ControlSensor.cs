@@ -54,21 +54,32 @@ internal sealed class ControlSensor : IPluginControlSensor2 {
 
     // FanControl calls Set every update with whatever its curve says, usually the same value, so
     // the worker is only woken for a duty that differs from the last one. The duty is the whole
-    // percent sent to the device: a curve moving from 43.2 to 43.6 changes nothing to send, and
-    // waking for it would only poll every controller early.
+    // percent sent to the device, rounded to the nearest (half away from zero), since every device
+    // takes a whole percent: a curve asking for 0.6% means a turning fan, not a stopped one. A curve
+    // moving from 43.6 to 44.2 changes nothing to send, and waking for it would only poll every
+    // controller early. A value outside 0-100 is held to it, so no fraction below zero reads as the
+    // "released" duty (-1); a NaN says nothing about what to send, so it is ignored and the last
+    // target stays.
     public void Set(float val) {
-        int duty = (int)val;
+        if (float.IsNaN(val)) {
+            return;
+        }
+
+        int duty = ToDuty(val);
         _controller.SetTarget(_channel, duty);
         if (_chain != null) {
             _chains.SetChainTarget(_chain, duty);
         }
 
-        bool changed = _commanded is not float previous || (int)previous != duty;
+        bool changed = _commanded is not float previous || ToDuty(previous) != duty;
         _commanded = val;
         if (changed) {
             _changed();
         }
     }
+
+    private static int ToDuty(float value)
+        => value <= 0 ? 0 : value >= 100 ? 100 : (int)Math.Round(value, MidpointRounding.AwayFromZero);
 
     public void Reset() {
         _controller.ReleaseChannel(_channel);

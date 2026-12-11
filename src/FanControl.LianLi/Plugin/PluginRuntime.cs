@@ -17,7 +17,9 @@ namespace FanControl.LianLi.Plugin;
 /// controllers the process has built are remembered here, where the next instance can stand in for
 /// one it cannot reach. What is remembered is also kept between runs through an
 /// <see cref="IRememberedControllerStore"/>, so after a reboot the sensors are registered before the
-/// devices have answered, and one not built for <see cref="ForgetAfter"/> is let go.
+/// devices have answered, and one not built for <see cref="ForgetAfter"/> is let go. A controller
+/// let go keeps its index: the wired sensor ids are keyed on it, so one that returns gets it back,
+/// and no other controller is given it meanwhile.
 /// </summary>
 internal sealed class PluginRuntime {
     // The least time between two refresh requests. A device that keeps appearing and vanishing
@@ -37,6 +39,11 @@ internal sealed class PluginRuntime {
     // a time, each snapshot taken inside the gate, so the file always ends with the newest state and
     // two writers never share its temporary file.
     private readonly object _saveGate = new object();
+
+    // When a save was last tried, and whether the last save made while running (PersistIfDue)
+    // failed, so a file that cannot be written is logged once, not at every interval. Guarded by _saveGate.
+    private DateTime _lastSaveUtc = DateTime.MinValue;
+    private bool _saveWhileRunningFailing;
     private readonly IClock _clock;
     private readonly IRememberedControllerStore _store;
     // Bumped when the file is read after a scan numbered controllers without it.
@@ -53,6 +60,10 @@ internal sealed class PluginRuntime {
     private readonly Dictionary<string, RememberedController> _remembered =
         new Dictionary<string, RememberedController>(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> _lastSeen = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+
+    // The indices kept for controllers let go, by key: not stood in for, but numbered by
+    // IndexFor as if they were still remembered.
+    private readonly Dictionary<string, StoredController> _reserved = new Dictionary<string, StoredController>(StringComparer.Ordinal);
 
     // The build running for each key, and the index it was given. A build can outlive the scan that
     // started it - and that scan's plugin instance - so its index is held here until its result lands,
@@ -73,6 +84,16 @@ internal sealed class PluginRuntime {
 
     private object? _owner;
     private KeepAliveWorker? _worker;
+
+    // The running worker's controllers, in the worker's order, and the key each was remembered under
+    // (empty when the worker was started without them): what PersistIfDue marks as seen.
+    private IReadOnlyList<IFanDevice> _workerControllers = Array.Empty<IFanDevice>();
+    private IReadOnlyList<string> _workerKeys = Array.Empty<string>();
+
+    // The sensors each controller's latest build reported and drove, by key: the ones a save made
+    // while it runs and answers marks as seen, as the next scan's build of it would.
+    private readonly Dictionary<string, IReadOnlyCollection<string>> _driven =
+        new Dictionary<string, IReadOnlyCollection<string>>(StringComparer.Ordinal);
     private string? _refreshReason;
     private DateTime? _lastRefresh;
 
@@ -97,7 +118,12 @@ internal sealed class PluginRuntime {
     /// <summary>
     /// Read what earlier runs remembered, once per process; later calls do nothing, unless the file
     /// could not be read then, when the next call reads it again (and nothing is saved until one has).
-    /// A controller no scan has built for longer than <see cref="ForgetAfter"/> is dropped.
+    /// A controller no scan has built for longer than <see cref="ForgetAfter"/> is dropped, keeping
+    /// its index. The time is counted while the plugin ran: what was saved is aged from when it was
+    /// saved (or, in a file an earlier version saved, from the newest time in it), so a machine left
+    /// off, or an account whose FanControl was not opened, for longer than the window loses nothing,
+    /// the app and the service each number the controllers as they last did, and a controller gone
+    /// for good is still let go across restarts.
     /// </summary>
     public void Restore(ILog log) {
         if (log is null) {
@@ -112,7 +138,7 @@ internal sealed class PluginRuntime {
             _restoring = true;
         }
 
-        IReadOnlyList<StoredController>? read = _store.Load(log);
+        IReadOnlyList<StoredController>? read = _store.Load(log, out DateTime? savedUtc);
         lock (_sync) {
             _restoring = false;
             _restored = read != null;
@@ -126,6 +152,7 @@ internal sealed class PluginRuntime {
         DateTime now = _clock.UtcNow;
         int kept = 0;
         int expired = 0;
+        List<string> repaired;
         lock (_sync) {
             // A scan that ran before this read numbered its controllers without the file. Any build
             // it started that is still running carries those numbers, so a new epoch begins: what
@@ -137,10 +164,35 @@ internal sealed class PluginRuntime {
                 _unnumberedBuilds.UnionWith(_building.Keys);
             }
 
+            // The file was last saved by this account's plugin when it last ran (Persist, after each
+            // scan, every quarter of an hour while running and when FanControl closes it), so the time since
+            // is time it was not running. A file an earlier version saved has no such time, and is aged
+            // from its newest controller time, when that plugin last built one: measured from that
+            // alone, a controller missing for good would be moved on again at every restart and never
+            // let go. The later of the two is taken, so a saved time behind the controllers' own (a
+            // boot with the clock years back, or a damaged time) never moves them into the future. A
+            // time at or after it is taken as now, and nothing is moved past now (ShiftedTime), so a
+            // damaged time near the end of the calendar cannot overflow. With the clock behind it (the
+            // clock went back) nothing is moved on, and a time after now is brought back to now, so
+            // such a controller is kept for a whole window from now rather than aged by the jump.
+            DateTime lastRan = savedUtc ?? DateTime.MinValue;
+            foreach (StoredController entry in stored) {
+                if (!entry.IsReservation && entry.LastSeenUtc > lastRan) {
+                    lastRan = entry.LastSeenUtc;
+                }
+            }
             var saved = new Dictionary<string, StoredController>(StringComparer.Ordinal);
-            foreach (StoredController controller in stored) {
+            var reservations = new List<StoredController>();
+            foreach (StoredController entry in stored) {
+                if (entry.IsReservation) {
+                    reservations.Add(entry);
+                    continue;
+                }
+
+                StoredController controller = entry.Shifted(lastRan, now);
                 if (ClockSpan.IsOlderThan(now, controller.LastSeenUtc, ForgetAfter)) {
                     expired++;
+                    reservations.Add(controller.AsReservation());
                     continue;
                 }
 
@@ -159,14 +211,26 @@ internal sealed class PluginRuntime {
                 kept++;
             }
 
+            // An index is kept for a controller let go only while no controller remembered, and no
+            // other kept index, has it.
+            var reserved = new Dictionary<string, StoredController>(StringComparer.Ordinal);
+            foreach (StoredController reservation in reservations) {
+                if (!saved.ContainsKey(reservation.Key)
+                    && !saved.Values.Concat(reserved.Values).Any(other => other.Controller.Index == reservation.Controller.Index)) {
+                    reserved[reservation.Key] = reservation;
+                }
+            }
+
             // Anything already remembered was built by a scan that ran while the file could not be
             // read, and numbered without it. The file wins: a controller it has keeps its saved index
-            // and every sensor it saved, and one numbered onto a saved index is let go, to be
-            // numbered again by the next scan. Keeping the guesses would move a curve onto another
-            // controller's fans permanently once they were saved over the file.
+            // and every sensor it saved, and one numbered onto an index the file gives another
+            // controller, remembered or let go, is let go, to be numbered again by the next scan.
+            // Keeping the guesses would move a curve onto another controller's fans permanently once
+            // they were saved over the file.
             foreach (KeyValuePair<string, RememberedController> guessed in _remembered.ToList()) {
                 if (!saved.ContainsKey(guessed.Key)
-                    && saved.Values.Any(other => other.Controller.Index == guessed.Value.Index)) {
+                    && saved.Values.Concat(reserved.Values).Any(
+                        other => other.Controller.Index == guessed.Value.Index && !string.Equals(other.Key, guessed.Key, StringComparison.Ordinal))) {
                     _ = _remembered.Remove(guessed.Key);
                     _ = _lastSeen.Remove(guessed.Key);
                     _ = _firstRememberedHere.Remove(guessed.Key);
@@ -189,6 +253,20 @@ internal sealed class PluginRuntime {
 
                 _ = _firstRememberedHere.Remove(controller.Key);
             }
+
+            // A kept index whose controller is remembered again (a scan built it while the file
+            // could not be read) is its own.
+            foreach (StoredController reservation in reserved.Values) {
+                if (!_remembered.ContainsKey(reservation.Key)) {
+                    _reserved[reservation.Key] = reservation;
+                }
+            }
+
+            repaired = GiveEachSensorOneOwner();
+        }
+
+        foreach (string line in repaired) {
+            log.Write(line);
         }
 
         if (stored.Count > 0) {
@@ -202,10 +280,10 @@ internal sealed class PluginRuntime {
     }
 
     /// <summary>
-    /// Let go of every remembered controller no scan has built for <see cref="ForgetAfter"/>, and of
-    /// every sensor no build has reported for as long, on every scan: FanControl's service can run
-    /// for months across sleeps and wakes, so the window cannot wait for the next process. A
-    /// controller whose build is still running is kept.
+    /// Let go of every remembered controller no scan has built for <see cref="ForgetAfter"/>, keeping
+    /// its index, and of every sensor no build has reported for as long, on every scan: FanControl's
+    /// service can run for months across sleeps and wakes, so the window cannot wait for the next
+    /// process. A controller whose build is still running is kept.
     /// </summary>
     public void ForgetExpired(ILog log) {
         if (log is null) {
@@ -217,6 +295,7 @@ internal sealed class PluginRuntime {
             DateTime now = _clock.UtcNow;
             foreach (string key in new List<string>(_remembered.Keys)) {
                 if (ClockSpan.IsOlderThan(now, _lastSeen[key], ForgetAfter) && !_building.ContainsKey(key)) {
+                    _reserved[key] = new StoredController(key, _remembered[key], _lastSeen[key], isReservation: true);
                     _ = _remembered.Remove(key);
                     _ = _lastSeen.Remove(key);
                     forgotten.Add(key);
@@ -232,6 +311,16 @@ internal sealed class PluginRuntime {
         }
     }
 
+    /// <summary>
+    /// How often what is remembered is saved while the plugin runs (<see cref="PersistIfDue"/>), so the
+    /// time in the file is at most this stale however the session ends: a session FanControl ends
+    /// without closing the plugin (Windows shutting it down, a crash, a power cut) would otherwise count
+    /// as time not running, and a controller gone for good would never be let go on a PC used that way.
+    /// A quarter of an hour, so a PC used for short sessions still counts most of each, for one small
+    /// file write each time.
+    /// </summary>
+    public static readonly TimeSpan SaveWhileRunningInterval = TimeSpan.FromMinutes(15);
+
     /// <summary>Save what is remembered now, for the next run.</summary>
     public void Persist(ILog log) {
         if (log is null) {
@@ -239,23 +328,96 @@ internal sealed class PluginRuntime {
         }
 
         lock (_saveGate) {
-            var stored = new List<StoredController>();
-            lock (_sync) {
-                // A saved file not read yet would lose what it holds; it is read again, and only
-                // then replaced.
-                if (!_restored) {
-                    log.Write("remembered controllers not saved: the saved ones have not been read yet");
-                    return;
-                }
+            _ = Save(log);
+        }
+    }
 
-                foreach (KeyValuePair<string, RememberedController> entry in _remembered) {
-                    stored.Add(new StoredController(entry.Key, entry.Value, _lastSeen[entry.Key]));
+    /// <summary>
+    /// Save what is remembered when <paramref name="owner"/> runs the controllers and
+    /// <see cref="SaveWhileRunningInterval"/> has passed since the last save, so at most one write an
+    /// interval. Each controller the worker drives whose last poll went through is marked as seen
+    /// first, with the sensors its latest build reported: a time is otherwise only set when a scan
+    /// builds the controller, so a FanControl left running for longer than <see cref="ForgetAfter"/>
+    /// would let every healthy controller go at its next refresh or start. A stand-in that has not
+    /// reached its controller, or a controller whose device stopped answering, is left to age. Writes
+    /// no line for a save that goes through; one that fails is logged once, and once more when a save
+    /// goes through again. Called on every host update.
+    /// </summary>
+    public void PersistIfDue(object owner, ILog log) {
+        if (log is null) {
+            throw new ArgumentNullException(nameof(log));
+        }
+
+        KeepAliveWorker running;
+        IReadOnlyList<IFanDevice> controllers;
+        IReadOnlyList<string> keys;
+        lock (_sync) {
+            if (!_restored || !(_worker is KeepAliveWorker worker) || !ReferenceEquals(_owner, owner)) {
+                return;
+            }
+
+            running = worker;
+            controllers = _workerControllers;
+            keys = _workerKeys;
+        }
+
+        lock (_saveGate) {
+            if (ClockSpan.Since(_clock.UtcNow, _lastSaveUtc) < SaveWhileRunningInterval) {
+                return;
+            }
+
+            // Asked outside the memory's lock: a stand-in takes its own lock to answer, and raises
+            // its adoption, which remembers, outside it.
+            var answering = new List<string>();
+            for (int i = 0; i < keys.Count; i++) {
+                if (running.IsAnswering(i) && !(controllers[i] is ReconnectingFanDevice standIn && !standIn.IsConnected)) {
+                    answering.Add(keys[i]);
                 }
             }
 
-            stored.Sort((a, b) => a.Controller.Index.CompareTo(b.Controller.Index));
-            _store.Save(stored, log);
+            bool wasFailing = _saveWhileRunningFailing;
+            _saveWhileRunningFailing = !Save(wasFailing ? DiscardedLog.Instance : log, answering);
+            if (wasFailing && !_saveWhileRunningFailing) {
+                log.Write("remembered controllers saved again");
+            }
         }
+    }
+
+    // Caller holds _saveGate. Every attempt counts as a save for PersistIfDue's interval, so a file
+    // that cannot be written is tried once an interval, not on every update.
+    private bool Save(ILog log) => Save(log, Array.Empty<string>());
+
+    // Caller holds _saveGate. As Save, first marking the controllers under answering as seen now.
+    private bool Save(ILog log, IReadOnlyCollection<string> answering) {
+        _lastSaveUtc = _clock.UtcNow;
+        var stored = new List<StoredController>();
+        lock (_sync) {
+            // A saved file not read yet would lose what it holds; it is read again, and only
+            // then replaced.
+            if (!_restored) {
+                log.Write("remembered controllers not saved: the saved ones have not been read yet");
+                return false;
+            }
+
+            // Only a controller this process built under its key is marked: one remembered only
+            // from the file, or let go since, is left as it is.
+            foreach (string key in answering) {
+                if (_remembered.TryGetValue(key, out RememberedController? remembered)
+                    && _driven.TryGetValue(key, out IReadOnlyCollection<string>? driven)) {
+                    _remembered[key] = remembered.Seen(driven, _lastSaveUtc);
+                    _lastSeen[key] = _lastSaveUtc;
+                }
+            }
+
+            foreach (KeyValuePair<string, RememberedController> entry in _remembered) {
+                stored.Add(new StoredController(entry.Key, entry.Value, _lastSeen[entry.Key]));
+            }
+
+            stored.AddRange(_reserved.Values);
+        }
+
+        stored.Sort((a, b) => a.Controller.Index.CompareTo(b.Controller.Index));
+        return _store.Save(stored, _lastSaveUtc, log);
     }
 
     /// <summary>
@@ -273,11 +435,13 @@ internal sealed class PluginRuntime {
         worker?.Dispose();
     }
 
-    /// <summary>Stop the running worker only if <paramref name="owner"/> started it.</summary>
-    public void StopIfOwnedBy(object owner) {
+    /// <summary>Stop the running worker only if <paramref name="owner"/> started it, and say whether it did.</summary>
+    public bool StopIfOwnedBy(object owner) {
         KeepAliveWorker? worker = null;
+        bool owned;
         lock (_sync) {
-            if (ReferenceEquals(_owner, owner)) {
+            owned = ReferenceEquals(_owner, owner);
+            if (owned) {
                 worker = _worker;
                 _worker = null;
                 _owner = null;
@@ -285,13 +449,31 @@ internal sealed class PluginRuntime {
         }
 
         worker?.Dispose();
+        return owned;
     }
 
     /// <summary>
     /// Start a worker over <paramref name="controllers"/> on behalf of <paramref name="owner"/>,
-    /// stopping whatever was running first.
+    /// stopping whatever was running first. Without their keys, none of them is marked as seen while
+    /// it runs (see <see cref="PersistIfDue"/>).
     /// </summary>
-    public void Start(object owner, IReadOnlyList<IFanDevice> controllers, ILog log) {
+    public void Start(object owner, IReadOnlyList<IFanDevice> controllers, ILog log)
+        => Start(owner, controllers, Array.Empty<string>(), log);
+
+    /// <summary>
+    /// Start a worker over <paramref name="controllers"/>, each under the key it is remembered by, on
+    /// behalf of <paramref name="owner"/>, stopping whatever was running first. A controller that
+    /// answers is marked as seen by the saves made while it runs (<see cref="PersistIfDue"/>).
+    /// </summary>
+    public void Start(object owner, IReadOnlyList<KeyValuePair<string, IFanDevice>> controllers, ILog log) {
+        if (controllers is null) {
+            throw new ArgumentNullException(nameof(controllers));
+        }
+
+        Start(owner, controllers.Select(controller => controller.Value).ToArray(), controllers.Select(controller => controller.Key).ToArray(), log);
+    }
+
+    private void Start(object owner, IReadOnlyList<IFanDevice> controllers, IReadOnlyList<string> keys, ILog log) {
         if (owner is null) {
             throw new ArgumentNullException(nameof(owner));
         }
@@ -303,6 +485,8 @@ internal sealed class PluginRuntime {
             previous = _worker;
             _worker = worker;
             _owner = owner;
+            _workerControllers = controllers;
+            _workerKeys = keys;
 
             // The instance starting the worker has not loaded yet: what the last one registered is
             // FanControl's until this one's Load replaces it, and a claim made before then is that
@@ -416,6 +600,8 @@ internal sealed class PluginRuntime {
 
             _remembered[key] = merged;
             _lastSeen[key] = now;
+            _driven[key] = driven.DrivenIds;
+            _ = _reserved.Remove(key);
             claimed = Claim(key, controller.DrivenIds);
             return merged;
         }
@@ -445,6 +631,43 @@ internal sealed class PluginRuntime {
         return taken;
     }
 
+    // Caller holds _sync. A sensor id belongs to one controller (see Remember), but a file this did
+    // not write, or one read only after a scan remembered without it, can give one id to two. Each
+    // such id is left with the controller seen last (the lower index on a tie) and taken from the
+    // others, or every pass would register it under one and find it remembered under the other.
+    // Returns a line for each controller that lost any.
+    private List<string> GiveEachSensorOneOwner() {
+        var lines = new List<string>();
+        var owners = new Dictionary<string, string>(StringComparer.Ordinal);
+        IEnumerable<KeyValuePair<string, RememberedController>> newestFirst = _remembered
+            .OrderByDescending(entry => _lastSeen[entry.Key])
+            .ThenBy(entry => entry.Value.Index)
+            .ToList();
+        foreach (KeyValuePair<string, RememberedController> entry in newestFirst) {
+            var shared = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string id in entry.Value.Ids) {
+                if (owners.ContainsKey(id)) {
+                    _ = shared.Add(id);
+                    continue;
+                }
+
+                owners[id] = entry.Key;
+            }
+
+            if (shared.Count > 0) {
+                _remembered[entry.Key] = entry.Value.Without(shared);
+                lines.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "remembered controller {0} let go of {1} sensor(s) another controller seen later also had: {2}",
+                    entry.Key,
+                    shared.Count,
+                    string.Join(", ", shared)));
+            }
+        }
+
+        return lines;
+    }
+
     /// <summary>
     /// Every remembered sensor id and the key of the controller it is remembered under, as one
     /// snapshot: what a registration pass decides whose each id is from, so a hand-over the worker
@@ -453,7 +676,10 @@ internal sealed class PluginRuntime {
     public Dictionary<string, string> Owners() {
         var owners = new Dictionary<string, string>(StringComparer.Ordinal);
         lock (_sync) {
-            foreach (KeyValuePair<string, RememberedController> entry in _remembered) {
+            // Walked last to first, so an id under two controllers ends with the first, the one
+            // OwnerOf answers. Restore and Remember leave each id under one controller, so this only
+            // decides a tie that should not arise.
+            foreach (KeyValuePair<string, RememberedController> entry in _remembered.Reverse()) {
                 foreach (string id in entry.Value.Ids) {
                     owners[id] = entry.Key;
                 }
@@ -661,8 +887,9 @@ internal sealed class PluginRuntime {
 
     /// <summary>
     /// The index for the controller at <paramref name="key"/>: the one it was first built at, so its
-    /// sensor ids never move within a process, or else the lowest index neither remembered for
-    /// another controller nor already in <paramref name="taken"/>. The first scan of a process
+    /// sensor ids never move within a process, or the one kept for it since it was let go, or else
+    /// the lowest index neither remembered nor kept for another controller nor already in
+    /// <paramref name="taken"/>. The first scan of a process
     /// therefore numbers controllers in scan order, as before any were remembered. The
     /// chosen index is added to <paramref name="taken"/>.
     /// </summary>
@@ -684,10 +911,20 @@ internal sealed class PluginRuntime {
                 return running;
             }
 
+            if (_reserved.TryGetValue(key, out StoredController? kept) && taken.Add(kept.Controller.Index)) {
+                return kept.Controller.Index;
+            }
+
             var reserved = new HashSet<int>();
             foreach (KeyValuePair<string, RememberedController> entry in _remembered) {
                 if (!string.Equals(entry.Key, key, StringComparison.Ordinal)) {
                     _ = reserved.Add(entry.Value.Index);
+                }
+            }
+
+            foreach (KeyValuePair<string, StoredController> entry in _reserved) {
+                if (!string.Equals(entry.Key, key, StringComparison.Ordinal)) {
+                    _ = reserved.Add(entry.Value.Controller.Index);
                 }
             }
 
@@ -819,6 +1056,16 @@ internal sealed class PluginRuntime {
             lock (_sync) {
                 return _remembered.Count;
             }
+        }
+    }
+
+    // The log a save made while running is given once one has failed and been logged: the same
+    // failure is not written again every hour (operational-awareness.md, "Log Volume"), and its end
+    // is logged by PersistIfDue.
+    private sealed class DiscardedLog : ILog {
+        public static readonly DiscardedLog Instance = new DiscardedLog();
+
+        public void Write(string message) {
         }
     }
 }

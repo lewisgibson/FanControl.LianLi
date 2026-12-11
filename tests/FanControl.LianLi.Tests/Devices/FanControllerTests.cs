@@ -256,7 +256,7 @@ public class FanControllerTests {
     }
 
     [Fact]
-    public void ApplyPending_ReplayFaults_RetriesOnTheNextTick() {
+    public void ApplyPending_SetupFaults_RetriesTheSetupOnTheNextTick_ButNotTheLookItAlreadyReplayed() {
         var (controller, transport, _) = NewSlController();
         int replays = 0;
         controller.ReplayOnReconnect(() => {
@@ -268,14 +268,15 @@ public class FanControllerTests {
         transport.Clear();
 
         // The device is back but still refuses writes: the fault reaches the worker and the
-        // generation stays unrecorded, so the whole replay runs again once writes succeed.
+        // generation stays unrecorded, so the setup runs again once writes succeed. The look was
+        // replayed for this reconnect already and is not sent again.
         transport.Generation = 1;
         transport.FailFeatures = true;
         Assert.Throws<IOException>(() => controller.ApplyPending());
         transport.FailFeatures = false;
         controller.ApplyPending();
 
-        Assert.Equal(2, replays);
+        Assert.Equal(1, replays);
         Assert.Equal(SetupWrites + 2, transport.Features.Count);
     }
 
@@ -341,6 +342,53 @@ public class FanControllerTests {
         clock.Advance(ChannelWriteDecision.RefreshInterval);
         controller.ApplyPending();
         Assert.Equal(2, replays); // done
+    }
+
+    // A device that refuses manual mode after a reconnect has the setup tried again every tick, but
+    // the look, already replayed for that reconnect, is not re-sent with it each time.
+    [Fact]
+    public void ApplyPending_AReconnectWhoseManualModeIsRefused_DoesNotReplayTheLookEveryTick() {
+        var (controller, transport, clock) = NewSlController();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return true;
+        });
+
+        transport.Generation = 1;
+        transport.FailFeatures = true;
+        for (int tick = 0; tick < 10; tick++) {
+            Assert.Throws<IOException>(controller.ApplyPending);
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1, replays);
+
+        transport.FailFeatures = false;
+        controller.ApplyPending();
+        Assert.Equal(1, replays);
+        Assert.Equal(SetupWrites, transport.Features.Count); // manual mode went through in the end
+    }
+
+    // A look the device keeps refusing while it also refuses manual mode is still tried on the
+    // keepalive interval, not every tick.
+    [Fact]
+    public void ApplyPending_ALookRefusedWhileManualModeIsRefused_IsTriedOnTheKeepaliveInterval() {
+        var (controller, transport, clock) = NewSlController();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return false;
+        });
+
+        transport.Generation = 1;
+        transport.FailFeatures = true;
+        for (int tick = 0; tick < 30; tick++) {
+            Assert.Throws<IOException>(controller.ApplyPending);
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(2, replays); // at once, then fifteen seconds on
     }
 
     [Fact]
@@ -759,4 +807,32 @@ public class FanControllerTests {
         controller.ApplyPending();
         Assert.Contains("C0 reconnected: setup replayed (transport generation 5)", log.Messages);
     }
+    // A reconnect that is not logged re-sends the speeds it had quietly, but a channel that had no
+    // speed then has nothing re-sent: the first speed FanControl gives it later is its first, and logged.
+    // A speed of 0% is a speed like any other: it is re-sent quietly, not logged again.
+    [Theory]
+    [InlineData(50)]
+    [InlineData(0)]
+    public void AChannelWithNoSpeedAtAReconnectThatIsNotLogged_HasItsFirstSpeedLogged(int duty) {
+        var (controller, transport, clock, log) = NewLoggedSlController();
+        controller.SetTarget(0, duty);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+        }
+
+        int lines = log.Messages.Count;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count); // the fourth reconnect and the speed it re-sends, 0% as much as any
+
+        controller.SetTarget(1, 70);
+        controller.ApplyPending();
+
+        Assert.Equal(new[] { "Set C0:1 = 70%" }, log.Messages.Skip(lines));
+    }
 }
+

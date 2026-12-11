@@ -208,7 +208,7 @@ internal sealed class LegacyUniHubController : IFanDevice {
     /// tries it and the keepalive interval retries it until it reports itself done. For a handover
     /// the hub refused at setup.
     /// </summary>
-    public void OweReplay() => _reconnectReplay.Owe();
+    public void OweReplay() => _reconnectReplay.Owe(_transport.Generation);
 #endif
 
     // ---------- FanControl-thread methods (no I/O) ----------
@@ -423,7 +423,7 @@ internal sealed class LegacyUniHubController : IFanDevice {
             return;
         }
 
-        _reconnectReplay.Owe();
+        _reconnectReplay.Owe(generation);
         _reconnectReplay.Apply();
         bool logged = _reconnects.IsLogged();
         lock (_lock) {

@@ -44,11 +44,12 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
     public string FilePath => _path;
 
     /// <inheritdoc />
-    public IReadOnlyList<StoredController>? Load(ILog log) {
+    public IReadOnlyList<StoredController>? Load(ILog log, out DateTime? savedUtc) {
         if (log is null) {
             throw new ArgumentNullException(nameof(log));
         }
 
+        savedUtc = null;
         try {
             if (!File.Exists(_path)) {
                 return Array.Empty<StoredController>();
@@ -58,7 +59,7 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
                 throw new FormatException("the file is larger than " + MaximumBytes + " bytes");
             }
 
-            return Parse(JsonValue.Parse(File.ReadAllText(_path, Encoding.UTF8)), log);
+            return Parse(JsonValue.Parse(File.ReadAllText(_path, Encoding.UTF8)), log, out savedUtc);
         } catch (FormatException ex) {
             log.Write("remembered controllers not read from " + _path + ": " + ex.Message + "; it is replaced at the next save");
             return Array.Empty<StoredController>();
@@ -71,7 +72,7 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
     }
 
     /// <inheritdoc />
-    public void Save(IReadOnlyList<StoredController> controllers, ILog log) {
+    public bool Save(IReadOnlyList<StoredController> controllers, DateTime savedUtc, ILog log) {
         if (controllers is null) {
             throw new ArgumentNullException(nameof(controllers));
         }
@@ -83,27 +84,58 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
         string temporary = _path + ".tmp";
         try {
             Directory.CreateDirectory(_directory);
-            File.WriteAllText(temporary, Format(controllers), new UTF8Encoding(false));
+            byte[] bytes = new UTF8Encoding(false).GetBytes(Format(controllers, savedUtc));
+            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None)) {
+                stream.Write(bytes, 0, bytes.Length);
+
+                // On the disk, not only in the cache, before the swap: a power cut just after the
+                // swap would otherwise leave the new name over contents never written.
+                stream.Flush(flushToDisk: true);
+            }
+
             if (File.Exists(_path)) {
                 File.Replace(temporary, _path, null);
             } else {
                 File.Move(temporary, _path);
             }
+
+            return true;
         } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
             log.Write("remembered controllers not saved to " + _path + ": " + ex.Message);
+            return false;
         }
     }
 
-    /// <summary>The text this writes for <paramref name="controllers"/>.</summary>
-    internal static string Format(IReadOnlyList<StoredController> controllers) {
+    /// <summary>
+    /// The text this writes for <paramref name="controllers"/>, saved at <paramref name="savedUtc"/>.
+    /// The time it was saved, and the indices kept for controllers let go, go in members of their
+    /// own beside the controllers: a version that knows nothing of them reads the controllers as
+    /// before and leaves the rest.
+    /// </summary>
+    internal static string Format(IReadOnlyList<StoredController> controllers, DateTime savedUtc) {
         var json = new StringBuilder();
-        json.Append("{\"version\":").Append(FormatVersion.ToString(CultureInfo.InvariantCulture)).Append(",\"controllers\":[");
-        for (int i = 0; i < controllers.Count; i++) {
-            if (i > 0) {
+        json.Append("{\"version\":").Append(FormatVersion.ToString(CultureInfo.InvariantCulture))
+            .Append(",\"saved\":").Append(Time(savedUtc))
+            .Append(",\"controllers\":[");
+        AppendControllers(json, controllers, reservations: false);
+        json.Append("],\"reserved\":[");
+        AppendControllers(json, controllers, reservations: true);
+        return json.Append("]}").ToString();
+    }
+
+    // Every controller that is, or is not, a reservation, as array elements.
+    private static void AppendControllers(StringBuilder json, IReadOnlyList<StoredController> controllers, bool reservations) {
+        bool first = true;
+        foreach (StoredController stored in controllers) {
+            if (stored.IsReservation != reservations) {
+                continue;
+            }
+
+            if (!first) {
                 json.Append(',');
             }
 
-            StoredController stored = controllers[i];
+            first = false;
             RememberedController controller = stored.Controller;
             json.Append("{\"key\":").Append(Quote(stored.Key))
                 .Append(",\"lastSeen\":").Append(Time(stored.LastSeenUtc))
@@ -153,26 +185,38 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
 
             json.Append("]}");
         }
-
-        return json.Append("]}").ToString();
     }
 
     /// <summary>
-    /// The controllers in a parsed file. Throws <see cref="FormatException"/> for a file of another
-    /// version; one entry that does not read is logged and skipped, and the others kept.
+    /// The controllers in a parsed file, and when it was saved: null for a file an earlier version
+    /// wrote, which has no such time, or one whose time does not read (logged). Throws
+    /// <see cref="FormatException"/> for a file of another version; one entry that does not read is
+    /// logged and skipped, and the others kept.
     /// </summary>
-    internal static IReadOnlyList<StoredController> Parse(JsonValue root, ILog log) {
+    internal static IReadOnlyList<StoredController> Parse(JsonValue root, ILog log, out DateTime? savedUtc) {
         if (root.Member("version")?.AsInt() != FormatVersion) {
             throw new FormatException("not a version " + FormatVersion + " file");
         }
 
+        savedUtc = ReadTime(root, "saved");
+        if (savedUtc is null && root.Member("saved") != null) {
+            log.Write("remembered controllers: the time they were saved does not read; they are aged from the newest time in them");
+        }
+
         var controllers = new List<StoredController>();
-        IReadOnlyList<JsonValue> entries = root.Member("controllers")?.Elements ?? Array.Empty<JsonValue>();
+        ParseControllers(root.Member("controllers"), "remembered controller", isReservation: false, controllers, log);
+        ParseControllers(root.Member("reserved"), "kept index", isReservation: true, controllers, log);
+        return controllers;
+    }
+
+    // The entries of one array, each logged and skipped if it does not read, added to controllers.
+    private static void ParseControllers(JsonValue? array, string what, bool isReservation, List<StoredController> controllers, ILog log) {
+        IReadOnlyList<JsonValue> entries = array?.Elements ?? Array.Empty<JsonValue>();
         for (int i = 0; i < entries.Count; i++) {
-            StoredController? stored = ParseController(entries[i]);
+            StoredController? stored = ParseController(entries[i], isReservation);
             if (stored is null) {
                 log.Write(string.Format(
-                    CultureInfo.InvariantCulture, "remembered controller {0} skipped: not an entry this plugin writes", i));
+                    CultureInfo.InvariantCulture, "{0} {1} skipped: not an entry this plugin writes", what, i));
                 continue;
             }
 
@@ -183,7 +227,8 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
             if (stored.Controller.Plan.Kind == DeviceKind.UniFan && LegacyUniHubProtocol.IsHub(first.VendorId, first.ProductId)) {
                 log.Write(string.Format(
                     CultureInfo.InvariantCulture,
-                    "remembered controller {0} dropped: the original Uni Hub at {1}, remembered by its HID interface, is driven over its WinUSB interface now",
+                    "{0} {1} dropped: the original Uni Hub at {2}, remembered by its HID interface, is driven over its WinUSB interface now",
+                    what,
                     i,
                     first.DevicePath));
                 continue;
@@ -191,13 +236,11 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
 
             controllers.Add(stored);
         }
-
-        return controllers;
     }
 
-    private static StoredController? ParseController(JsonValue entry) {
+    private static StoredController? ParseController(JsonValue entry, bool isReservation) {
         string? key = entry.Member("key")?.AsString();
-        DateTime? lastSeenUtc = ReadTime(entry);
+        DateTime? lastSeenUtc = ReadTime(entry, "lastSeen");
         string? kindText = entry.Member("kind")?.AsString();
         int? index = entry.Member("index")?.AsInt();
         if (key is null || kindText is null || index is null || index < 0 || lastSeenUtc is null
@@ -223,7 +266,10 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
                 device.Member("maxOutputReportLength")?.AsInt() ?? 0));
         }
 
-        if (!IsBuildable(kind) || devices.Count != (kind == DeviceKind.WirelessTransmitter ? 2 : 1)) {
+        // A controller is remembered under its first device's path, which a stand-in's rebuild
+        // remembers it under again: an entry keyed otherwise would become two controllers at one index.
+        if (!IsBuildable(kind) || devices.Count != (kind == DeviceKind.WirelessTransmitter ? 2 : 1)
+            || !string.Equals(key, devices[0].DevicePath, StringComparison.Ordinal)) {
             return null;
         }
 
@@ -266,12 +312,13 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
         return new StoredController(
             key,
             new RememberedController(plan, index.Value, channels, fanSpeeds, temperatures, seen),
-            lastSeenUtc.Value);
+            lastSeenUtc.Value,
+            isReservation);
     }
 
     // Record when the sensor id in element was last seen; false when it has no time or is repeated.
     private static bool Seen(Dictionary<string, DateTime> seen, string id, JsonValue element) {
-        DateTime? when = ReadTime(element);
+        DateTime? when = ReadTime(element, "lastSeen");
         if (when is null || seen.ContainsKey(id)) {
             return false;
         }
@@ -280,9 +327,9 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
         return true;
     }
 
-    // An element's "lastSeen", as UTC; null when it is missing or not a round-trip time.
-    private static DateTime? ReadTime(JsonValue element)
-        => DateTime.TryParse(element.Member("lastSeen")?.AsString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime when)
+    // A time member of an element, as UTC; null when it is missing or not a round-trip time.
+    private static DateTime? ReadTime(JsonValue element, string member)
+        => DateTime.TryParse(element.Member(member)?.AsString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime when)
             ? when.ToUniversalTime()
             : (DateTime?)null;
 

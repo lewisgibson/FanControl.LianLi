@@ -423,12 +423,14 @@ internal sealed class TlFanController : IFanDevice {
         }
 
         TakeSoftwareControl();
-        _reconnectReplay.Owe();
+        _reconnectReplay.Owe(generation);
         _reconnectReplay.Apply();
         bool logged = _reconnects.IsLogged();
         lock (_lock) {
+            // Only a speed being re-sent is re-sent quietly: a channel with none keeps its first
+            // speed logged, however much later FanControl gives it one.
             foreach (Channel channel in _channels) {
-                channel.LastWritten = logged ? -2 : ChannelWriteDecision.ResendQuietly;
+                channel.LastWritten = logged || channel.Target < 0 ? -2 : ChannelWriteDecision.ResendQuietly;
             }
         }
 

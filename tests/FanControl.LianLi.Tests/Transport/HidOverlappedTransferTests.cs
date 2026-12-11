@@ -239,6 +239,26 @@ public class HidOverlappedTransferTests {
         Assert.Equal(ErrorInvalidHandle, error);
     }
 
+    // HidTransport.Dispose can close the stream under a transfer still pending on a call the bound
+    // gave up on, and the marshaller then refuses the closed handle. That is a failed cancel, so the
+    // caller goes on to wait for the completion the close brings and frees the transfer, rather than
+    // leaving on the exception with its event and buffer never released.
+    [Fact]
+    public void Cancel_OnAStreamAlreadyClosed_IsAFailedCancel_AndTheTransferIsStillReleased() {
+        var api = new FakeHidOverlappedApi { CancelFailure = new ObjectDisposedException("SafeHandle") };
+        HidOverlappedTransfer transfer = BeginPendingRead(api);
+        Assert.False(transfer.Wait(500));
+
+        Assert.False(transfer.Cancel(out int error));
+        Assert.Equal(ErrorInvalidHandle, error);
+        api.Complete(FakeHidOverlappedApi.ErrorOperationAborted);
+        Assert.True(transfer.Wait(100));
+        transfer.Dispose();
+
+        Assert.Equal(3, api.Released.Count);
+        Assert.Empty(api.Live);
+    }
+
     [Fact]
     public void Dispose_OfATransferNeverSeenToComplete_ReleasesNothing() {
         var api = new FakeHidOverlappedApi();

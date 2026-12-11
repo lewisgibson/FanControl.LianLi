@@ -331,7 +331,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         plans.AddRange(plannedLast);
         BuildAll(plans, scanFailed);
         _runtime.Persist(_log);
-        _runtime.Start(this, _controllers.Select(controller => controller.Value).ToArray(), _log);
+        _runtime.Start(this, _controllers.ToArray(), _log);
     }
 
     // L-Connect drives one transmitter and one receiver - the first of each it finds - and so does
@@ -851,22 +851,24 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 #else
         const bool readsEffects = false;
 #endif
-        var configuration = new LConnectWirelessConfiguration(
-            _lConnect.WirelessDirectory,
-            _lConnect.DeviceDirectory,
-            _lConnect.WirelessPumpSettingPath,
-            _lConnect.WirelessFanScreenSettingPath,
-            readsEffects,
-            _log);
 
         // The controller owns both dongles once it is made. Until then they are closed here on any
-        // failure - the receiver refusing to open, or the controller's first reads throwing - since
-        // WinUSB lets a device be open only once and a leaked handle would fail every later open.
+        // failure - the receiver refusing to open, the settings read, or the controller's first
+        // reads throwing - since WinUSB lets a device be open only once and a leaked handle would
+        // fail every later open. Both dongles are opened before the settings are read, so a stand-in
+        // retrying a missing pair every thirty seconds writes none of the settings' lines each time.
         IDeviceTransport transmitter = _enumerator.Open(transmitterInfo);
         IDeviceTransport? receiver = null;
         WirelessController controller;
         try {
             receiver = _enumerator.Open(receiverInfo);
+            var configuration = new LConnectWirelessConfiguration(
+                _lConnect.WirelessDirectory,
+                _lConnect.DeviceDirectory,
+                _lConnect.WirelessPumpSettingPath,
+                _lConnect.WirelessFanScreenSettingPath,
+                readsEffects,
+                _log);
             controller = new WirelessController(index, transmitter, receiver, configuration, _clock, _delay, _log, _runtime.WirelessState);
         } catch {
             receiver?.Dispose();
@@ -894,12 +896,14 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // controller exists, its setup writes and population probe are guarded individually so a
     // rejected write degrades the feature, never the controller.
     private FanController BuildUniController(int index, LocatedDevice info, IFanProtocol protocol) {
-        bool[] startStopEnabled = ReadStartStop(info, protocol.ChannelCount);
-
         // The transport goes straight to the controller, which owns and disposes it from here; its
         // constructor does no I/O, so the device still sees the look first, then the fan setup. A
-        // device that will not open throws to the caller with nothing left to release.
+        // device that will not open throws to the caller with nothing left to release. The device is
+        // opened before the start/stop profile is read, so a stand-in retrying a missing controller
+        // every thirty seconds writes no profile line each time; the read cannot throw, so the open
+        // transport is never left without an owner.
         IDeviceTransport transport = _enumerator.Open(info);
+        bool[] startStopEnabled = ReadStartStop(info, protocol.ChannelCount);
         var controller = new FanController(index, transport, protocol, startStopEnabled, _clock, _log);
 #if ENABLE_LIGHTING
         // Re-apply L-Connect's saved look before fan setup, for a controller that has a matching
@@ -1010,15 +1014,15 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         return enabled.Count == 0 ? "none" : string.Join(",", enabled);
     }
 
-    // Open the HydroShift II OLED Curve's pump MCU, a WinUSB device, and take the pump off the
-    // motherboard's PWM header so the host owns its speed. The controller's constructor does no
-    // I/O and owns the transport from there; a device that will not open throws to the caller with
-    // nothing left to release. No lighting is driven for it in any build: the MCU's lighting is a
+    // Open the HydroShift II OLED Curve's pump MCU, a WinUSB device. Nothing is written to it here:
+    // the controller takes the pump off the motherboard's PWM header only with the first speed
+    // FanControl gives it, as L-Connect takes it off the header only while its timer drives a speed. The controller's
+    // constructor does no I/O and owns the transport from there; a device that will not open throws
+    // to the caller with nothing left to release. No lighting is driven for it in any build: the MCU's lighting is a
     // stream of frames L-Connect renders on the PC, not a look the device keeps.
     private HydroShiftCurveController BuildHydroShiftCurveController(int index, LocatedDevice info) {
         IDeviceTransport transport = _enumerator.Open(info);
         var controller = new HydroShiftCurveController(index, transport, _clock, _log);
-        AssertSoftwareControl(controller, info);
         _log.Write(string.Format(
             CultureInfo.InvariantCulture,
             "  controller pid=0x{0:x4} kind={1} pump and liquid temperature path={2}",
@@ -1130,25 +1134,6 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         }
 
         return string.Join(",", channels);
-    }
-
-    // Assert software control of the HydroShift II OLED Curve's pump, the counterpart of the Uni
-    // manual-mode assert: a rejected setup write must not lose the controller, and the worker
-    // sends it again when the pump reports it is following the header, and after every reconnect.
-    // The fault is isolated here at the composition root and logged.
-    private void AssertSoftwareControl(HydroShiftCurveController controller, LocatedDevice info) {
-        try {
-            controller.AssertSoftwareControl();
-        }
-#pragma warning disable CA1031 // host boundary: a rejected setup write degrades to worker-time re-asserts, never loses the controller
-        catch (Exception ex) {
-            _log.Write(string.Format(
-                CultureInfo.InvariantCulture,
-                "  software-control assert failed for {0}: {1}; the worker re-asserts it when the pump reports it follows the motherboard",
-                info.DevicePath,
-                ex.Message));
-        }
-#pragma warning restore CA1031
     }
 
     // Open a FLEX or P28 V2 chain's USB receiver, a WinUSB device. The controller's constructor
@@ -1469,7 +1454,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     /// <see cref="RefreshRequested"/> here, on FanControl's own thread, when a refresh is wanted.
     /// While another copy of the plugin is loaded beside a driving one, it also checks that this
     /// copy's file is still there: once the other copy has renamed it away, a refresh hands that
-    /// copy the fans (see <see cref="PluginCopyGuard.OwnFileRemoved"/>).
+    /// copy the fans (see <see cref="PluginCopyGuard.OwnFileRemoved"/>). Every quarter of an hour the
+    /// instance running the controllers also marks the ones answering as seen and saves what is
+    /// remembered (<see cref="PluginRuntime.PersistIfDue"/>).
     /// </summary>
     public void Update() {
         if (_idle) {
@@ -1485,6 +1472,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             RefreshRequested?.Invoke();
         }
 
+        // Every quarter of an hour the instance running the controllers saves what is remembered, so
+        // a session FanControl ends without Close does not count as time the plugin was not running,
+        // and a controller answering for longer than the thirty days is not let go.
+        _runtime.PersistIfDue(this, _log);
+
 #if ENABLE_LIGHTING || ENABLE_ARGB
         lock (_attemptLogsGate) {
             foreach (AttemptLog attempts in _attemptLogs) {
@@ -1497,7 +1489,13 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     /// <summary>Stop the worker and release the controllers, and the claim on driving them, if this instance is the one running them.</summary>
     public void Close() {
         lock (_sync) {
-            _runtime.StopIfOwnedBy(this);
+            // The instance that ran the controllers saves once more as it stops, so the file says
+            // when this account's plugin last ran: the time until the next start is then the time
+            // it was not running, which is all a remembered controller's thirty days leave out.
+            if (_runtime.StopIfOwnedBy(this)) {
+                _runtime.Persist(_log);
+            }
+
 #if ENABLE_LIGHTING || ENABLE_ARGB
             FlushAttemptLogs();
 #endif

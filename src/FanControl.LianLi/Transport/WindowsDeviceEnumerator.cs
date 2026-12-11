@@ -53,7 +53,7 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
             WindowsHidApi.Instance,
             WindowsWinUsbApi.Instance,
             WindowsConfigurationManagerApi.Instance,
-            DeviceCallGate.ForProcess(new BoundedDeviceCallRunner(log), StopwatchDeviceCallClock.Instance, log),
+            DeviceCallGate.ForProcess(new BoundedDeviceCallRunner(log, StopwatchDeviceCallClock.Instance), StopwatchDeviceCallClock.Instance, log),
             ThreadTransferDelay.Instance) {
     }
 

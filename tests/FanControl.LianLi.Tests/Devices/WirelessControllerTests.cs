@@ -2666,6 +2666,145 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Contains(_log.Messages, m => m.Contains("L-Connect's device list is locked; its 2 device(s)", StringComparison.Ordinal));
     }
 
+    // RfDevice's constructor starts target_rx_type at 254, and it becomes a slot only when L-Connect
+    // binds the device itself; 2.2.1's LockDevice also saves the devices the ARGB sync box holds, which
+    // an L-Connect started with the box holding them never bound. Once such a device names this
+    // master again, on the slot its flash holds, it is driven on that slot: 254 never goes out in a
+    // speed command's byte 14.
+    [Fact]
+    public void ALockedDeviceSavedWithLConnectsUnsetSlot254_IsKeptOnTheSlotItReports_WhenItNamesThisMaster() {
+        _configuration.LockedDevices["112233445566"] = new[] {
+            new WirelessLockedDevice(FakeWirelessRecords.Decode(Group(1, master: Other, receiver: 0xF0)), 254, B(100, 100, 100, 100), isSync: true),
+        };
+        _rig.Records.Add(Group(1, master: Other, receiver: 0xF0));
+        Build();
+        Tick();
+        Tick();
+
+        _rig.Records.Clear();
+        _rig.Records.Add(Group(1, receiver: 3));
+        Tick();
+        Controller.SetTarget(ControlIndex("LianLi/w" + MacText(1) + "/ctl"), 60);
+        Tick();
+        Tick();
+
+        List<(byte[] Header, byte[] Payload)> speeds = SpeedPayloads();
+        Assert.NotEmpty(speeds);
+        Assert.All(speeds, p => Assert.Equal(3, p.Payload[14]));
+        Assert.Equal(
+            new[] { "W4:" + MacText(1) + " was saved on L-Connect's locked list with receiver slot 254, which is not a slot; it is kept on slot 3, the one it reports" },
+            _log.Messages.Where(m => m.Contains("locked list", StringComparison.Ordinal))); // once, not again at each list read
+    }
+
+    // unBind() sets target_rx_type to 0 and the unbind flag is not saved, so a device L-Connect was
+    // unbinding when the list was locked is restored bound with a target of 0: the plugin neither
+    // commands slot 0 nor treats the device as misplaced on the slot it reports.
+    [Fact]
+    public void ALockedDeviceSavedWithSlot0_IsNeverCommandedOntoIt() {
+        _configuration.LockedDevices["112233445566"] = new[] {
+            new WirelessLockedDevice(FakeWirelessRecords.Decode(Group(1, receiver: 3)), 0, B(100, 100, 100, 100), isSync: false),
+        };
+        _rig.Records.Add(Group(1, receiver: 3));
+        Build();
+        Tick();
+        Tick();
+
+        Assert.Empty(SpeedPayloads()); // on its slot, at the speed it reports: nothing to send
+        Controller.SetTarget(ControlIndex("LianLi/w" + MacText(1) + "/ctl"), 60);
+        Tick();
+        Assert.All(SpeedPayloads(), p => Assert.Equal(3, p.Payload[14]));
+        Assert.NotEmpty(SpeedPayloads());
+    }
+
+    // A slot 1-13 saved on the list is the device's target as saved: a device heard elsewhere is still
+    // corrected back onto it.
+    [Fact]
+    public void ALockedDeviceSavedOnASlot_IsCorrectedBackOntoIt() {
+        _configuration.LockedDevices["112233445566"] = new[] { Locked(Group(1, receiver: 2)) };
+        _rig.Records.Add(Group(1, receiver: 5));
+        Build();
+        Tick();
+
+        Assert.NotEmpty(SpeedPayloads());
+        Assert.All(SpeedPayloads(), p => Assert.Equal(2, p.Payload[14]));
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("which is not a slot", StringComparison.Ordinal));
+    }
+
+    // ---------- what the first hardware report needs in the log ----------
+
+    // A receiver that hears only devices bound elsewhere gives this master no device, and its log
+    // said only that: each device heard naming no master or another is written once, with what it is
+    // and why it is not driven.
+    [Fact]
+    public void DevicesHeardButNotBoundToThisMaster_AreEachWrittenOnce_WithWhyTheyAreNotDriven() {
+        _rig.Records.Add(Group(1, receiver: 2, master: Other));
+        _rig.Records.Add(Group(2, receiver: 0, master: new byte[6]));
+        Build();
+        for (int second = 0; second < 5; second++) {
+            Tick();
+        }
+
+        Assert.Single(_log.Messages, m => m == "W4:" + MacText(1) + " heard bound to master 999999999999, not this one: type 0, 2 fan(s), receiver slot 2, channel 8; not driven");
+        Assert.Single(_log.Messages, m => m == "W4:" + MacText(2) + " heard bound to no master: type 0, 2 fan(s), receiver slot 0, channel 8; not driven until it is paired to this master in L-Connect");
+        Assert.Equal(0, Controller.ChannelCount);
+    }
+
+    // A device that changes master is written again for the master it names now, once; one bound to
+    // this master is the table's own line, not this one.
+    [Fact]
+    public void ADeviceThatChangesMaster_IsWrittenOnceForEach() {
+        _rig.Records.Add(Group(1, master: new byte[6]));
+        Build();
+        Tick();
+        _rig.Records[0] = Group(1, master: Other);
+        Tick();
+        _rig.Records[0] = Group(1, master: new byte[6]);
+        Tick();
+        _rig.Records[0] = Group(1);
+        Tick();
+
+        Assert.Equal(2, _log.Messages.Count(m => m.StartsWith("W4:" + MacText(1) + " heard bound to", StringComparison.Ordinal)));
+        Assert.Single(_log.Messages, m => m.StartsWith("W4:" + MacText(1) + " bound to this master", StringComparison.Ordinal));
+    }
+
+    // The raw bytes the first hardware report needs to check the decoding against: the master reply's
+    // first thirteen, the list reply's header and each device's first record, once for the process, so
+    // a controller built again after FanControl's refresh, or after a reconnect, writes none of them again.
+    [Fact]
+    public void TheFirstMasterReply_ListHeader_AndEachDevicesFirstRecord_AreWrittenRaw_OnceForTheProcess() {
+        _rig.Records.Add(Group(1));
+        Build();
+        Tick();
+        _rig.Records.Add(Group(2, receiver: 2));
+        Tick();
+        _controller!.Dispose();
+        Build();
+        Tick();
+
+        Assert.Equal(
+            new[] {
+                "W4: master reply: 11 11 22 33 44 55 66 00 00 06 40 01 02",
+                "W4: list reply header: 10 01 00 00",
+                "W4:" + MacText(1) + " record: " + Hex(Group(1).ToBytes()),
+                "W4:" + MacText(2) + " record: " + Hex(Group(2, receiver: 2).ToBytes()),
+            },
+            _log.Messages.Where(m => m.Contains(" reply: ", StringComparison.Ordinal) || m.Contains(" reply header: ", StringComparison.Ordinal) || m.Contains(" record: ", StringComparison.Ordinal)));
+    }
+
+    // A count larger than the pages read carry is cut where the reply ends, as the decode cuts it.
+    [Fact]
+    public void AListCountingMoreDevicesThanItsPagesCarry_WritesTheRecordsItHolds() {
+        _rig.Records.Add(Group(1));
+        _rig.Total = 12;
+        Build();
+
+        Assert.Single(_log.Messages, m => m.StartsWith("W4:" + MacText(1) + " record: ", StringComparison.Ordinal));
+        Assert.Single(_log.Messages, m => m.StartsWith("W4:000000000000 record: ", StringComparison.Ordinal)); // the empty places, once
+        Assert.Equal(2, _log.Messages.Count(m => m.Contains(" record: ", StringComparison.Ordinal))); // nothing for the places past the reply
+    }
+
+    private static string Hex(byte[] bytes) => string.Join(" ", bytes.Select(b => b.ToString("x2", System.Globalization.CultureInfo.InvariantCulture)));
+
     // ---------- the channel across FanControl's refreshes ----------
 
     [Fact]
@@ -4427,8 +4566,10 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(2, replays);
     }
 
+    // A replay that throws leaves the reconnect to be gone through again next tick, but the replay
+    // itself is paced like one that reports failure: tried again on the keepalive interval, not every tick.
     [Fact]
-    public void AReplayThatThrows_IsTriedAgainNextTick() {
+    public void AReplayThatThrows_IsTriedAgainOnTheKeepaliveInterval() {
         Build();
         int attempts = 0;
         Controller.ReplayOnReconnect(() => {
@@ -4442,7 +4583,10 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Assert.Throws<IOException>(() => Controller.ApplyPending());
         Controller.ApplyPending();
+        Assert.Equal(1, attempts);
 
+        _clock.Advance(ChannelWriteDecision.RefreshInterval);
+        Controller.ApplyPending();
         Assert.Equal(2, attempts);
     }
 
@@ -4513,9 +4657,25 @@ public sealed class WirelessControllerTests : IDisposable {
         ClearWrites();
     }
 
+    // A device bound to another master and one bound to none, heard all along beside the driven group:
+    // their notes, and every raw record, are written once for the process however long the run.
+    private void AddDevicesOfOtherMasters() {
+        _rig.Records.Add(Group(2, receiver: 2, master: Other));
+        _rig.Records.Add(Group(3, receiver: 0, master: new byte[6]));
+    }
+
+    private void AssertTheirNotesWrittenOnce() {
+        Assert.Single(_log.Messages, m => m.StartsWith("W4:" + MacText(2) + " heard bound to master", StringComparison.Ordinal));
+        Assert.Single(_log.Messages, m => m.StartsWith("W4:" + MacText(3) + " heard bound to no master", StringComparison.Ordinal));
+        Assert.Equal(3, _log.Messages.Count(m => m.Contains(" record: ", StringComparison.Ordinal)));
+        Assert.Single(_log.Messages, m => m.StartsWith("W4: master reply: ", StringComparison.Ordinal));
+        Assert.Single(_log.Messages, m => m.StartsWith("W4: list reply header: ", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void LogVolume_ADayOfSteadyRunning_WithTheDutyMovingAndTheResendsGoingOut_WritesNothing() {
         _rig.Records.Add(Group(1));
+        AddDevicesOfOtherMasters();
         using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
         Controller.SetTarget(0, 50);
         LongRun.Run(loop, _clock, 3, tick => FollowTheSpeedSent());
@@ -4529,11 +4689,13 @@ public sealed class WirelessControllerTests : IDisposable {
         });
 
         LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(_log, startup));
+        AssertTheirNotesWrittenOnce();
     }
 
     [Fact]
     public void LogVolume_AnHourLongOutageOfTheReceiver_AndItsRecovery_WriteTheFailuresOnce_ThenTheRecovery() {
         _rig.Records.Add(Group(1));
+        AddDevicesOfOtherMasters();
         using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
         Controller.SetTarget(0, 50);
         LongRun.Run(loop, _clock, 3, tick => FollowTheSpeedSent());
@@ -4561,6 +4723,7 @@ public sealed class WirelessControllerTests : IDisposable {
             "W4:a00000000001 heard again",
             "W4:a00000000001 bound to this master: type 0, 2 fan(s), receiver slot 1, channel 8",
         }, LongRun.Since(_log, startup));
+        AssertTheirNotesWrittenOnce();
     }
 
     // A pair whose transmitter drops off the bus one tick in ten, all day, its devices' looks sent
@@ -4569,6 +4732,7 @@ public sealed class WirelessControllerTests : IDisposable {
     [Fact]
     public void LogVolume_APairThatFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
         _rig.Records.Add(Group(1));
+        AddDevicesOfOtherMasters();
         using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
         Controller.SetTarget(0, 50);
         LongRun.Run(loop, _clock, 3, tick => FollowTheSpeedSent());
@@ -4605,6 +4769,7 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.All(lines.Skip(firstRuns.Count), line => Assert.Matches(
             @"^W4 is failing on and off: \d+ more failure\(s\) and \d+ recovery\(ies\) in the last hour, the last list: the receiver did not answer the list request(; still failing)?$",
             line));
+        AssertTheirNotesWrittenOnce();
     }
 
     // Four transmitter losses inside an hour, then their device's saved effect given up on: in the

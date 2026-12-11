@@ -18,6 +18,9 @@ internal sealed class HidOverlappedTransfer : IHidTransfer {
     // ERROR_IO_PENDING: the transfer was queued and completes later, which is the normal case.
     private const int ErrorIoPending = 997;
 
+    // ERROR_INVALID_HANDLE: what a cancel on a stream handle already closed amounts to.
+    private const int ErrorInvalidHandle = 6;
+
     // WaitForSingleObject's WAIT_OBJECT_0: the event was signalled, so the transfer completed.
     private const uint WaitObject0 = 0;
 
@@ -89,14 +92,23 @@ internal sealed class HidOverlappedTransfer : IHidTransfer {
     }
 
     // A transfer that never got an OVERLAPPED was never queued, so there is nothing to cancel; and
-    // CancelIoEx with a null OVERLAPPED would cancel every transfer pending on the handle instead.
+    // CancelIoEx with a null OVERLAPPED would cancel every transfer pending on the handle instead. A
+    // stream closed under the pending transfer (the transport disposed while a call the bound gave up
+    // on is still in it) is refused by the marshaller; closing the handle has already cancelled the
+    // transfer, so that is reported as the cancel failing on an invalid handle, and the caller goes on
+    // to see the completion and free the transfer, which an exception leaving here would skip.
     public bool Cancel(out int error) {
         if (_overlapped == IntPtr.Zero) {
             error = 0;
             return true;
         }
 
-        return _api.CancelTransfer(_stream, _overlapped, out error);
+        try {
+            return _api.CancelTransfer(_stream, _overlapped, out error);
+        } catch (ObjectDisposedException) {
+            error = ErrorInvalidHandle;
+            return false;
+        }
     }
 
     public bool GetResult(out int transferred, out int error) {

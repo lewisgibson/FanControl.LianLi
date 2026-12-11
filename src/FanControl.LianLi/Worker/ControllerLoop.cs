@@ -50,6 +50,9 @@ internal sealed class ControllerLoop : IDisposable {
     // through resets it, whatever the apply does. Under _tickGate.
     private int _failedPollsInARow;
 
+    // Whether the last poll went through: false until one has, and after one that failed.
+    private volatile bool _answering;
+
     private volatile bool _stop;
     private bool _started;
     private int _stopSignalled;
@@ -110,10 +113,12 @@ internal sealed class ControllerLoop : IDisposable {
             try {
                 _controller.PollRpm();
                 _failedPollsInARow = 0;
+                _answering = true;
             }
 #pragma warning disable CA1031 // resilience: see above
             catch (Exception ex) {
                 pollFailure = ex.Message;
+                _answering = false;
                 if (++_failedPollsInARow == ForgetReadingsAfterFailedPolls) {
                     _controller.ForgetReadings();
                 }
@@ -123,6 +128,12 @@ internal sealed class ControllerLoop : IDisposable {
             _failures.Record(applyFailure, pollFailure);
         }
     }
+
+    /// <summary>
+    /// Whether the controller's last poll went through, so its device is there and answering; false
+    /// before the first poll. Safe from any thread.
+    /// </summary>
+    public bool IsAnswering => _answering;
 
     /// <summary>Tell the loop to finish after its current tick. Never waits on a device call; idempotent.</summary>
     public void SignalStop() {

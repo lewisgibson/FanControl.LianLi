@@ -782,4 +782,34 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
         Assert.Contains("G0 reconnected: setup replayed (transport generation 5)", log.Messages);
     }
+
+    // A reconnect that is not logged re-sends the speeds it had quietly, but a channel that had no
+    // speed then has nothing re-sent: the first speed FanControl gives it later is its first, and logged.
+    // A speed of 0% is a speed like any other: it is re-sent quietly, not logged again.
+    [Theory]
+    [InlineData(50)]
+    [InlineData(0)]
+    public void AChannelWithNoSpeedAtAReconnectThatIsNotLogged_HasItsFirstSpeedLogged(int duty) {
+        var (controller, transport, clock, log) = NewAnsweringCooler(0x7371);
+        controller.SetTarget(0, duty);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+        }
+
+        int lines = log.Messages.Count;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count); // the fourth reconnect and the speed it re-sends, 0% as much as any
+
+        controller.SetTarget(1, 70);
+        controller.ApplyPending();
+
+        string set = Assert.Single(log.Messages.Skip(lines));
+        Assert.StartsWith("Set G0:", set, StringComparison.Ordinal);
+        Assert.EndsWith(" = 70%", set, StringComparison.Ordinal);
+    }
 }

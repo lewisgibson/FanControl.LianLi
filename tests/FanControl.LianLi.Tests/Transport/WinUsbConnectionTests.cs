@@ -48,6 +48,33 @@ public sealed class WinUsbConnectionTests {
         Assert.Equal(1, _api.Devices.Single().Releases);
     }
 
+    // A CreateFile or WinUsb_Initialize the bound cancels by thread fails with 995: that is the
+    // bound's own cancel, so it unwinds as the cancel rather than as a failure a retried open would
+    // log again on every attempt.
+    [Theory]
+    [InlineData("OpenDevice")]
+    [InlineData("Initialize")]
+    public void Open_ANativeCallTheCancelCutShort_UnwindsAsTheCancel_AndReleasesWhatItOpened(string cut) {
+        using var abandonment = new CancellationTokenSource();
+        if (cut == "OpenDevice") {
+            _api.OpenDeviceErrors.Enqueue(995);
+        } else {
+            _api.InitializeError = 995;
+        }
+
+        _api.OnCall = call => {
+            if (call.StartsWith(cut, StringComparison.Ordinal)) {
+                abandonment.Cancel();
+            }
+        };
+
+        Assert.Throws<OperationCanceledException>(
+            () => WinUsbConnection.Open(Path, _api, _gate, _log, NoSetup, null, abandonment.Token));
+
+        Assert.StartsWith(cut, _api.Calls.Last(), StringComparison.Ordinal);
+        Assert.All(_api.Devices, device => Assert.Equal(1, device.Releases));
+    }
+
     [Theory]
     [InlineData(5)]
     [InlineData(32)]

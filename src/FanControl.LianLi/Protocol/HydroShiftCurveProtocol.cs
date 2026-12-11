@@ -110,6 +110,28 @@ internal static class HydroShiftCurveProtocol {
     public static byte[] EncodeMotherboardSync(bool sync) => Packet(MotherboardSyncCommand, sync ? (byte)0 : (byte)1);
 
     /// <summary>
+    /// Whether <paramref name="reply"/>, read for <paramref name="command"/>, echoes another of the
+    /// MCU's commands instead: a reply left in the pipe from an earlier exchange, with this one's
+    /// still waiting behind it. A reply echoing none of them is not one.
+    /// </summary>
+    public static bool IsOtherCommandsReply(byte[] command, byte[] reply) {
+        if (command is null) {
+            throw new ArgumentNullException(nameof(command));
+        }
+
+        if (reply is null) {
+            throw new ArgumentNullException(nameof(reply));
+        }
+
+        if (command.Length == 0 || reply.Length == 0 || reply[0] == command[0]) {
+            return false;
+        }
+
+        return reply[0] == StatusCommand || reply[0] == SetPumpCommand
+            || reply[0] == PumpSpeedCommand || reply[0] == MotherboardSyncCommand;
+    }
+
+    /// <summary>
     /// Decode a status reply: byte 1 is the liquid temperature in whole degrees Celsius, and byte 2
     /// is 0 while the pump follows the motherboard's PWM header (<c>HS2Controller.GetIsSyncMBPwm</c>).
     /// Null for a reply whose first byte does not echo the status command: this MCU echoes the

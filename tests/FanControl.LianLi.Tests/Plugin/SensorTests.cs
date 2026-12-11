@@ -119,18 +119,62 @@ public class SensorTests {
         int wakes = 0;
         var control = new ControlSensor(controller, 0, () => wakes++, new WirelessProcessState(), null);
 
-        control.Set(43.2f);
-        control.Set(43.6f); // still 43% to the device
+        control.Set(43.6f);
+        control.Set(44.2f); // both 44% to the device
         Assert.Equal(1, wakes);
         control.Update();
-        Assert.Equal(43.6f, control.Value);
+        Assert.Equal(44.2f, control.Value);
 
-        control.Set(44.1f);
+        control.Set(44.6f);
         Assert.Equal(2, wakes);
 
         control.Reset();
-        control.Set(44.1f); // driven again after a release
+        control.Set(44.6f); // driven again after a release
         Assert.Equal(3, wakes);
+    }
+
+    // Every device takes a whole percent, so a curve's fraction is rounded to the nearest, half away
+    // from zero: 0.6% keeps a start/stop fan turning, where cutting it off would stop it.
+    [Theory]
+    [InlineData(0.4f, 0)]
+    [InlineData(0.5f, 1)]
+    [InlineData(0.6f, 1)]
+    [InlineData(49.5f, 50)]
+    [InlineData(99.4f, 99)]
+    [InlineData(99.6f, 100)]
+    [InlineData(-0.6f, 0)] // held at 0, not the "released" -1
+    [InlineData(-1.2f, 0)]
+    [InlineData(100.5f, 100)]
+    [InlineData(float.PositiveInfinity, 100)]
+    [InlineData(float.NegativeInfinity, 0)]
+    public void ControlSensor_Set_SendsTheDutyRoundedToTheNearestPercent(float requested, byte sent) {
+        var (controller, transport) = NewController();
+        var control = new ControlSensor(controller, 0, () => { }, new WirelessProcessState(), null);
+
+        control.Set(requested);
+        transport.Clear();
+        controller.ApplyPending();
+
+        Assert.Equal(new byte[] { 224, 32, 0, sent }, transport.Features[1]);
+    }
+
+    // A NaN says nothing about what to send: it is ignored, so the last target stays, nothing is
+    // woken and the value shown is still the last one given.
+    [Fact]
+    public void ControlSensor_SetNaN_KeepsTheLastTarget() {
+        var (controller, transport) = NewController();
+        int wakes = 0;
+        var control = new ControlSensor(controller, 0, () => wakes++, new WirelessProcessState(), null);
+        control.Set(40f);
+
+        control.Set(float.NaN);
+        control.Update();
+        transport.Clear();
+        controller.ApplyPending();
+
+        Assert.Equal(new byte[] { 224, 32, 0, 40 }, transport.Features[1]);
+        Assert.Equal(1, wakes);
+        Assert.Equal(40f, control.Value);
     }
 
     [Fact]

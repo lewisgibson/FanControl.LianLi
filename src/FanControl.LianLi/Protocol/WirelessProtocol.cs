@@ -100,6 +100,19 @@ internal static class WirelessProtocol {
     /// </summary>
     public const int SyncReceiverType = 0xF0;
 
+    // MasterDevice.GetRxUnused hands out receiver slots 1-13, and SyncControlInfo replaces a target
+    // outside them before it sends one.
+    private const int LowestAssignedReceiverType = 1;
+    private const int HighestAssignedReceiverType = 13;
+
+    /// <summary>
+    /// Whether <paramref name="receiverType"/> is a receiver slot L-Connect assigns (1-13). A saved
+    /// target outside them was never a slot: <c>RfDevice</c>'s constructor starts it at 254 and
+    /// <c>unBind</c> sets it to 0.
+    /// </summary>
+    public static bool IsAssignedReceiverType(int receiverType)
+        => receiverType >= LowestAssignedReceiverType && receiverType <= HighestAssignedReceiverType;
+
     /// <summary>
     /// The slot a water block reports its pump in: its RPM in the fourth RPM slot and the coolant
     /// temperature in the fourth type byte (<c>RFController.GetAioTemp</c> reads <c>fans_type[3]</c>),
@@ -109,7 +122,12 @@ internal static class WirelessProtocol {
 
     // L-Connect reads 434 bytes per page: the 4-byte header, ten 42-byte records, and slack.
     private const int PageLength = 434;
-    private const int ListHeaderLength = 4;
+
+    /// <summary>
+    /// A list reply's header: the command echo, the device count, and two bytes more. Record
+    /// <c>i</c> starts at <c>ListHeaderLength + i * RecordLength</c>, across page boundaries.
+    /// </summary>
+    public const int ListHeaderLength = 4;
 
     // The master-query reply runs to the firmware version in bytes 11-12.
     private const int MasterReplyLength = 13;
