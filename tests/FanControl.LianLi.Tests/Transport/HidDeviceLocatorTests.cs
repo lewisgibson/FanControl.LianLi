@@ -44,6 +44,20 @@ public class HidDeviceLocatorTests {
         => string.Format(CultureInfo.InvariantCulture, @"\\?\hid#vid_0416&pid_{0:x4}#device", productId);
 
     [Fact]
+    public void Locate_PassesOverTheHidInterfaceOfADeviceDrivenOverWinUsb() {
+        // The original Uni Hub's HID interface refuses every report; the hub is found by the WinUSB
+        // walk instead, so its HID interface is passed over on its path, never opened.
+        const string LegacyHubPath = @"\\?\hid#vid_0cf2&pid_7750&mi_01#9&34bf9446&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        List(LegacyHubPath);
+        Present(LegacyHubPath, 0x0CF2, 0x7750);
+
+        Assert.Empty(Locator().Locate(Vendors, new[] { 0x7750 }, CancellationToken.None));
+
+        Assert.DoesNotContain(_hid.Calls, call => call.Contains(LegacyHubPath, StringComparison.Ordinal));
+        Assert.Contains("  HID interface " + LegacyHubPath + " belongs to a device driven over WinUSB; passed over", _log.Messages);
+    }
+
+    [Fact]
     public void Locate_ListsThePresentHidInterfaces_AndReadsEachOneThePathNames() {
         List(UniPath);
         Present(UniPath, 0x0CF2, 0xA102);

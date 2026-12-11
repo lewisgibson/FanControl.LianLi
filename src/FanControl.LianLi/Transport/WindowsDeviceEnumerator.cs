@@ -4,15 +4,18 @@ using System.Globalization;
 using System.IO;
 using System.Threading;
 using FanControl.LianLi.Logging;
+using FanControl.LianLi.Protocol;
 
 namespace FanControl.LianLi.Transport;
 
 /// <summary>
 /// Finds and opens every device the plugin drives, whichever kind it is. HID controllers come from
 /// <see cref="HidDeviceLocator"/>, matched on the vendor and product ids each interface reports; the
-/// L-Wireless dongles, the HydroShift II OLED Curve's pump MCU and the FLEX receivers are WinUSB
-/// devices with no HID interface at all, and come from <see cref="WinUsbDeviceLocator"/>. An open
-/// routes to the matching transport. Both the scan and an open run under a bounded wait, because
+/// L-Wireless dongles, the HydroShift II OLED Curve's pump MCU, the FLEX receivers and the original
+/// Uni Hub's interface 0 are WinUSB devices, and come from <see cref="WinUsbDeviceLocator"/>. An open
+/// routes to the matching transport: <see cref="WinUsbControlTransport"/> for the original Uni Hub,
+/// which takes only vendor control transfers, <see cref="WinUsbTransport"/> for the other WinUSB
+/// devices, and <see cref="HidTransport"/> for the rest. Both the scan and an open run under a bounded wait, because
 /// both run on the host's thread during Initialize and both open a device. Neither goes through any
 /// library the host shares: every handle is the plugin's own, opened on a thread the plugin owns, so
 /// a device that wedges during either can cost the plugin its deadline but cannot leave behind a
@@ -162,6 +165,20 @@ internal sealed class WindowsDeviceEnumerator : IDeviceEnumerator {
     }
 
     private IDeviceTransport OpenCore(LocatedDevice info, CancellationToken token) {
+        if (LegacyUniHubProtocol.IsHub(info.VendorId, info.ProductId)) {
+            // A hub the scan found but whose WinUSB interface it could not resolve holds its
+            // controller number under its instance id, and is not opened.
+            if (!WinUsbDeviceLocator.IsInterfacePath(info.DevicePath)) {
+                throw new IOException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "the Uni Hub {0} has no WinUSB interface Windows will open yet (see the scan's line about it); it keeps its controller number, and the next scan looks again",
+                    info.DevicePath));
+            }
+
+            // The original Uni Hub takes only vendor control transfers, no pipes.
+            return WinUsbControlTransport.Open(info.DevicePath, _log, _winUsb, _calls, token);
+        }
+
         if (WinUsbDeviceLocator.IsWinUsbDevice(info.VendorId, info.ProductId)) {
             // Each kind of WinUSB device is timed as L-Connect times it.
             return WinUsbTransport.Open(

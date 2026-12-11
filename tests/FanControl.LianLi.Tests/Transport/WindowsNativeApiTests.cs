@@ -250,6 +250,21 @@ public class WindowsNativeApiTests {
         Assert.Contains(error, NotThere);
     }
 
+    // The original Uni Hub's control transfer, over the real call and the real setup packet's
+    // marshalling: WinUSB refuses an interface handle that is not one with ERROR_INVALID_HANDLE.
+    [WindowsFact]
+    public void WinUsbApi_AControlTransferOnAHandleThatIsNotAnInterface_FailsWithInvalidHandle() {
+        using var notAnInterface = new Microsoft.Win32.SafeHandles.SafeFileHandle(IntPtr.Zero, ownsHandle: false);
+        byte[] buffer = new byte[5];
+
+        bool succeeded = WindowsWinUsbApi.Instance.ControlTransfer(
+            notAnInterface, 0xC0, 0x81, 0, 0xB500, buffer, out int transferred, out int error);
+
+        Assert.False(succeeded);
+        Assert.Equal(0, transferred);
+        Assert.Equal(6, error); // ERROR_INVALID_HANDLE
+    }
+
     [WindowsFact]
     public void ThreadCanceller_CancelsASynchronousReadBlockedOnAPipe_ByThread() {
         // An anonymous pipe nothing writes to blocks a synchronous ReadFile indefinitely: the shape of a

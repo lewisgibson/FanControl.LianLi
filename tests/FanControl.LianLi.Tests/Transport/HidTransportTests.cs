@@ -57,6 +57,16 @@ public class HidTransportTests {
     }
 
     [Fact]
+    public void VendorControlTransfers_AreNotSupported_AndReachNoHandle() {
+        using HidTransport transport = Open();
+        int calls = _hid.Calls.Count;
+
+        Assert.Throws<NotSupportedException>(() => transport.VendorWrite(0x80, 0xE021, new byte[] { 0x31, 0xF0 }));
+        Assert.Throws<NotSupportedException>(() => transport.VendorRead(0x81, 0xE800, 2));
+        Assert.Equal(calls, _hid.Calls.Count);
+    }
+
+    [Fact]
     public void Open_StreamRefused_Throws_AndOpensNothingElse() {
         _hid.StreamOpenErrors.Enqueue(5);
 

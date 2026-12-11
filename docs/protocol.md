@@ -10,7 +10,6 @@ Every fan-control and config write is a **feature report** (`SET_REPORT(Feature)
 
 | Family | PID(s) | Set-speed report | Duty->byte | Manual-mode report | RPM offset |
 | --- | --- | --- | --- | --- | --- |
-| Uni Hub 0x7750 (SL) | 0x7750 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
 | Uni SL 0xA100 (SL) | 0xA100 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
 | Uni AL 0xA101 (AL) | 0xA101 | {224, 32+ch, 0, B} | raw | {224, 16, 66, 0x10<<ch, 0, 0} | 1 |
 | Uni SL Redragon 0xA106 (SL) | 0xA106 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
@@ -103,7 +102,7 @@ The base offset `off` into the buffer is family-dependent:
 
 ## RPM validation
 
-A decoded RPM is trusted only when it is `0..6000`. After a hibernate/power cycle the SL-Infinity returns its idle-state input buffer, which decodes to ~50000 rpm, and a read that races USB re-enumeration can return a partial buffer; the Uni fans top out around 2100 rpm (SL-Infinity) and no family exceeds ~3000, so any larger value is garbage. An implausible read is **ignored**: the previous good value for that channel is kept, and the onset is logged once (and recovery once), so a persistent garbage read is visible without spamming the log. The bound lives in the pure `ChannelReadDecision` so it is testable in isolation.
+A decoded RPM is trusted only when it is `0..6000`. After a hibernate/power cycle the SL-Infinity returns its idle-state input buffer, which decodes to ~50000 rpm, and a read that races USB re-enumeration can return a partial buffer; the Uni fans top out around 2100 rpm (SL-Infinity) and no family exceeds ~3000, so any larger value is garbage. An implausible read is **ignored**: the previous good value for that channel is kept, and the onset is logged once (and recovery once), so a persistent garbage read is visible without spamming the log. A channel that keeps going in and out of it, as one can on the first read after every reconnect, has its first three runs in an hour logged and the rest summed up once an hour, like any other failure (`RunLog`). The bound lives in the pure `ChannelReadDecision` so it is testable in isolation.
 
 ## Channel byte
 
@@ -186,6 +185,36 @@ Every command is one **eight-byte packet** whose first byte is the command, and 
 
 Unverified without the hardware: the size of the MCU's reply packet (the plugin reads one 64-byte packet with L-Connect's 200 ms wait; L-Connect reads once into 512 bytes), whether a set or sync command is answered at all (a reply that does not come is logged once and fails nothing), whether the status and tachometer replies echo their command as the MCU's other replies do (a reply that does not is ignored and logged, so a firmware that does not echo them would show in the log as every status and tachometer reply ignored), and the meaning of the sync byte beyond L-Connect's own `== 0` test.
 
+## The original Uni Hub: vendor control transfers over WinUSB
+
+The original Uni Hub (`0x0CF2:0x7750`, sold with the first UNI FAN SL120s) is not driven like the later Uni hubs, and L-Connect 3 does not know it at all. Lian Li's own software for it was **L-Connect 1** (October 2020 build), which is the source for everything in this section: its Electron app (`backend/protocol/device/deviceFan.js`), the native module it calls (`AURA3.node`) and the hub's own library (`LianLi.dll`, ENE's EC SDK for the `6K7750`). OpenRGB's `LianLiUniHubController` follows the same register map.
+
+The hub is a composite device. Interface 1 is HID, which L-Connect 1 used only to see the hub was present, and which refuses the SL feature reports above (earlier releases of this plugin sent them, and nothing happened). Interface 0 carries a WCID descriptor that binds it to WinUSB, under the device interface GUID `{6987B675-8CBC-4BD3-A557-C627CEA223DC}`, and every command goes there as a **USB vendor control transfer** on the default control pipe: no HID reports and no endpoint pipes.
+
+| Transfer                     | bmRequestType | bRequest | wValue | wIndex       | Data              |
+| ---------------------------- | ------------- | -------- | ------ | ------------ | ----------------- |
+| Register write (`WriteRegs`) | `0x40`        | `0x80`   | `0`    | the register | the bytes written |
+| Register read (`ReadRegs`)   | `0xC0`        | `0x81`   | `0`    | the register | the bytes read    |
+
+| Purpose | Register | Data |
+| --- | --- | --- |
+| Firmware version | read `0xB500` | five bytes; L-Connect 1 takes the hub only when byte 0 is `0xE0` and the low nibble of byte 3 is 1 or 2 (`E0 50 16 01 03` on the hub of the contributor who first added it) |
+| Channel rpm (`Ec_GetFanRPM`) | read `0xE800 + 2*ch` | two bytes, little-endian; `0` on a channel with no fan |
+| Channel speed target (`Ec_SetFanRPM`) | write `0xE8A0 + 2*ch` | the target in rpm, two bytes little-endian |
+| Channel rpm/duty switch | write `0xE890 + ch` | `{ 0x01 }` after a speed target, so the channel runs to its rpm target; `{ 0x00 }` before a duty, so it runs to its duty |
+| Channel duty (`Ec_SetFanDuty`, `Ec_GetFanDuty`) | write `0xE818 + 2*ch`, read `0xE830 + 2*ch` | one duty byte; the plugin writes only `0`, as L-Connect 1 does, to a channel it hands to the motherboard header |
+| Fan control mode (`Ec_SwitchFan`) | write `0xE021` | `{ 0x31, 0xF0 \| m }`: the high nibble covers all four channels, bit `ch` of `m` hands that channel to the motherboard's PWM header |
+| Lighting source (`Ec_SwitchARGB`) | write `0xE021` | `{ 0x30, 1 }` hands the lighting to the motherboard's ARGB header, `{ 0x30, 0 }` keeps it on the hub |
+| Commit the mode or lighting source | write `0xE02F` | `{ 0x01 }` |
+
+**Speeds are rpm targets.** L-Connect 1's speed slider runs from 800 to 1900 rpm in 110 rpm steps, with presets at 800 (quiet), 1570 (high speed) and 1900 (full speed): an SL120's rated range. The plugin spans 0% to 100% across 800 to 1900 rpm (`LegacyUniHubProtocol.RpmFromDuty`) and clamps a target to that range. L-Connect 1 offers no stop, so neither does the plugin. Lian Li rates the SL140 at 500 to 1500 rpm, so an SL140 on this hub cannot reach its bottom 300 rpm through the plugin: the plugin sends nothing L-Connect 1 never sent. The hub can also be driven by duty (the rpm/duty switch set to `0`, then a duty byte), and that might reach lower, but L-Connect 1 only ever wrote a duty of 0, to a channel it handed to the motherboard, so the plugin does not drive by duty until someone has tried it on a hub.
+
+**What the plugin sends, and when.** L-Connect 1's `SetFan` (`deviceFan.js`) sets all four channels in turn, waiting 50 ms after each: a channel it drives gets `SetFanRPM` (the speed target, then the switch set to rpm, back to back), and a channel it leaves to the motherboard gets `SetFanDuty(ch, 0)` (the switch set to duty, then a duty of 0, back to back). After the four channels it writes the mode naming the channels on the header, and its commit, and waits 50 ms again; `SetArgb` waits 50 ms after the lighting source. The plugin sends the same in the same order with the same pauses. It writes nothing until FanControl gives a channel a speed, so a hub nobody drives is left as it was found, and then waits two seconds before it writes anything: FanControl sets every control bound to a curve in the first pass of its update loop after Load, one after another, each waking the plugin's worker, and without the wait a channel whose speed came a moment after the first would be handed to the header and taken back a second later. From then on a channel FanControl drives gets its speed whenever its target changes, and a channel it does not drive (never given a speed, or released) is handed to the header once, as L-Connect 1 hands one over, then the mode follows with that channel's bit set; a released channel thus goes back to the motherboard, the fail-safe side, and is taken back as soon as FanControl drives it again. Every speed and the mode are also re-sent every 15 s, the plugin's own safety re-send that the other Uni families need (L-Connect 1 writes only when a setting is applied, the hub is plugged in or it starts), and everything is sent again after the transport reopens the hub. A channel the hub refuses does not hold up the rest: as L-Connect 1 carries on to the next channel when one fails, the plugin sends the other channels and then the mode, which names what went through, and tries the refused channel again on the next tick; a handle that faults on a channel stops the tick, since nothing more reaches the hub until it is reopened. A tick that fails after a channel write owes the mode to the next one. The firmware version is read once at startup, and a hub that does not answer it, answers with anything but five bytes starting `0xE0`, or is of a kind L-Connect 1 refuses (the low nibble of byte 3 not 1 or 2), is not driven, with a line in the log saying why. In the ARGB build the plugin also hands the lighting to the motherboard (`{ 0x30, 0x01 }` and its commit) at startup and after every reconnect, the counterpart of the ARGB sync every other Uni hub gets; one the hub refuses is tried again every 15 s, logged once. L-Connect 1 itself only ever hands the lighting to the motherboard together with every fan (its single "motherboard" switch, `fanisOnOff`), so the ARGB build's combination, lighting on the motherboard and fans under the hub, is one L-Connect 1 never sends; it has not been tried on a hub yet. No build writes the hub's own lighting effects, and none sends `{ 0x30, 0x00 }` to take the lighting back.
+
+At connect L-Connect 1 also writes `5A A5` to `0xB000` and reads two bytes back, and reads the hub's group and LED counts (`0xE0A1`, `0xE0A2 + 2*g`). The plugin does neither: the first is not needed to drive the fans on the contributor's hub, and the counts are only for lighting effects.
+
+**Transport.** `WinUsbControlTransport` opens interface 0 with WinUSB and sets only the control pipe's transfer timeout (1000 ms); its open, reopen and close are `WinUsbConnection`'s, shared with `WinUsbTransport`. Every transfer is bounded. Which error a stale handle on a re-enumerated hub returns has not been seen yet, so every failed transfer faults the handle for a reopen except a stall (`ERROR_GEN_FAILURE`, 31), the hub refusing that one request, and three stalls in a row fault it too. A hub that reopens but fails again straight away is reopened on the schedule every transport uses, on the next transfer after each fault, and only the first reopen in an hour is logged (`ReopenSchedule`). WinUSB lets only one process hold the interface, so the plugin and OpenRGB (or L-Connect 1) cannot drive the hub at the same time, and FanControl's own app and service hold it in turn while they hand the plugin over to each other; an open refused with `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32) says so in the log.
+
 ## The FLEX receivers over USB: WinUSB devices
 
 A chain of FLEX fans, or of P28 V2 fans, hangs off a small **receiver** (L-Connect's `UsbRecevierController`, an "LED receiver") that has a radio and a USB port. Paired to the L-Wireless SYNC master it is one more device in the receiver dongle's list and is driven as `wireless.md` describes; plugged into USB it is a WinUSB device of its own, vendor `0x43A8` with one product id per product, and this section is how L-Connect 2.1.29 drives it there (`slv3.WinUsbLed` for every command, the service's `TLFLEXController`, `TLFLEXLCDController`, `SLINFFlexLCDController` and `P28V2Controller` for the rules). Nothing here has been confirmed on the hardware; 2.1.29 is the first L-Connect that supports these products.
@@ -245,12 +274,14 @@ These are real defects observed in upstream and forked implementations. They are
 
 ## Sources
 
-The byte-level facts above were learned and cross-checked against Lian Li L-Connect 3 (decompiled, for protocol facts only) and prior open-source implementations of the same protocol. Only the protocol facts (report ids, offsets, duty rules) were reused; no source code was copied.
+The byte-level facts above were learned and cross-checked against Lian Li L-Connect 3 (decompiled, for protocol facts only), L-Connect 1 for the original Uni Hub, and prior open-source implementations of the same protocol. Only the protocol facts (report ids, offsets, duty rules) were reused; no source code was copied.
 
 - L-Connect 3 - Lian Li's own application; decompiled device/controller classes used to verify the byte-level protocol.
 - uni-sync (https://github.com/EightB1ts/uni-sync) - Rust, MIT.
 - FanControl.LianLi (https://github.com/EightB1ts/FanControl.LianLi) - the original FanControl plugin, LGPL-2.1.
 - liquidctl (https://github.com/liquidctl/liquidctl) - GPL-3.0-or-later.
+- L-Connect 1 - Lian Li's own application for the original Uni Hub (October 2020 build); its JavaScript and native libraries disassembled, for the hub's protocol facts only.
+- OpenRGB (https://gitlab.com/CalcProgrammer1/OpenRGB) - GPL-2.0-or-later; the original Uni Hub's register map, which agrees with L-Connect 1.
 
 ## Out of scope
 

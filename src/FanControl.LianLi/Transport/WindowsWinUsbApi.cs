@@ -9,8 +9,8 @@ namespace FanControl.LianLi.Transport;
 /// <see cref="IWinUsbApi"/> over <c>kernel32</c> and <c>winusb.dll</c>.
 /// </summary>
 // Excluded from coverage: nothing here but the P/Invoke calls themselves and the handle type that
-// frees what they return. Every decision taken on their results is WinUsbTransport's, unit-tested
-// through a fake.
+// frees what they return. Every decision taken on their results is WinUsbTransport's or
+// WinUsbControlTransport's, unit-tested through a fake.
 [ExcludeFromCodeCoverage]
 internal sealed class WindowsWinUsbApi : IWinUsbApi {
     private const uint GenericRead = 0x80000000;
@@ -90,6 +90,21 @@ internal sealed class WindowsWinUsbApi : IWinUsbApi {
     public bool AbortPipe(SafeHandle usbInterface, byte pipe, out int error)
         => Report(NativeMethods.WinUsb_AbortPipe(usbInterface, pipe), out error);
 
+    public bool ControlTransfer(
+        SafeHandle usbInterface, byte requestType, byte request, ushort value, ushort index, byte[] buffer, out int transferred, out int error) {
+        var setup = new SetupPacket {
+            RequestType = requestType,
+            Request = request,
+            Value = value,
+            Index = index,
+            Length = (ushort)buffer.Length,
+        };
+        bool succeeded = NativeMethods.WinUsb_ControlTransfer(
+            usbInterface, setup, buffer, (uint)buffer.Length, out uint moved, IntPtr.Zero);
+        transferred = (int)moved;
+        return Report(succeeded, out error);
+    }
+
     public bool CancelPendingIo(SafeHandle device, out int error)
         => Report(NativeMethods.CancelIoEx(device, IntPtr.Zero), out error);
 
@@ -124,6 +139,16 @@ internal sealed class WindowsWinUsbApi : IWinUsbApi {
             _device?.DangerousRelease();
             return freed;
         }
+    }
+
+    // WINUSB_SETUP_PACKET: the eight setup bytes of a control transfer, packed, passed by value.
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct SetupPacket {
+        public byte RequestType;
+        public byte Request;
+        public ushort Value;
+        public ushort Index;
+        public ushort Length;
     }
 
     private static class NativeMethods {
@@ -180,5 +205,11 @@ internal sealed class WindowsWinUsbApi : IWinUsbApi {
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool WinUsb_AbortPipe(SafeHandle interfaceHandle, byte pipeId);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool WinUsb_ControlTransfer(
+            SafeHandle interfaceHandle, SetupPacket setupPacket, byte[] buffer, uint bufferLength, out uint lengthTransferred, IntPtr overlapped);
     }
 }

@@ -174,6 +174,14 @@ public class WinUsbTransportTests {
     }
 
     [Fact]
+    public void VendorControlTransfers_AreNotSupported() {
+        using WinUsbTransport transport = Open();
+
+        Assert.Throws<NotSupportedException>(() => transport.VendorWrite(0x80, 0xE021, new byte[] { 0x31, 0xF0 }));
+        Assert.Throws<NotSupportedException>(() => transport.VendorRead(0x81, 0xE800, 2));
+    }
+
+    [Fact]
     public void Write_FlushesTheInPipe_ThenWritesThePacketOut_UnderTheWriteBound() {
         using WinUsbTransport transport = Open();
         byte[] packet = Packet(0x10);

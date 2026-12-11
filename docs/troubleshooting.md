@@ -22,6 +22,10 @@ To fix it, delete `FanControl.LianLi*.dll` from FanControl's `Plugins` folder, u
 
 Windows re-plugs the controller on the way back from sleep, and the plugin reconnects to it by itself within a few seconds. The log shows a `timed out ... handle faulted` line or two, then `reopened <path> after N faulted transfer(s)` and the `Set` lines resuming. If an older version still freezes for you, update. If the current version does not recover, open an issue with the plugin log.
 
+## The log says a controller is failing on and off
+
+`C0 is failing on and off: N more failure(s), N recovery(ies) and N failed tick(s) in the last hour` means the controller keeps dropping off and coming back, usually within seconds of each reconnect. The plugin reconnects to it every time, as fast as it ever did, and logs its first three failures in any hour in full, reconnects included. The fourth inside the hour is not logged when it happens: it and every one after it go into this one line, written an hour after the fourth began and then once an hour until an hour goes by with nothing to sum up, so a controller that fails for good right after three short drops shows nothing more until the line. `; still failing` at the end means it was failing when the line was written. A wireless pair, a cooler or TL hub that misses its handshake, a HydroShift II OLED Curve pump that keeps falling back to its header, a channel that keeps reading an implausible speed, and a saved look or ARGB handover that keeps being refused write the same kind of line (`W0 is failing on and off: ...`, `lighting for <path> is failing on and off: ...`). It is nearly always the USB side: a loose or long cable, a front-panel or hub port, or USB power saving. Try another port on the motherboard itself, and if it carries on, open an issue with the plugin log.
+
 ## FanControl sat on a blank window after waking
 
 A controller can come back from sleep in a state where Windows never completes an open on it. Older versions waited on it with no deadline, on the very thread FanControl uses to refresh its sensors after a resume, so FanControl froze. Every wait on a controller is now bounded: FanControl stays responsive and the plugin keeps retrying the controller in the background. The log records every call it gave up on (`timed out after N ms`). If you still see a freeze on the current version, open an issue with the plugin log.
@@ -74,6 +78,18 @@ The receiver is a WinUSB device like the dongles, so the same log lines apply: `
 - `now answers as`: another receiver is answering on that USB port (two swapped between ports while the PC slept, say). Nothing is sent to it, and it is picked up under its own address on the refresh that follows.
 
 The plain SL-INF FLEX, SL FLEX and CL FLEX receivers are not driven over USB at all, because L-Connect gives them no fan control there either. Pair them to the L-Wireless SYNC controller instead.
+
+## The original Uni Hub is not showing, or OpenRGB cannot reach it
+
+The original Uni Hub (`0x0CF2:0x7750`) is driven over its WinUSB interface, which only one program can hold at a time. If OpenRGB, or the old L-Connect 1, already has it, the plugin log shows `open failed` with `Another process has the Uni Hub open`. If the plugin started first, the other program is the one that cannot reach the hub. Pick one to drive it: close the other completely and restart FanControl. To set the hub's lighting with OpenRGB, close FanControl, set it, close OpenRGB, then start FanControl again. The same line can also appear for a moment while FanControl hands the plugin between its app and its background service, each of which holds the hub in turn. If the hub was driven before under the same account, the plugin tries again by itself, within about half a minute; otherwise it is picked up when FanControl next refreshes its plugins or restarts.
+
+The ARGB build can hand the lighting to your motherboard's ARGB header instead, if the hub's lighting cable is plugged into it. No build hands it back: to undo it, close FanControl, switch the hub's lighting back to the hub in OpenRGB, close OpenRGB, and use the standard or Lighting build from then on.
+
+Three more lines are specific to the hub:
+
+- `Uni Hub(s) ... present with only 0 interface 0 (&MI_00) listed`: Windows has not split the hub into its interfaces, so there is no WinUSB interface to open. Unplug the hub and plug it back in, and check Device Manager shows it with no warning.
+- `Uni Hub ... has no WinUSB interface registered`: Windows has not bound WinUSB to the hub's interface 0. The hub asks for it itself, so this usually means another driver was installed over it.
+- `firmware ... is of a kind L-Connect 1 refuses`: the hub answered with a firmware L-Connect 1 would not drive, so the plugin does not either. Please open an issue with the log line.
 
 ## Install plugin says "Wrong plugin format" or "Could not find plugin dll in zip archive"
 

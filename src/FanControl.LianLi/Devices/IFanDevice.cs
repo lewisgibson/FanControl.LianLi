@@ -61,7 +61,8 @@ internal interface IFanDevice : IDisposable {
     /// Register work to replay whenever the transport has reopened the device after losing its
     /// handle (its <c>Generation</c> moved on at the fault, and its <c>IsFaulted</c> is false
     /// again). A re-enumerated device may have been power-cycled and lost its volatile state, so
-    /// the Lighting build registers its saved-look replay here; the device's own setup writes are
+    /// the Lighting build registers its saved-look replay here, and the ARGB build the original Uni
+    /// Hub's lighting handover; the device's own setup writes are
     /// replayed regardless. Runs on the worker thread, in the same order Initialize used, before
     /// the next duty write, and only once the device is back. The replay returns whether it was
     /// done: one that returns false stays owed and is run again (see <see cref="ReconnectReplay"/>),

@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
+using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.Plugin;
@@ -175,6 +176,19 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
                 continue;
             }
 
+            // Earlier versions took the original Uni Hub's HID interface for a Uni fan controller,
+            // which the hub never answered; it is now found by its WinUSB interface, under another
+            // path and kind, so the old entry is dropped rather than stood in for beside it.
+            LocatedDevice first = stored.Controller.Plan.Devices[0];
+            if (stored.Controller.Plan.Kind == DeviceKind.UniFan && LegacyUniHubProtocol.IsHub(first.VendorId, first.ProductId)) {
+                log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "remembered controller {0} dropped: the original Uni Hub at {1}, remembered by its HID interface, is driven over its WinUSB interface now",
+                    i,
+                    first.DevicePath));
+                continue;
+            }
+
             controllers.Add(stored);
         }
 
@@ -281,6 +295,7 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
             || kind == DeviceKind.TlFan
             || kind == DeviceKind.Galahad2
             || kind == DeviceKind.HydroShiftCurve
+            || kind == DeviceKind.LegacyUniHub
             || kind == DeviceKind.FlexReceiver
             || kind == DeviceKind.WirelessTransmitter;
 

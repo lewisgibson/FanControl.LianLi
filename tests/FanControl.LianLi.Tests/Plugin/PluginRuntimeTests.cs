@@ -236,6 +236,7 @@ public sealed class PluginRuntimeTests {
             new ControllerPlan(DeviceKind.TlFan, new LocatedDevice(0x0416, 0x7372, "tl", null)), planned));
         Assert.Throws<ArgumentNullException>(() => runtime.TakeOverMoved(null!, planned));
         Assert.Throws<ArgumentNullException>(() => runtime.TakeOverMoved(Plan("x"), null!));
+        Assert.Throws<ArgumentNullException>(() => runtime.CountMissing(DeviceKind.LegacyUniHub, 0x7750, null!));
     }
 
     // Of two remembered units, the one Windows kept in the same container is the one that moved.

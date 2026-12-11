@@ -150,6 +150,69 @@ public sealed class LianLiPluginLightingTests : IDisposable
         LongRun.AssertLines(expected, LongRun.Since(logger, startup));
     }
 
+    // A controller that goes down once a minute and refuses its look on the first try each time it is
+    // back, taking it on the retry fifteen seconds later: the refusals follow the same rule as the
+    // controller's own failures, the first three runs in an hour logged, then one line an hour from
+    // FanControl's update, and what is left when the plugin closes.
+    [Fact]
+    public void LogVolume_ALookRefusedOnceAfterEachReconnect_LogsThreeRunsAnHour_ThenOneLineAnHour()
+    {
+        WriteSavedLook();
+        var logger = new FakeLogger();
+        var clock = new FakeClock();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, _lConnect.Locations, runtime, CopyGuardFixture.Alone());
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        container.ControlSensors[0].Set(50);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        runtime.Tick();
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        int startup = logger.Messages.Count;
+
+        // Down one tick a minute for an hour and a half, the look refused on the tick it is back, then
+        // two quiet hours.
+        Action<bool> flap = LongRun.Flaps(transport);
+        for (int tick = 0; tick < 3 * LongRun.Hour + (LongRun.Hour / 2); tick++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            bool flapping = tick < 3 * LongRun.Hour / 2;
+            flap(flapping && tick % 60 == 0);
+            transport.FailWrites = flapping && tick % 60 <= 1;
+            runtime.Tick();
+            plugin.Update();
+        }
+
+        plugin.Close();
+
+        // The look applied at the build is the first of the hour's three looks done, so the third
+        // reconnect's is not written, though its refusal, the third run, is.
+        var expected = new List<string>();
+        for (int generation = 1; generation <= 3; generation++)
+        {
+            expected.Add("poll err C0: simulated device feature-report failure");
+            expected.Add("  lighting apply failed for 9c2f7a3, fan control continues: simulated device write failure");
+            expected.Add("C0 reconnected: setup replayed (transport generation " + generation.ToString(CultureInfo.InvariantCulture) + ")");
+            expected.Add("Set C0:0 = 50%");
+            expected.Add("poll C0 recovered after 1 failed tick(s)");
+            if (generation < 3)
+            {
+                expected.Add("  lighting applied for 9c2f7a3 (8 writes, after 1 failed attempt(s))");
+            }
+        }
+
+        foreach (int runs in new[] { 60, 27 })
+        {
+            string count = runs.ToString(CultureInfo.InvariantCulture);
+            expected.Add("C0 is failing on and off: " + count + " more failure(s), " + count + " recovery(ies) and " + count + " failed tick(s) in the last hour, the last poll: simulated device feature-report failure");
+            expected.Add("  lighting for " + DevicePath + " is failing on and off: " + count + " more failure(s) and " + count + " recovery(ies) in the last hour, the last simulated device write failure");
+        }
+
+        LongRun.AssertLines(expected, LongRun.Since(logger, startup));
+    }
+
     // The same through the real HID transport, with the worker running: the controller drops off
     // the bus on a poll and refuses one reopen, so the replay is not tried while it is gone - it
     // would be refused, and the look then lost - and the saved look, the manual-mode assert and
@@ -261,26 +324,28 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_SkipsLighting_ForUnsupportedFamily()
+    public void Initialize_DrivesNoLighting_ForTheOriginalUniHub()
     {
         WriteSavedLook();
-        // A legacy Uni Hub (0x7750) matches the saved look by token but has no verified lighting
-        // protocol, so it hits the "family not supported" branch and is left untouched.
-        var enumerator = new FakeEnumerator(Device(0x7750, DevicePath));
+        // The original Uni Hub matches the saved look by token, but L-Connect 3 never saved a look
+        // for it: it is driven over WinUSB for its fans, and nothing else is sent to it.
+        var enumerator = new FakeEnumerator(Device(0x7750, DevicePath))
+        {
+            ConfigureTransport = (info, transport) => transport.VendorReplyFor = (index, length) =>
+                index == LegacyUniHubProtocol.VersionRegister ? new byte[] { 0xE0, 0x50, 0x16, 0x01, 0x03 } : null,
+        };
         using LianLiPlugin plugin = NewPlugin(enumerator);
 
         plugin.Initialize();
 
-        // The controller is still registered: fan control is unaffected by the lighting skip.
         var container = new FakeSensorsContainer();
         plugin.Load(container);
         Assert.Equal(4, container.ControlSensors.Count);
 
         plugin.Close(); // stop the worker before inspecting the transport
         FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
-        // Lighting colours are the only output reports (fan control is all feature reports), so an
-        // empty output log means no lighting was applied for this unsupported family.
-        Assert.Empty(transport.Writes);
+        Assert.Empty(transport.Transfers);
+        Assert.Empty(transport.VendorWritesSnapshot());
     }
 
     [Fact]
@@ -907,6 +972,58 @@ public sealed class LianLiPluginLightingTests : IDisposable
     // One TL fan at 1000 rpm, answering every handshake, so a poll never reads to its bound.
     private static void SeedTlHandshake(LocatedDevice info, FakeDeviceTransport transport)
         => transport.ReplyFor = _ => CommandPacket.Build(0xA1, 0x80, 0x03, 0xE8);
+
+    // A saved look the controller refuses after a reconnect is owed and retried on the keepalive
+    // interval: twenty minutes of refusals (eighty retries; LightingReplay paces every write with a
+    // real 15 ms sleep, so a day of them would take minutes), with the duty moving and the refresh
+    // going out, log the first refusal only, and the look that finally goes on says how many
+    // attempts failed.
+    [Fact]
+    public void LogVolume_ALookRefusedAfterAReconnect_LogsTheFirstRefusal_AndTheApplyThatEndsIt()
+    {
+        WriteSavedLook();
+        var logger = new FakeLogger();
+        var clock = new FakeClock();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, _lConnect.Locations, runtime, CopyGuardFixture.Alone());
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        FanControl.Plugins.IPluginControlSensor control = container.ControlSensors[0];
+        control.Set(50);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        runtime.Tick();
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        int startup = logger.Messages.Count;
+
+        transport.FailWrites = true;
+        transport.Generation = 1;
+        for (int tick = 0; tick < 20 * 60; tick++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            if (LongRun.MovingDuty(tick) is int duty)
+            {
+                control.Set(duty);
+            }
+
+            runtime.Tick();
+        }
+
+        transport.FailWrites = false;
+        clock.Advance(ChannelWriteDecision.RefreshInterval);
+        runtime.Tick();
+
+        LongRun.AssertLines(
+            new[]
+            {
+                "  lighting apply failed for 9c2f7a3, fan control continues: simulated device write failure",
+                "C0 reconnected: setup replayed (transport generation 1)",
+                "Set C0:0 = *",
+                "  lighting applied for 9c2f7a3 (8 writes, after 80 failed attempt(s))",
+            },
+            LongRun.Since(logger, startup));
+    }
 
     private LianLiPlugin NewPlugin(FakeEnumerator enumerator)
         => NewPlugin(enumerator, new FakeLogger());

@@ -1667,6 +1667,10 @@ public sealed class LianLiPluginLifecycleTests {
             return CommandPacket.Build(0xA1, 0x80, 0x03, 0xE8, 0x81, 0x04, 0x4C);
         }
 
+        public void VendorWrite(byte request, ushort index, byte[] data) => throw new NotSupportedException();
+
+        public byte[] VendorRead(byte request, ushort index, int length) => throw new NotSupportedException();
+
         public void Dispose() {
         }
     }

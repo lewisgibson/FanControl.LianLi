@@ -32,6 +32,7 @@ Windows and FanControl V245 or newer (released October 2025).
 | UNI FAN AL V2            |      ✅       |     ✅     |    ✅    |
 | UNI FAN CL               |      ✅       |     ✅     |    ✅    |
 | UNI FAN CL FLEX          |      ✅       |     ✅     |    ✅    |
+| UNI FAN Hub (original)   |      ✅       |     ✅     |          |
 | UNI FAN P28 V2           |      ✅       |     ✅     |    ✅    |
 | UNI FAN SL               |      ✅       |     ✅     |    ✅    |
 | UNI FAN SL FLEX          |      ✅       |     ✅     |    ✅    |
@@ -112,6 +113,7 @@ Most of the device support is now taken directly from Lian Li's own L-Connect 3 
 - [uni-sync](https://github.com/EightB1ts/uni-sync) by Cameron Halter, the Rust sync tool the protocol facts were first taken from (MIT).
 - [FanControl.LianLi](https://github.com/EightB1ts/FanControl.LianLi) by Cameron Halter, the original FanControl plugin that inspired this one (LGPL-2.1).
 - [liquidctl](https://github.com/liquidctl/liquidctl), used as a protocol reference (GPL-3.0-or-later).
+- [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), whose register map for the original Uni Hub agrees with Lian Li's own L-Connect 1, the source the plugin follows for that hub (GPL-2.0-or-later).
 
 ## License
 

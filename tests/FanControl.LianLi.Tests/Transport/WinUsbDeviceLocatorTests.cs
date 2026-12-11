@@ -68,6 +68,8 @@ public class WinUsbDeviceLocatorTests {
     [InlineData(0x43A8, 0x0101, true)]  // a TL FLEX receiver
     [InlineData(0x43A8, 0x0105, true)]  // a P28 V2 receiver
     [InlineData(0x43A8, 0x0106, false)] // an SL FLEX receiver, which L-Connect gives no wired fan control
+    [InlineData(0x0CF2, 0x7750, true)]  // the original Uni Hub, driven over its WinUSB interface
+    [InlineData(0x0CF2, 0xA100, false)] // a Uni SL hub, a HID controller
     public void IsWinUsbDevice_IsEitherDongleThePumpMcuOrAReceiver(int vendor, int product, bool expected)
         => Assert.Equal(expected, WinUsbDeviceLocator.IsWinUsbDevice(vendor, product));
 
@@ -108,6 +110,109 @@ public class WinUsbDeviceLocatorTests {
         Assert.Equal(0x8051, withPump[2].ProductId);
         Assert.Null(withPump[2].Device);
         Assert.Equal(2, donglesOnly.Count);
+    }
+
+    // The original Uni Hub: a composite device whose parent and HID interface (MI_01) carry its ids
+    // too; only interface 0 is bound to WinUSB, by the hub's own WCID descriptor.
+    private const string UniHub = @"USB\VID_0CF2&PID_7750\7&1a2b3c4d&0&5";
+    private const string UniHubInterface0 = @"USB\VID_0CF2&PID_7750&MI_00\8&59c9463&0&0000";
+    private const string UniHubInterface1 = @"USB\VID_0CF2&PID_7750&MI_01\8&59c9463&0&0001";
+    private const string UniHubPath = @"\\?\usb#vid_0cf2&pid_7750&mi_00#8&59c9463&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
+    private static readonly Guid UniHubGuid = new Guid("6987b675-8cbc-4bd3-a557-c627cea223dc");
+
+    [Fact]
+    public void Locate_TheOriginalUniHub_FindsOnlyItsWinUsbInterface() {
+        var api = new FakeConfigurationManagerApi();
+        api.DeviceIds.AddRange(new[] { UniHub, UniHubInterface0, UniHubInterface1 });
+        api.DeviceNodes[UniHubInterface0] = 11;
+        api.HardwareKeys[11] = new Dictionary<string, (int Type, char[] Data)> {
+            ["DeviceInterfaceGUIDs"] = (RegMultiSz, FakeConfigurationManagerApi.MultiString("{" + UniHubGuid + "}")),
+        };
+        api.Interfaces[(UniHubGuid, UniHubInterface0)] = new[] { UniHubPath };
+        var log = new FakeLogger();
+
+        IReadOnlyList<LocatedDevice> located = Locator(api, log).Locate(new[] { 0x0CF2 }, new[] { 0x7750 }, CancellationToken.None);
+
+        LocatedDevice hub = Assert.Single(located);
+        Assert.Equal(UniHubPath, hub.DevicePath);
+        Assert.Equal(0x7750, hub.ProductId);
+        Assert.Null(hub.Device);
+        // The parent and the HID interface are passed over without a word, not reported as unbound.
+        Assert.Empty(log.Messages);
+    }
+
+    [Fact]
+    public void Locate_AnOriginalUniHubWithNoInterfaceZero_SaysSo_AndStillLocatesItUnderItsInstanceId() {
+        var api = new FakeConfigurationManagerApi();
+        api.DeviceIds.AddRange(new[] { UniHub, UniHubInterface1 });
+        var log = new FakeLogger();
+
+        // Located all the same, so it keeps its controller number; its open then fails with a line
+        // of its own, since an instance id is not an interface path.
+        LocatedDevice hub = Assert.Single(Locator(api, log).Locate(new[] { 0x0CF2 }, new[] { 0x7750 }, CancellationToken.None));
+        Assert.Equal(UniHub, hub.DevicePath);
+        Assert.Equal(0x0CF2, hub.VendorId);
+        Assert.Equal(0x7750, hub.ProductId);
+        Assert.Null(hub.ContainerId);
+        Assert.False(WinUsbDeviceLocator.IsInterfacePath(hub.DevicePath));
+
+        Assert.Equal(
+            "  Uni Hub(s) " + UniHub + " present with only 0 interface 0 (&MI_00) listed; a hub without one is not driven",
+            Assert.Single(log.Messages));
+    }
+
+    [Fact]
+    public void Locate_AnOriginalUniHubWithoutWinUsbBound_IsNamedAsTheHub_AndStillLocatedUnderItsInstanceId() {
+        var api = new FakeConfigurationManagerApi();
+        api.DeviceIds.Add(UniHubInterface0);
+        api.DeviceNodes[UniHubInterface0] = 11;
+        api.HardwareKeys[11] = new Dictionary<string, (int Type, char[] Data)>();
+        var log = new FakeLogger();
+
+        LocatedDevice hub = Assert.Single(Locator(api, log).Locate(new[] { 0x0CF2 }, new[] { 0x7750 }, CancellationToken.None));
+        Assert.Equal(UniHubInterface0, hub.DevicePath);
+        Assert.False(WinUsbDeviceLocator.IsInterfacePath(hub.DevicePath));
+        Assert.Contains(
+            "  Uni Hub " + UniHubInterface0 + " has no WinUSB interface registered: Windows has not bound it to WinUSB, so L-Connect cannot reach it either",
+            log.Messages);
+    }
+
+    [Fact]
+    public void Locate_TwoOriginalUniHubs_OneWithItsInterfaceAndOneWithout_LocatesBoth() {
+        // The second hub's parent is listed but none of its interfaces are: Windows is still starting
+        // it. Both are located, so neither takes the other's number, nor any controller after them.
+        const string SecondHub = @"USB\VID_0CF2&PID_7750\7&1a2b3c4d&0&6";
+        var api = new FakeConfigurationManagerApi();
+        api.DeviceIds.AddRange(new[] { UniHub, UniHubInterface0, UniHubInterface1, SecondHub });
+        api.DeviceNodes[UniHubInterface0] = 11;
+        api.HardwareKeys[11] = new Dictionary<string, (int Type, char[] Data)> {
+            ["DeviceInterfaceGUIDs"] = (RegMultiSz, FakeConfigurationManagerApi.MultiString("{" + UniHubGuid + "}")),
+        };
+        api.Interfaces[(UniHubGuid, UniHubInterface0)] = new[] { UniHubPath };
+        var log = new FakeLogger();
+
+        IReadOnlyList<LocatedDevice> located = Locator(api, log).Locate(new[] { 0x0CF2 }, new[] { 0x7750 }, CancellationToken.None);
+
+        Assert.Equal(new[] { UniHubPath, SecondHub }, located.Select(device => device.DevicePath));
+        Assert.True(WinUsbDeviceLocator.IsInterfacePath(located[0].DevicePath));
+        Assert.False(WinUsbDeviceLocator.IsInterfacePath(located[1].DevicePath));
+        Assert.Equal(
+            "  Uni Hub(s) " + UniHub + ", " + SecondHub + " present with only 1 interface 0 (&MI_00) listed; a hub without one is not driven",
+            Assert.Single(log.Messages));
+    }
+
+    [Fact]
+    public void Locate_AnSlInfinityInterface_IsNeverLookedUp_EvenWithTheHubOnTheAllowLists() {
+        // The SL-Infinity is a HID controller sharing the Uni vendor id: its instance must be dropped
+        // on its ids alone, with no device-node, registry or interface call made for it.
+        var api = new FakeConfigurationManagerApi();
+        api.DeviceIds.AddRange(new[] { @"USB\VID_0CF2&PID_A102&MI_00\7&9c2f7a3&0&0000", @"USB\VID_0CF2&PID_A102\6243168001" });
+        var calls = new List<string>();
+        api.OnCall = calls.Add;
+
+        Assert.Empty(Locator(api).Locate(new[] { 0x0CF2 }, new[] { 0x7750, 0xA102 }, CancellationToken.None));
+
+        Assert.Equal(new[] { "GetDeviceIdListSize", "GetDeviceIdList" }, calls);
     }
 
     [Fact]

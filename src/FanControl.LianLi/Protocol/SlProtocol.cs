@@ -1,6 +1,6 @@
 namespace FanControl.LianLi.Protocol;
 
-/// <summary>Uni Hub (0x7750) and Uni SL (0xA100). L-Connect sends the duty percent raw (no floor).</summary>
+/// <summary>Uni SL (0xA100, and the Redragon OEM 0xA106). L-Connect sends the duty percent raw (no floor).</summary>
 internal sealed class SlProtocol : FanProtocolBase {
     /// <inheritdoc />
     public override DeviceFamily Family => DeviceFamily.Sl;

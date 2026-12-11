@@ -306,6 +306,32 @@ internal static class UniFanLightingProfiles
         blankOtherPortsInMerge: true,
         mergeOrderRegister: MergeOrderRegister);
 
+    /// <summary>
+    /// The profile of a Uni fan controller's product id: the SL's for the SL and its Redragon variant,
+    /// the AL's, and the v2 families' (the SL v2 under both its product ids). The SL-Infinity has an
+    /// encoder of its own, and any other id is not a Uni fan family, so it throws
+    /// <see cref="System.ArgumentOutOfRangeException"/> rather than drive one with another family's bytes.
+    /// </summary>
+    public static UniFanLightingProfile ForProduct(int productId)
+    {
+        switch (productId)
+        {
+            case 0xA100: // Uni SL
+            case 0xA106: // Uni SL, Redragon OEM variant
+                return Sl;
+            case 0xA101: // Uni AL
+                return Al;
+            case 0xA103: // Uni SL v2
+            case 0xA105: // Uni SL v2, alternate product id
+                return SlV2;
+            case 0xA104: // Uni AL v2
+                return AlV2;
+            default:
+                throw new System.ArgumentOutOfRangeException(
+                    nameof(productId), productId, "Not a Uni fan family with a lighting profile.");
+        }
+    }
+
     // SL: Breathing (1) and StaticColor (26) fill 4 fans x 16 LEDs, one saved colour per fan;
     // every other mode uses the 16-slot fan-group palette (4 fans x 4 slots).
     private static RgbColor[] ExpandSl(int mode, IReadOnlyList<RgbColor> colors)

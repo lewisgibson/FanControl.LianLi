@@ -169,6 +169,38 @@ public class WindowsDeviceEnumeratorTests {
     }
 
     [Fact]
+    public void Open_TheOriginalUniHub_OpensAWinUsbControlTransport_UnderTheClaim() {
+        const string HubPath = @"\\?\usb#vid_0cf2&pid_7750&mi_00#8&59c9463&0&0000#{guid}";
+
+        IDeviceTransport transport = Enumerator().Open(new LocatedDevice(0x0CF2, 0x7750, HubPath, null));
+
+        // Only the control pipe is timed; the hub's WinUSB interface carries no pipes the plugin uses.
+        Assert.IsType<WinUsbControlTransport>(Assert.IsType<ClaimedTransport>(transport).Inner);
+        Assert.Equal(new[] { "OpenDevice " + HubPath, "Initialize device0", "SetPipeTransferTimeout interface0 0x00 1000" }, _winUsb.Calls);
+        Assert.Empty(_hid.Calls);
+
+        // Closing it lets go of the claim, so the hub can be opened again.
+        transport.Dispose();
+        using IDeviceTransport reopened = Enumerator().Open(new LocatedDevice(0x0CF2, 0x7750, HubPath, null));
+        Assert.IsType<ClaimedTransport>(reopened);
+    }
+
+    // A hub the scan located under its instance id, its WinUSB interface not resolved, holds its
+    // number but is never opened: nothing reaches Windows for it.
+    [Fact]
+    public void Open_AnOriginalUniHubLocatedUnderItsInstanceId_FailsWithoutANativeCall() {
+        const string InstanceId = @"USB\VID_0CF2&PID_7750&MI_00\8&59c9463&0&0000";
+
+        IOException failure = Assert.Throws<IOException>(() => Enumerator().Open(new LocatedDevice(0x0CF2, 0x7750, InstanceId, null)));
+
+        Assert.Equal(
+            "the Uni Hub " + InstanceId + " has no WinUSB interface Windows will open yet (see the scan's line about it); it keeps its controller number, and the next scan looks again",
+            failure.Message);
+        Assert.Empty(_winUsb.Calls);
+        Assert.Empty(_hid.Calls);
+    }
+
+    [Fact]
     public void Open_AFlexReceiver_OpensAWinUsbTransport_NotAHidOne() {
         const string ReceiverPath = @"\\?\usb#vid_43a8&pid_0105#5&3&0&4#{guid}";
 

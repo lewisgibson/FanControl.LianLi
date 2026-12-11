@@ -65,4 +65,23 @@ internal interface IDeviceTransport : IDisposable {
     /// with <see cref="GetInputReport"/> instead.
     /// </summary>
     byte[] Read(int length);
+
+    /// <summary>
+    /// A USB vendor OUT control transfer on the default control pipe: <paramref name="data"/> sent
+    /// with bRequest <paramref name="request"/> and wIndex <paramref name="index"/> (bmRequestType
+    /// 0x40, vendor to the device; wValue 0). The request number is the device's, so the protocol that
+    /// knows it passes it in. This is the original Uni Hub's whole control path: register writes on
+    /// its WinUSB interface. Throws <see cref="System.IO.IOException"/> when the transfer fails or the
+    /// device takes fewer bytes than were sent, and <see cref="NotSupportedException"/> from a
+    /// transport whose device takes no control transfers (the HID and WinUSB pipe transports).
+    /// </summary>
+    void VendorWrite(byte request, ushort index, byte[] data);
+
+    /// <summary>
+    /// A USB vendor IN control transfer on the default control pipe: up to <paramref name="length"/>
+    /// bytes read with bRequest <paramref name="request"/> and wIndex <paramref name="index"/>
+    /// (bmRequestType 0xC0, vendor from the device; wValue 0). Returns what arrived, which may be
+    /// shorter than asked. Throws as <see cref="VendorWrite"/> does.
+    /// </summary>
+    byte[] VendorRead(byte request, ushort index, int length);
 }

@@ -57,6 +57,25 @@ internal sealed class FakeWinUsbApi : IWinUsbApi {
 
     public int? CancelError { get; set; }
 
+    /// <summary>
+    /// Scripted control transfers: the bytes an IN request answers with (for an OUT request, a buffer
+    /// whose length is how many bytes the device took; null for all), or a failure with its error.
+    /// </summary>
+    public Queue<(byte[]? Data, int Error)> ControlResults { get; } = new Queue<(byte[]? Data, int Error)>();
+
+    /// <summary>
+    /// When set, a control transfer with nothing in <see cref="ControlResults"/> fails with the error
+    /// this returns for its wIndex, or goes through on 0: a device that refuses one register for as
+    /// long as a test runs.
+    /// </summary>
+    public Func<ushort, int>? ControlFailureFor { get; set; }
+
+    /// <summary>When set, an IN control transfer with nothing in <see cref="ControlResults"/> answers with what this returns for its wIndex.</summary>
+    public Func<ushort, byte[]?>? ControlReplyFor { get; set; }
+
+    /// <summary>The data stage of every OUT control transfer, in order, with its wIndex.</summary>
+    public List<(ushort Index, byte[] Data)> ControlWritten { get; } = new List<(ushort Index, byte[] Data)>();
+
     public Action<string>? OnCall { get; set; }
 
     public SafeHandle? OpenDevice(string devicePath, out int error) {
@@ -124,6 +143,37 @@ internal sealed class FakeWinUsbApi : IWinUsbApi {
     public bool AbortPipe(SafeHandle usbInterface, byte pipe, out int error) {
         Record(string.Format(CultureInfo.InvariantCulture, "AbortPipe {0} 0x{1:X2}", usbInterface, pipe));
         return Result(AbortErrors.TryGetValue(pipe, out int failure) ? failure : 0, out error);
+    }
+
+    public bool ControlTransfer(
+        SafeHandle usbInterface, byte requestType, byte request, ushort value, ushort index, byte[] buffer, out int transferred, out int error) {
+        Record(string.Format(
+            CultureInfo.InvariantCulture,
+            "ControlTransfer {0} 0x{1:X2} 0x{2:X2} 0x{3:X4} 0x{4:X4} {5}",
+            usbInterface,
+            requestType,
+            request,
+            value,
+            index,
+            buffer.Length));
+        (byte[]? data, int failure) = ControlResults.Count > 0
+            ? ControlResults.Dequeue()
+            : ((requestType & 0x80) != 0 ? ControlReplyFor?.Invoke(index) : null, ControlFailureFor?.Invoke(index) ?? 0);
+        transferred = 0;
+        if (failure != 0) {
+            return Result(failure, out error);
+        }
+
+        if ((requestType & 0x80) == 0) {
+            // A scripted entry's data, for a write, stands for what the device took: its length.
+            ControlWritten.Add((index, (byte[])buffer.Clone()));
+            transferred = data?.Length ?? buffer.Length;
+        } else if (data != null) {
+            transferred = Math.Min(data.Length, buffer.Length);
+            Array.Copy(data, buffer, transferred);
+        }
+
+        return Result(0, out error);
     }
 
     public bool CancelPendingIo(SafeHandle device, out int error) {

@@ -18,6 +18,33 @@ namespace FanControl.LianLi.Tests.Protocol;
 public sealed class UniFanLightingEncoderTests
 {
     [Theory]
+    [InlineData(0xA100, "Sl")]
+    [InlineData(0xA106, "Sl")]
+    [InlineData(0xA101, "Al")]
+    [InlineData(0xA103, "SlV2")]
+    [InlineData(0xA105, "SlV2")]
+    [InlineData(0xA104, "AlV2")]
+    public void ForProduct_GivesEachUniFanProductItsFamilysProfile(int productId, string family)
+    {
+        UniFanLightingProfile expected = family switch
+        {
+            "Sl" => UniFanLightingProfiles.Sl,
+            "Al" => UniFanLightingProfiles.Al,
+            "SlV2" => UniFanLightingProfiles.SlV2,
+            _ => UniFanLightingProfiles.AlV2,
+        };
+
+        Assert.Same(expected, UniFanLightingProfiles.ForProduct(productId));
+    }
+
+    [Theory]
+    [InlineData(0xA102)] // the SL-Infinity has an encoder of its own
+    [InlineData(0x7750)] // the original Uni Hub has no lighting the plugin drives
+    [InlineData(0xA1FF)]
+    public void ForProduct_RefusesAnyOtherProduct_RatherThanSendAnotherFamilysBytes(int productId)
+        => Assert.Throws<System.ArgumentOutOfRangeException>(() => UniFanLightingProfiles.ForProduct(productId));
+
+    [Theory]
     [InlineData("Sl", 0x32, 48, 5)]
     [InlineData("Al", 0x40, 65, 5)]
     [InlineData("SlV2", 0x60, 97, 6)]

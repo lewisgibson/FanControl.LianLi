@@ -39,6 +39,14 @@ internal interface IWinUsbApi {
     bool AbortPipe(SafeHandle usbInterface, byte pipe, out int error);
 
     /// <summary>
+    /// <c>WinUsb_ControlTransfer</c> on the default control pipe: one synchronous control transfer
+    /// with the given setup fields, <paramref name="buffer"/> holding the data stage (sent for an OUT
+    /// request, filled for an IN one; its length is wLength).
+    /// </summary>
+    bool ControlTransfer(
+        SafeHandle usbInterface, byte requestType, byte request, ushort value, ushort index, byte[] buffer, out int transferred, out int error);
+
+    /// <summary>
     /// <c>CancelIoEx(device, NULL)</c>: cancel every I/O the process has pending on the device handle,
     /// without waiting for any of it.
     /// </summary>

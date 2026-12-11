@@ -4,14 +4,15 @@ namespace FanControl.LianLi.Devices;
 
 /// <summary>
 /// The work a controller was given to replay to its device whenever the device comes back
-/// (<see cref="IFanDevice.ReplayOnReconnect"/>): the Lighting build's saved look. A controller
+/// (<see cref="IFanDevice.ReplayOnReconnect"/>): the Lighting build's saved look, or the ARGB build's
+/// lighting handover on the original Uni Hub. A controller
 /// owes it from the moment it sets a reopened device up again, and it stays owed until a replay
 /// reports that it was done, so a look the device refused, or that was cut short by the device
 /// going away again, is tried again not recorded as replayed. A refused look is tried
 /// again on the keepalive interval (<see cref="ChannelWriteDecision.RefreshInterval"/>), like the
-/// duty, so a device that keeps rejecting its look costs a line in the log every fifteen seconds
-/// instead of every tick; a look owed again, because the device came back again, is tried at
-/// once. Worker-thread only, like the controller that owns it.
+/// duty, so a device that keeps rejecting its look costs one try every fifteen seconds instead of
+/// every tick (the work it replays logs a run of refusals once, not each try); a look owed again,
+/// because the device came back again, is tried at once. Worker-thread only, like the controller that owns it.
 /// </summary>
 internal sealed class ReconnectReplay {
     private readonly IClock _clock;

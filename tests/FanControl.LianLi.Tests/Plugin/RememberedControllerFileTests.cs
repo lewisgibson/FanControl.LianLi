@@ -67,6 +67,39 @@ public sealed class RememberedControllerFileTests : IDisposable {
         System.IO.File.WriteAllText(File().FilePath, text);
     }
 
+    private static StoredController OriginalUniHub(DeviceKind kind, string path)
+        => new StoredController(
+            path,
+            RememberedFixture.Of(
+                new ControllerPlan(kind, new LocatedDevice(0x0CF2, 0x7750, path, null)),
+                0,
+                new[] { new ChannelDescriptor("LianLi/0/ch0/ctl", "Ch 1", "LianLi/0/ch0/fan", "Ch 1 RPM") },
+                new[] { new FanSpeedDescriptor("LianLi/0/ch0/fan", "Ch 1 RPM") },
+                Array.Empty<TemperatureDescriptor>(),
+                Seen),
+            Seen);
+
+    [Fact]
+    public void TheOriginalUniHub_RememberedAsAUniFanController_IsDropped_ButKeptAsItsOwnKind() {
+        // Earlier versions remembered the 0x7750 hub by its HID interface as a Uni fan controller,
+        // which the hub never answered; that entry is dropped with a line of its own, and the WinUSB
+        // entry this version writes is kept.
+        File().Save(
+            new[] {
+                OriginalUniHub(DeviceKind.UniFan, @"\\?\hid#vid_0cf2&pid_7750&mi_01"),
+                OriginalUniHub(DeviceKind.LegacyUniHub, @"\\?\usb#vid_0cf2&pid_7750&mi_00"),
+            },
+            _log);
+
+        IReadOnlyList<StoredController> read = Read();
+
+        StoredController kept = Assert.Single(read);
+        Assert.Equal(DeviceKind.LegacyUniHub, kept.Controller.Plan.Kind);
+        Assert.Equal(
+            @"remembered controller 0 dropped: the original Uni Hub at \\?\hid#vid_0cf2&pid_7750&mi_01, remembered by its HID interface, is driven over its WinUSB interface now",
+            Assert.Single(_log.Messages));
+    }
+
     [Fact]
     public void WhatIsSaved_ReadsBackExactly() {
         File().Save(new[] { Wired(), Wireless() }, _log);

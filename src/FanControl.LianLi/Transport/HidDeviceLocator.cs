@@ -83,6 +83,17 @@ internal sealed class HidDeviceLocator {
                 continue;
             }
 
+            // The original Uni Hub also has a HID interface, which refuses every report; the hub is
+            // driven over its WinUSB interface, found by WinUsbDeviceLocator, so this one is never
+            // opened.
+            if (WinUsbDeviceLocator.IsWinUsbDevice(pathVendorId, pathProductId)) {
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "  HID interface {0} belongs to a device driven over WinUSB; passed over",
+                    path));
+                continue;
+            }
+
             LocatedDevice? device = ReadCandidate(path, vendorIds, productIds, token);
             if (device != null) {
                 located.Add(device);

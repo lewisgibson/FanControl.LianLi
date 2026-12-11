@@ -335,6 +335,12 @@ internal sealed class HidTransport : IDeviceTransport {
         return buffer;
     }
 
+    public void VendorWrite(byte request, ushort index, byte[] data)
+        => throw new NotSupportedException("A HID device takes no vendor control transfers.");
+
+    public byte[] VendorRead(byte request, ushort index, int length)
+        => throw new NotSupportedException("A HID device takes no vendor control transfers.");
+
     // Pad a short command prefix up to the device's feature report length (zero-filled). A buffer that
     // already meets or exceeds the length is sent as-is (HidD_SetFeature accepts an over-long buffer).
     private byte[] PadToFeatureLength(byte[] report) {

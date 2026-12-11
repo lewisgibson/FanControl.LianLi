@@ -13,8 +13,9 @@ namespace FanControl.LianLi.Devices;
 /// command-packet controllers (Uni Fan TL, Galahad II Trinity) have no <c>IFanProtocol</c>
 /// and are identified by <see cref="Classify"/> instead, as are the L-Wireless dongles in
 /// <see cref="WirelessProductIds"/>, the HydroShift II OLED Curve's pump MCU in
-/// <see cref="HydroShiftCurveProductIds"/> and the FLEX receivers in
-/// <see cref="FlexReceiverProductIds"/>. The Strimer Plus (0xA200) is a
+/// <see cref="HydroShiftCurveProductIds"/>, the FLEX receivers in
+/// <see cref="FlexReceiverProductIds"/> and the original Uni Hub (0x0CF2:0x7750), a WinUSB device
+/// driven with vendor control transfers, in <see cref="LegacyUniHubProductIds"/>. The Strimer Plus (0xA200) is a
 /// lighting-only device listed in <see cref="LightingProductIds"/>. Unknown ids classify as
 /// <see cref="DeviceKind.Unknown"/> and produce no controller and no writes.
 /// </summary>
@@ -55,7 +56,6 @@ internal sealed class DeviceCatalog {
 
         _byProductId = new Dictionary<int, IFanProtocol>
         {
-            { 0x7750, sl },         // Uni Hub (legacy)
             { 0xA100, sl },         // Uni SL
             { 0xA101, al },         // Uni AL
             { 0xA102, slInfinity }, // Uni SL-Infinity
@@ -87,6 +87,10 @@ internal sealed class DeviceCatalog {
         // The HydroShift II OLED Curve's pump rides on its lighting MCU, a WinUSB device like the
         // dongles; its screen and display-mode devices are not listed, as the plugin leaves them alone.
         HydroShiftCurveProductIds = new[] { HydroShiftCurveProtocol.ProductId };
+
+        // The original Uni Hub takes no HID reports; it is a WinUSB device driven with vendor control
+        // transfers, built as its own kind.
+        LegacyUniHubProductIds = new[] { LegacyUniHubProtocol.ProductId };
 
         // The USB receivers of the FLEX chains L-Connect drives over USB, and the P28 V2's:
         // WinUSB devices like the dongles. The plain SL-INF FLEX, SL FLEX and CL FLEX receivers are
@@ -124,6 +128,9 @@ internal sealed class DeviceCatalog {
     /// <summary>The HydroShift II OLED Curve's pump MCU product id, a 0x0416 WinUSB device built as a pump controller.</summary>
     public IReadOnlyList<int> HydroShiftCurveProductIds { get; }
 
+    /// <summary>The original Uni Hub's product id, a WinUSB device built as a <see cref="DeviceKind.LegacyUniHub"/>.</summary>
+    public IReadOnlyList<int> LegacyUniHubProductIds { get; }
+
     /// <summary>
     /// The 0x43A8 USB receiver product ids the plugin drives (TL FLEX, TL FLEX LCD, SL-INF FLEX
     /// LCD, P28 V2), WinUSB devices built as one controller each.
@@ -137,6 +144,10 @@ internal sealed class DeviceCatalog {
     /// </summary>
     public DeviceKind Classify(int vendorId, int productId) {
         if (vendorId == UniVendorId) {
+            if (productId == LegacyUniHubProtocol.ProductId) {
+                return DeviceKind.LegacyUniHub;
+            }
+
             if (_byProductId.ContainsKey(productId)) {
                 return DeviceKind.UniFan;
             }

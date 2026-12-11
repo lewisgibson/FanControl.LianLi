@@ -70,6 +70,14 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // Where L-Connect's saved documents are: the machine's own in the host, a fixture in a test.
     private readonly LConnectLocations _lConnect;
 
+#if ENABLE_LIGHTING || ENABLE_ARGB
+    // The log of each step a controller's reconnect replay retries (the Lighting build's look, the
+    // ARGB build's hub handover): summed up from Update, on FanControl's thread, once an hour, and
+    // written out when the controllers are stopped. The builds add to it from their own threads.
+    private readonly List<AttemptLog> _attemptLogs = new List<AttemptLog>();
+    private readonly object _attemptLogsGate = new object();
+#endif
+
 #if ENABLE_LIGHTING
     // L-Connect's saved looks, read at the start of each Initialize and only read after that, by
     // the builds and by any stand-in rebuilding a controller later.
@@ -188,6 +196,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // that FanControl never closed because it had registered no sensors.
     private void Reset() {
         _runtime.Stop();
+#if ENABLE_LIGHTING || ENABLE_ARGB
+        FlushAttemptLogs();
+#endif
         _controllers.Clear();
         _lateStandIns.Clear();
         _mayStillRegister = false;
@@ -226,6 +237,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         productIds.AddRange(_catalog.WirelessProductIds);
         productIds.AddRange(_catalog.HydroShiftCurveProductIds);
         productIds.AddRange(_catalog.FlexReceiverProductIds);
+        productIds.AddRange(_catalog.LegacyUniHubProductIds);
 #if ENABLE_LIGHTING
         productIds.AddRange(_catalog.LightingProductIds);
 #endif
@@ -284,6 +296,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 case DeviceKind.Galahad2:
                 case DeviceKind.HydroShiftCurve:
                 case DeviceKind.FlexReceiver:
+                case DeviceKind.LegacyUniHub:
                     plans.Add(new ControllerPlan(kind, info));
                     break;
                 case DeviceKind.WirelessTransmitter:
@@ -360,6 +373,27 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         }
     }
 
+    // An original Uni Hub the scan found without its WinUSB interface is planned under its instance
+    // id only to hold its controller number when nothing remembers it (WinUsbDeviceLocator.Locate).
+    // A remembered hub this scan did not find where it was already holds that number, and its
+    // stand-in opens the hub at its interface path by itself once Windows lists it; the placeholder
+    // would instead take that entry over (TakeOverMoved), leaving the stand-in only the instance id,
+    // which never opens. So one placeholder is dropped for each remembered hub missing from the scan.
+    private void DropUnresolvedHubsThatAreRemembered(List<ControllerPlan> plans, HashSet<string> plannedKeys) {
+        int missing = _runtime.CountMissing(DeviceKind.LegacyUniHub, LegacyUniHubProtocol.ProductId, plannedKeys);
+        for (int i = plans.Count - 1; i >= 0 && missing > 0; i--) {
+            ControllerPlan plan = plans[i];
+            if (plan.Kind != DeviceKind.LegacyUniHub || WinUsbDeviceLocator.IsInterfacePath(plan.Devices[0].DevicePath)) {
+                continue;
+            }
+
+            plans.RemoveAt(i);
+            _ = plannedKeys.Remove(plan.Key);
+            missing--;
+            _log.Write("  " + plan.Key + " has no WinUSB interface yet; the remembered Uni Hub keeps its controller number and is opened at its interface once Windows lists it");
+        }
+    }
+
     // Build every planned controller side by side under one deadline, at the index it keeps for
     // the life of the process, and register it; remember each one built, so a later scan that
     // cannot reach it can stand in for it. A device that failed, or was still opening at the
@@ -374,6 +408,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         foreach (ControllerPlan plan in plans) {
             _ = plannedKeys.Add(plan.Key);
         }
+
+        DropUnresolvedHubsThatAreRemembered(plans, plannedKeys);
 
         foreach (ControllerPlan plan in plans) {
             if (_runtime.TakeOverMoved(plan, plannedKeys) is string moved) {
@@ -750,6 +786,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 return BuildWirelessController(plan, index);
             case DeviceKind.HydroShiftCurve:
                 return BuildHydroShiftCurveController(index, first);
+            case DeviceKind.LegacyUniHub:
+                return BuildLegacyUniHubController(index, first);
             case DeviceKind.FlexReceiver:
                 return BuildFlexReceiverController(plan, index, first, awaitWirelessPlan);
             default:
@@ -866,9 +904,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // (OpenRGB, the motherboard) left it. The look is volatile on the device, so it is also
         // replayed whenever the transport reconnects a re-enumerated (possibly reset) controller -
         // the same guarded apply, driven on the worker thread through the controller's replay.
+        AttemptLog lightingAttempts = NewAttemptLog("lighting for " + info.DevicePath);
         var lightingApplies = new RepeatWindow(_clock);
-        _ = ApplyLighting(transport, info, _lightingConfigurations, lightingApplies);
-        controller.ReplayOnReconnect(() => ApplyLighting(transport, info, _lightingConfigurations, lightingApplies));
+        _ = ApplyLighting(transport, info, _lightingConfigurations, lightingAttempts, lightingApplies);
+        controller.ReplayOnReconnect(() => ApplyLighting(transport, info, _lightingConfigurations, lightingAttempts, lightingApplies));
 #endif
         AssertManualMode(controller, info);
         DetectPopulation(controller, info);
@@ -984,6 +1023,110 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             DeviceKind.HydroShiftCurve,
             info.DevicePath));
         return controller;
+    }
+
+    // Open the original Uni Hub's WinUSB interface and read its firmware version, which proves the
+    // vendor transfers reach it and that it identifies as the hub; a hub that does not throws to the
+    // caller with the transport released. The controller owns the transport from there, and its
+    // population probe and (ARGB build) lighting handover are guarded individually, so a failed
+    // transfer there degrades that feature, never the hub. No saved look is replayed for it in any
+    // build: L-Connect 3 does not know the hub, so it has none.
+    private LegacyUniHubController BuildLegacyUniHubController(int index, LocatedDevice info) {
+        IDeviceTransport transport = _enumerator.Open(info);
+        LegacyUniHubController controller;
+        string firmware;
+        try {
+            controller = new LegacyUniHubController(index, transport, _clock, _delay, _log);
+            firmware = controller.ReadFirmwareVersion();
+        } catch {
+            transport.Dispose();
+            throw;
+        }
+
+#if ENABLE_ARGB
+        // Registered first, so a handover the hub refuses now is owed at once and retried on the
+        // keepalive interval, as it is after a reconnect.
+        AttemptLog handover = NewAttemptLog("lighting handover to the motherboard for " + info.DevicePath);
+        controller.ReplayOnReconnect(() => HandLightingToMotherboard(controller, info, handover));
+        if (!HandLightingToMotherboard(controller, info, handover)) {
+            controller.OweReplay();
+        }
+#endif
+        ProbePopulation(controller, info);
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "  controller pid=0x{0:x4} kind={1} firmware={2} populated={3} path={4}",
+            info.ProductId,
+            DeviceKind.LegacyUniHub,
+            firmware,
+            PopulatedChannels(controller),
+            info.DevicePath));
+        return controller;
+    }
+
+    // Probe the original Uni Hub for which channels have a fan, guarded as DetectPopulation guards
+    // the other Uni controllers' probe: a failed read leaves every channel shown, never loses the hub.
+    private void ProbePopulation(LegacyUniHubController controller, LocatedDevice info) {
+        try {
+            controller.ProbePopulation();
+        }
+#pragma warning disable CA1031 // host boundary: a probe read fault leaves all channels shown, never loses the controller
+        catch (Exception ex) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "  population probe failed for {0}: {1}; showing all channels",
+                info.DevicePath,
+                ex.Message));
+        }
+#pragma warning restore CA1031
+    }
+
+#if ENABLE_ARGB
+    // ARGB build: hand the original Uni Hub's lighting to the motherboard's ARGB header, the
+    // counterpart of the ARGB sync every other Uni controller gets. A rejected write must not cost
+    // the hub its fan control, so it is caught here and stays owed: true once the handover went
+    // through, false to have the controller's reconnect replay try it again on the keepalive
+    // interval. attempts logs a run of failures once, and the handover that ends it says how many
+    // attempts failed; from the fourth run in an hour it sums the runs up instead (AttemptLog).
+    private bool HandLightingToMotherboard(LegacyUniHubController controller, LocatedDevice info, AttemptLog attempts) {
+        try {
+            controller.HandLightingToMotherboard();
+        }
+#pragma warning disable CA1031 // opt-in feature: a rejected lighting write leaves the lighting as it was, never breaks fan control
+        catch (Exception ex) {
+            attempts.Failed(ex.Message, string.Format(
+                CultureInfo.InvariantCulture,
+                "  lighting handover to the motherboard failed for {0}, fan control continues and it is tried again: {1}",
+                info.DevicePath,
+                ex.Message));
+            return false;
+        }
+#pragma warning restore CA1031
+
+        int failed = attempts.Succeeded();
+        if (failed > 0) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "  lighting handed to the motherboard for {0} after {1} failed attempt(s)",
+                info.DevicePath,
+                failed));
+        }
+
+        return true;
+    }
+#endif
+
+    // The populated channels as "ch0,ch2", for the controller's log line; never empty, since a probe
+    // that finds no fan shows every channel (ChannelPopulationDecision).
+    private static string PopulatedChannels(LegacyUniHubController controller) {
+        var channels = new List<string>();
+        for (int channel = 0; channel < controller.ChannelCount; channel++) {
+            if (controller.IsChannelPopulated(channel)) {
+                channels.Add("ch" + channel.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        return string.Join(",", channels);
     }
 
     // Assert software control of the HydroShift II OLED Curve's pump, the counterpart of the Uni
@@ -1132,13 +1275,15 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             // also dispose. The borrowed reference drives the one-time replay, applied AFTER the
             // discovery handshake (the TL constructor reads it) so fan discovery never waits behind
             // the lighting writes; their acks are dropped by the transport before the next write, and
-            // a poll only ever takes the reply that echoes its handshake. ApplyLighting never throws.
+            // a poll only ever takes the reply that echoes its handshake. ApplyLighting never throws for
+            // these products, each of which has its own case there.
             IDeviceTransport ownedTransport = transport;
             transport = null;
+            AttemptLog lightingAttempts = NewAttemptLog("lighting for " + info.DevicePath);
             var lightingApplies = new RepeatWindow(_clock);
-            _ = ApplyLighting(ownedTransport, info, _lightingConfigurations, lightingApplies);
+            _ = ApplyLighting(ownedTransport, info, _lightingConfigurations, lightingAttempts, lightingApplies);
             // And again whenever the transport reconnects a re-enumerated (possibly reset) device.
-            controller.ReplayOnReconnect(() => ApplyLighting(ownedTransport, info, _lightingConfigurations, lightingApplies));
+            controller.ReplayOnReconnect(() => ApplyLighting(ownedTransport, info, _lightingConfigurations, lightingAttempts, lightingApplies));
 #else
             transport = null; // ownership passed to the controller, which disposes it
 #endif
@@ -1336,12 +1481,23 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             _log.Write("requesting a FanControl refresh: " + reason);
             RefreshRequested?.Invoke();
         }
+
+#if ENABLE_LIGHTING || ENABLE_ARGB
+        lock (_attemptLogsGate) {
+            foreach (AttemptLog attempts in _attemptLogs) {
+                attempts.SumUpIfDue();
+            }
+        }
+#endif
     }
 
     /// <summary>Stop the worker and release the controllers, and the claim on driving them, if this instance is the one running them.</summary>
     public void Close() {
         lock (_sync) {
             _runtime.StopIfOwnedBy(this);
+#if ENABLE_LIGHTING || ENABLE_ARGB
+            FlushAttemptLogs();
+#endif
             _guard.Release(this);
             _controllers.Clear();
             _standInKeys.Clear();
@@ -1355,18 +1511,36 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         GC.SuppressFinalize(this);
     }
 
+#if ENABLE_LIGHTING || ENABLE_ARGB
+    // A log for a step a controller's reconnect replay retries, summed up by Update until the
+    // controllers are stopped.
+    private AttemptLog NewAttemptLog(string subject) {
+        var attempts = new AttemptLog(subject, _log, _clock);
+        lock (_attemptLogsGate) {
+            _attemptLogs.Add(attempts);
+        }
+
+        return attempts;
+    }
+
+    // The controllers are stopped: write what each log still has to sum up, and let them go.
+    private void FlushAttemptLogs() {
+        lock (_attemptLogsGate) {
+            foreach (AttemptLog attempts in _attemptLogs) {
+                attempts.Flush();
+            }
+
+            _attemptLogs.Clear();
+        }
+    }
+#endif
+
 #if ENABLE_LIGHTING
-    // The product ids this build drives lighting for: the Uni fan families (SL, AL, SL-Infinity,
-    // SL v2, AL v2, and the Redragon SL variant), the lighting-only Strimer Plus, and the 0x0416
-    // controllers (Uni Fan TL, Galahad II Trinity and Vision, HydroShift LCD). A located device of
-    // any other family is left untouched, not driven with unverified bytes.
-    private const int SlProductId = 0xA100;
-    private const int AlProductId = 0xA101;
+    // The product ids this build drives lighting for that have an encoder of their own: the
+    // SL-Infinity, the lighting-only Strimer Plus, and the 0x0416 controllers (Uni Fan TL, Galahad
+    // II Trinity and Vision, HydroShift LCD). The other Uni fan families share one encoder
+    // (UniFanLightingProfiles.ForProduct).
     private const int SlInfinityProductId = 0xA102;
-    private const int SlV2ProductId = 0xA103;
-    private const int AlV2ProductId = 0xA104;
-    private const int SlV2AlternateProductId = 0xA105;
-    private const int SlRedragonProductId = 0xA106;
     private const int StrimerPlusProductId = 0xA200;
     private const int TlFanProductId = 0x7372;
     private const int Galahad2PerformanceProductId = 0x7371;
@@ -1405,8 +1579,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // Re-apply the saved look for one located controller, matched to its L-Connect config by
     // instance token, or, for an LCD cooler, by the product id its model name stands for: L-Connect
     // saves and loads those five only under the model name, so a look under a cooler's path is
-    // never its own. No match -> no lighting. A matched controller of an unsupported family is
-    // logged and skipped (its lighting is left as-is), never driven with guessed bytes. A controller
+    // never its own. No match -> no lighting. It is called only for the products the scan builds
+    // with a lighting replay, every one of which has its own case below or is a Uni fan family
+    // (UniFanLightingProfiles.ForProduct, which throws for any other id rather than send another
+    // family's bytes), so no product reaches it without an encoder. A controller
     // whose L-Connect "sync to motherboard" switch is on gets what L-Connect gives it instead of its
     // look: the Uni families and the Strimer Plus their ARGB-sync register (the report the ARGB
     // build sends every Uni controller), the Galahad II Trinity its look with the motherboard as the
@@ -1417,14 +1593,20 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // since the plugin has no sensor reading to colour it from. The same runs on every reconnect,
     // as L-Connect's resume does. Returns true once the device's lighting is done - applied, or
     // nothing to apply - and false when the writes failed, so the controller's reconnect replay
-    // keeps the look owed and tries it again. What was done is logged for the first three looks done
+    // keeps the look owed and tries it again; attempts logs a run of failed writes once, and the
+    // apply that ends it says how many failed, for the first three runs in an hour, and sums up the
+    // rest (AttemptLog). What was done is logged for the first three looks done
     // in any hour (applies), so a device that keeps coming back writes its look's lines for its first
     // three reconnects in an hour and its loop sums up the rest (operational-awareness.md, "Log Volume").
     private bool ApplyLighting(
-        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations, RepeatWindow applies)
+        IDeviceTransport transport,
+        LocatedDevice info,
+        IReadOnlyList<LConnectControllerConfiguration> configurations,
+        AttemptLog attempts,
+        RepeatWindow applies)
     {
         var notes = new List<string>();
-        bool done = TryApplyLighting(transport, info, configurations, notes);
+        bool done = TryApplyLighting(transport, info, configurations, attempts, notes);
         if (done && notes.Count > 0 && applies.IsLogged())
         {
             foreach (string note in notes)
@@ -1437,9 +1619,13 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     }
 
     // ApplyLighting's work: the lines of an apply that went through, or of a look left alone, go to
-    // notes for ApplyLighting to write or not; a failed apply is logged here.
-    private bool TryApplyLighting(
-        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations, List<string> notes)
+    // notes for ApplyLighting to write or not; a failed apply is logged here, through attempts.
+    private static bool TryApplyLighting(
+        IDeviceTransport transport,
+        LocatedDevice info,
+        IReadOnlyList<LConnectControllerConfiguration> configurations,
+        AttemptLog attempts,
+        List<string> notes)
     {
         LConnectControllerConfiguration? match = Galahad2Protocol.IsLcdCooler(info.ProductId)
             ? configurations.FirstOrDefault(configuration => configuration.ProductId == info.ProductId)
@@ -1458,20 +1644,6 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         {
             case SlInfinityProductId:
                 transfers = SlInfinityLightingEncoder.Encode(match.Ports, match.Quantity, match.MotherboardArgbSync, match.MergeOrder);
-                break;
-            case SlProductId:
-            case SlRedragonProductId:
-                transfers = EncodeUniLook(UniFanLightingProfiles.Sl, match);
-                break;
-            case AlProductId:
-                transfers = EncodeUniLook(UniFanLightingProfiles.Al, match);
-                break;
-            case SlV2ProductId:
-            case SlV2AlternateProductId:
-                transfers = EncodeUniLook(UniFanLightingProfiles.SlV2, match);
-                break;
-            case AlV2ProductId:
-                transfers = EncodeUniLook(UniFanLightingProfiles.AlV2, match);
                 break;
             case StrimerPlusProductId:
                 transfers = StrimerPlusLightingEncoder.Encode(match.Ports, match.MotherboardArgbSync);
@@ -1559,12 +1731,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 transfers = Galahad2LightingEncoder.EncodeHydroShiftLcd(match.GalahadFan);
                 break;
             default:
-                notes.Add(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "  lighting skipped for {0}: family pid=0x{1:x4} not supported",
-                    match.InstanceToken,
-                    info.ProductId));
-                return true;
+                transfers = EncodeUniLook(UniFanLightingProfiles.ForProduct(info.ProductId), match);
+                break;
         }
 
         // A lighting write the device rejects must not drop the device: lighting is opt-in and
@@ -1572,17 +1740,11 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         try
         {
             LightingReplay.Apply(transport, transfers);
-            notes.Add(string.Format(
-                CultureInfo.InvariantCulture,
-                match.MotherboardArgbSync ? "  lighting left to the motherboard for {0} ({1} writes)" : "  lighting applied for {0} ({1} writes)",
-                match.InstanceToken,
-                transfers.Count));
-            return true;
         }
 #pragma warning disable CA1031 // opt-in feature: a lighting write fault disables lighting for this controller, never breaks its fan control
         catch (Exception ex)
         {
-            _log.Write(string.Format(
+            attempts.Failed(ex.Message, string.Format(
                 CultureInfo.InvariantCulture,
                 "  lighting apply failed for {0}, fan control continues: {1}",
                 match.InstanceToken,
@@ -1590,6 +1752,17 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             return false;
         }
 #pragma warning restore CA1031
+
+        int failed = attempts.Succeeded();
+        notes.Add(string.Format(
+            CultureInfo.InvariantCulture,
+            match.MotherboardArgbSync ? "  lighting left to the motherboard for {0} ({1} writes{2})" : "  lighting applied for {0} ({1} writes{2})",
+            match.InstanceToken,
+            transfers.Count,
+            failed > 0
+                ? string.Format(CultureInfo.InvariantCulture, ", after {0} failed attempt(s)", failed)
+                : string.Empty));
+        return true;
     }
 
     // The Uni families share one encoder; the profile is the only thing that differs by product id.
@@ -1604,7 +1777,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         try
         {
             transport = _enumerator.Open(info);
-            _ = ApplyLighting(transport, info, configurations, new RepeatWindow(_clock));
+            _ = ApplyLighting(transport, info, configurations, new AttemptLog("lighting for " + info.DevicePath, _log, _clock), new RepeatWindow(_clock));
         }
 #pragma warning disable CA1031 // host boundary: a lighting-only device that fails to open is skipped, never fatal
         catch (Exception ex)
@@ -1665,7 +1838,21 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // same controller index - and therefore the same sensor ids - across restarts.
     private static List<LocatedDevice> SortByDevicePath(IReadOnlyList<LocatedDevice> devices) {
         var sorted = new List<LocatedDevice>(devices);
-        sorted.Sort((a, b) => string.CompareOrdinal(a.DevicePath, b.DevicePath));
+        sorted.Sort((a, b) => string.CompareOrdinal(SortKey(a), SortKey(b)));
         return sorted;
     }
+
+    // Earlier versions located the original Uni Hub by its HID interface, whose path sorted among
+    // the HID controllers'; its WinUSB path ("\\?\USB#VID_0CF2&PID_7750&MI_00#...") sorts before
+    // all of them. Numbered by that path, the hub would take index 0 from whichever controller held
+    // it when no remembered file says otherwise (a first run in the other account, or entries that
+    // expired), and that controller's curves would land on the hub. So the hub sorts as its HID
+    // interface did: the prefix only the hub's HID path ever had, which nothing the plugin locates
+    // has now, then its own path to order two hubs.
+    private const string LegacyUniHubSortPrefix = @"\\?\hid#vid_0cf2&pid_7750&mi_01#";
+
+    private static string SortKey(LocatedDevice device)
+        => LegacyUniHubProtocol.IsHub(device.VendorId, device.ProductId)
+            ? LegacyUniHubSortPrefix + device.DevicePath
+            : device.DevicePath;
 }

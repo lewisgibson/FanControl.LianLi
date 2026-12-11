@@ -233,6 +233,12 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     public byte[] GetInputReport(byte reportId, int length)
         => throw new NotSupportedException("A WinUSB dongle has no HID input reports.");
 
+    public void VendorWrite(byte request, ushort index, byte[] data)
+        => throw new NotSupportedException("A WinUSB device driven over its pipes takes no vendor control transfers.");
+
+    public byte[] VendorRead(byte request, ushort index, int length)
+        => throw new NotSupportedException("A WinUSB device driven over its pipes takes no vendor control transfers.");
+
     public byte[] Read(int length) {
         if (length <= 0) {
             throw new ArgumentOutOfRangeException(nameof(length), "A read asks for at least one byte.");

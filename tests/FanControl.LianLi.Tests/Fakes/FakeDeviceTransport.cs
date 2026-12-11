@@ -178,6 +178,57 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
         }
     }
 
+    /// <summary>Every vendor OUT transfer, in order: the register and the data written to it.</summary>
+    public List<KeyValuePair<ushort, byte[]>> VendorWrites { get; } = new List<KeyValuePair<ushort, byte[]>>();
+
+    /// <summary>A snapshot of <see cref="VendorWrites"/>, safe to take while a worker is writing.</summary>
+    public KeyValuePair<ushort, byte[]>[] VendorWritesSnapshot() {
+        lock (_lock) {
+            return VendorWrites.ToArray();
+        }
+    }
+
+    /// <summary>The registers vendor IN transfers read, in order.</summary>
+    public List<ushort> VendorReads { get; } = new List<ushort>();
+
+    /// <summary>The bRequest of every vendor transfer, writes and reads, in order.</summary>
+    public List<byte> VendorRequests { get; } = new List<byte>();
+
+    /// <summary>What a vendor read of a register answers with; null (or unset) answers zeros of the length asked.</summary>
+    public Func<ushort, int, byte[]?>? VendorReplyFor { get; set; }
+
+    /// <summary>When set, every vendor transfer throws <see cref="IOException"/>.</summary>
+    public bool FailVendor { get; set; }
+
+    /// <summary>When set, a vendor write to a register it matches throws <see cref="IOException"/>.</summary>
+    public Func<ushort, bool>? FailVendorWriteWhen { get; set; }
+
+    /// <summary>When set, a vendor write whose register and data it matches throws <see cref="IOException"/>.</summary>
+    public Func<ushort, byte[], bool>? FailVendorWriteOf { get; set; }
+
+    public void VendorWrite(byte request, ushort index, byte[] data) {
+        lock (_lock) {
+            if (FailVendor || (FailVendorWriteWhen?.Invoke(index) ?? false) || (FailVendorWriteOf?.Invoke(index, data) ?? false)) {
+                throw new IOException("simulated vendor write failure");
+            }
+
+            VendorRequests.Add(request);
+            VendorWrites.Add(new KeyValuePair<ushort, byte[]>(index, (byte[])data.Clone()));
+        }
+    }
+
+    public byte[] VendorRead(byte request, ushort index, int length) {
+        lock (_lock) {
+            if (FailVendor) {
+                throw new IOException("simulated vendor read failure");
+            }
+
+            VendorRequests.Add(request);
+            VendorReads.Add(index);
+            return VendorReplyFor?.Invoke(index, length) ?? new byte[length];
+        }
+    }
+
     /// <summary>When set, <see cref="Dispose"/> throws this after marking the transport disposed.</summary>
     public Exception? DisposeFault { get; set; }
 

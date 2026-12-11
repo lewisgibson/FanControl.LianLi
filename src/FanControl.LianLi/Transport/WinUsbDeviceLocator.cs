@@ -9,13 +9,15 @@ namespace FanControl.LianLi.Transport;
 
 /// <summary>
 /// Locates the plugin's WinUSB devices: the L-Wireless dongles, the HydroShift II OLED Curve's
-/// pump MCU and the FLEX receivers. They are not HID devices - Windows binds them to WinUSB, so
-/// they have no HID interface for <see cref="HidDeviceLocator"/> to list - and the way to one is
+/// pump MCU, the FLEX receivers and the original Uni Hub's interface 0. Windows binds them to
+/// WinUSB, so <see cref="HidDeviceLocator"/> does not list them (the original Uni Hub's other
+/// interface is HID, but refuses every report, and is passed over there), and the way to one is
 /// not the generic USB device interface but the interface GUID WinUSB registered for it in its
 /// hardware key, which is what Lian Li's own USB library reads (docs/wireless.md). So this walks
 /// the present USB device instances, keeps the ones whose ids are one of those devices'
 /// (<see cref="IsWinUsbDevice"/>), reads <c>DeviceInterfaceGUIDs</c> from each one's hardware key,
-/// and resolves that interface to the path <see cref="WinUsbTransport"/> opens. A device with no
+/// and resolves that interface to the path <see cref="WinUsbTransport"/> (for the original Uni Hub,
+/// <see cref="WinUsbControlTransport"/>) opens. A device with no
 /// interface GUID is not WinUSB-bound - Lian Li's driver was never installed - and is skipped
 /// not opened and failed. Every native failure along the way is logged with the call, the
 /// device and the code, so "the dongles are not found" can always be told apart from "Windows
@@ -46,6 +48,15 @@ internal sealed class WinUsbDeviceLocator {
     private const uint RegDispositionOpenExisting = 0x00000001;
     private const int KeyRead = 0x20019;
 
+    // A composite device's interface, in its instance id ("USB\VID_0CF2&PID_7750&MI_00\..."). The
+    // original Uni Hub's parent and both its interfaces carry its ids; interface 0 is the one its
+    // own WCID descriptor binds to WinUSB, the one L-Connect 1 opens.
+    private const string InterfaceMarker = "&MI_";
+    private const string LegacyUniHubInterface = "&MI_00";
+
+    // How every device interface path the configuration manager lists begins; an instance id does not.
+    private const string InterfacePathPrefix = @"\\?\";
+
     // The hardware profile argument: 0 is the current one.
     private const uint CurrentHardwareProfile = 0;
 
@@ -73,13 +84,14 @@ internal sealed class WinUsbDeviceLocator {
 
     /// <summary>
     /// Whether a vendor/product pair is a device the plugin reaches over WinUSB - one of the
-    /// L-Wireless dongles, the HydroShift II OLED Curve's pump MCU or a FLEX receiver - so the scan
-    /// lists it here and the enumerator opens it with <see cref="WinUsbTransport"/>.
+    /// L-Wireless dongles, the HydroShift II OLED Curve's pump MCU, a FLEX receiver or the original
+    /// Uni Hub - so the scan lists it here, not as a HID device, and the enumerator opens it over WinUSB.
     /// </summary>
     public static bool IsWinUsbDevice(int vendorId, int productId)
         => WirelessProtocol.IsDongle(vendorId, productId)
             || HydroShiftCurveProtocol.IsPump(vendorId, productId)
-            || FlexReceiverProtocol.IsReceiver(vendorId, productId);
+            || FlexReceiverProtocol.IsReceiver(vendorId, productId)
+            || LegacyUniHubProtocol.IsHub(vendorId, productId);
 
     /// <summary>
     /// Every present WinUSB device of the plugin's whose vendor and product id appear in both
@@ -98,6 +110,8 @@ internal sealed class WinUsbDeviceLocator {
         }
 
         var located = new List<LocatedDevice>();
+        var hubs = new List<string>();
+        int hubInterfaces = 0;
         foreach (string instanceId in ListUsbDeviceInstances(token)) {
             if (!UsbDevicePath.TryParseIds(instanceId, out int vendorId, out int productId)
                 || !IsWinUsbDevice(vendorId, productId)
@@ -106,22 +120,71 @@ internal sealed class WinUsbDeviceLocator {
                 continue;
             }
 
-            string? path = ResolveInterfacePath(Role(vendorId, productId), instanceId, token);
-            if (path is null) {
-                continue;
+            bool isHub = LegacyUniHubProtocol.IsHub(vendorId, productId);
+            if (isHub) {
+                if (instanceId.IndexOf(InterfaceMarker, StringComparison.OrdinalIgnoreCase) < 0) {
+                    hubs.Add(instanceId);
+                    continue;
+                }
+
+                if (instanceId.IndexOf(LegacyUniHubInterface, StringComparison.OrdinalIgnoreCase) < 0) {
+                    continue;
+                }
+
+                hubInterfaces++;
             }
 
-            located.Add(new LocatedDevice(vendorId, productId, path, null, _containers.Resolve(path, token)));
+            string? path = ResolveInterfacePath(Role(vendorId, productId), instanceId, token);
+            if (path != null) {
+                located.Add(new LocatedDevice(vendorId, productId, path, null, _containers.Resolve(path, token)));
+            } else if (isHub) {
+                located.Add(Unresolved(instanceId));
+            }
+        }
+
+        // A hub whose interface 0 Windows never listed would otherwise go without a word: its
+        // parent is skipped above, and its HID interface is passed over by the HID scan.
+        if (hubs.Count > hubInterfaces) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "  Uni Hub(s) {0} present with only {1} interface 0 (&MI_00) listed; a hub without one is not driven",
+                string.Join(", ", hubs),
+                hubInterfaces));
+
+            // Which parent lacks the interface cannot be told from the ids, and only the count
+            // matters for the numbering.
+            for (int missing = hubInterfaces; missing < hubs.Count; missing++) {
+                located.Add(Unresolved(hubs[missing]));
+            }
         }
 
         return located;
     }
+
+    /// <summary>
+    /// Whether a located device's path is a device interface path Windows will open, rather than the
+    /// instance id a hub that could not be resolved is located under (see <see cref="Locate"/>).
+    /// </summary>
+    public static bool IsInterfacePath(string devicePath)
+        => devicePath.StartsWith(InterfacePathPrefix, StringComparison.Ordinal);
+
+    // An original Uni Hub that is present but whose WinUSB interface could not be resolved is still
+    // located, under its instance id, so it takes its controller number as earlier versions' HID
+    // scan always gave it one: otherwise every Uni controller after it would move down by one when
+    // nothing is remembered, and their curves land on the wrong fans. Its open fails with a line
+    // of its own (IsInterfacePath), and the next scan looks again.
+    private static LocatedDevice Unresolved(string instanceId)
+        => new LocatedDevice(LegacyUniHubProtocol.VendorId, LegacyUniHubProtocol.ProductId, instanceId, null, null);
 
     // How a device is named in the log, so a line about the pump MCU or a receiver does not call it
     // a dongle.
     private static string Role(int vendorId, int productId) {
         if (WirelessProtocol.IsDongle(vendorId, productId)) {
             return "wireless dongle";
+        }
+
+        if (LegacyUniHubProtocol.IsHub(vendorId, productId)) {
+            return "Uni Hub";
         }
 
         return FlexReceiverProtocol.IsReceiver(vendorId, productId)

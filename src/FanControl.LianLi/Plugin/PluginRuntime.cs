@@ -620,6 +620,29 @@ internal sealed class PluginRuntime {
         }
     }
 
+    /// <summary>
+    /// How many remembered controllers of <paramref name="kind"/> and <paramref name="productId"/>
+    /// are not in <paramref name="plannedKeys"/>: the ones this scan did not find where they were.
+    /// </summary>
+    public int CountMissing(DeviceKind kind, int productId, ISet<string> plannedKeys) {
+        if (plannedKeys is null) {
+            throw new ArgumentNullException(nameof(plannedKeys));
+        }
+
+        lock (_sync) {
+            int missing = 0;
+            foreach (KeyValuePair<string, RememberedController> entry in _remembered) {
+                if (entry.Value.Plan.Kind == kind
+                    && entry.Value.Plan.Devices[0].ProductId == productId
+                    && !plannedKeys.Contains(entry.Key)) {
+                    missing++;
+                }
+            }
+
+            return missing;
+        }
+    }
+
     /// <summary>What was last built for <paramref name="key"/>, if anything has been.</summary>
     public RememberedController? Recall(string key) {
         lock (_sync) {
