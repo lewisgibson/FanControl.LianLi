@@ -6,8 +6,9 @@ using System.Linq;
 namespace FanControl.LianLi.Protocol;
 
 /// <summary>
-/// Pure encoder that turns an SL-Infinity (PID 0xA102) controller's saved L-Connect look
-/// into the exact ordered HID transfers L-Connect itself sends to reproduce it. No I/O and
+/// Pure encoder that turns an SL-Infinity (PID 0xA102) or SL-Infinity N (PID 0x5254)
+/// controller's saved L-Connect look into the exact ordered HID transfers L-Connect itself
+/// sends to reproduce it. No I/O and
 /// no state: same input always yields the same bytes, which is what makes the byte math
 /// testable in isolation.
 /// </summary>

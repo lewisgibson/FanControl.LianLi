@@ -114,6 +114,17 @@ public sealed class LConnectConfigReaderTests : IDisposable
         Assert.Empty(Read());
     }
 
+    // A DeviceID with no interface segment, as a device with a single HID interface has, takes the
+    // instance hash before its class GUID. Whether the SL-Infinity N's path has one is not known.
+    [Fact]
+    public void Read_ADeviceIdWithNoInterfaceSegment_TakesTheInstanceHashBeforeItsClassGuid()
+    {
+        WriteGzip(CreateFolder("single"), "p0",
+            "{\"DeviceID\":\"\\\\?\\\\hid#vid_0cf2&pid_5254#7&3d4e5f6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}\",\"Type\":\"LightingPort0\",\"Data\":{\"Port\":0,\"Mode\":46}}");
+
+        Assert.Equal("3d4e5f6", Assert.Single(Read()).InstanceToken);
+    }
+
     [Fact]
     public void Read_DecompressionBomb_IsSkippedRatherThanExhaustMemory()
     {

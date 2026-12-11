@@ -67,6 +67,38 @@ public sealed class LianLiPluginLightingTests : IDisposable
         }
     }
 
+    // L-Connect drives the SL-Infinity N (0x5254) as an SL-Infinity, lighting included, so it gets
+    // the SL-Infinity's transfers. Whether its HID path has an interface segment is not known, so
+    // its look is saved here under a path with none.
+    [Fact]
+    public void Initialize_AppliesTheSlInfinityLook_ToAnSlInfinityN()
+    {
+        const string NPath = @"\\?\hid#vid_0cf2&pid_5254#7&3d4e5f6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        string folder = Path.Combine(_configDir, "slinfinity-n");
+        Directory.CreateDirectory(folder);
+        WriteGzip(
+            folder,
+            "port0",
+            SettingFor(NPath, "LightingPort0", "{\"Port\":0,\"Mode\":26,\"Speed\":0,\"Direction\":0,\"Brightness\":0,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]}"));
+        WriteGzip(folder, "quantity", SettingFor(NPath, "FanQuantity", "[4,4,4,4]"));
+        var enumerator = new FakeEnumerator(Device(0x5254, NPath));
+        using LianLiPlugin plugin = NewPlugin(enumerator);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        IReadOnlyList<LightingTransfer> expected = SlInfinityLightingEncoder.Encode(
+            new[] { new LightingPortState(0, 26, 0, 0, 0, new[] { new RgbColor(255, 0, 0) }) },
+            new[] { 4, 4, 4, 4 });
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        Assert.True(transport.Transfers.Count >= expected.Count);
+        for (int i = 0; i < expected.Count; i++)
+        {
+            Assert.Equal(expected[i].IsFeature, transport.Transfers[i].Key);
+            Assert.Equal(expected[i].Report, transport.Transfers[i].Value);
+        }
+    }
+
     [Fact]
     public void Reconnect_ReappliesSavedLook_OnTheNextTick()
     {

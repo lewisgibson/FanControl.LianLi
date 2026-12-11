@@ -460,6 +460,38 @@ public class LianLiPluginTests {
         Assert.Contains(container.ControlSensors, sensor => sensor.Id == "LianLi/2/ch0/ctl" && sensor.Name.StartsWith("Lian Li Uni #3", StringComparison.Ordinal));
     }
 
+    // The SL-Infinity N was never located before, and its path (pid 0x5254) sorts before every other
+    // Uni controller's: with nothing remembered it is numbered after all of them, the wireless pair
+    // included, so the TL hub, the SL-Infinity and the pair keep the numbers earlier versions gave
+    // them and their curves stay on their fans.
+    [Fact]
+    public void Initialize_WithNothingRemembered_NumbersTheSlInfinityNAfterEveryOtherController() {
+        var tl = new LocatedDevice(0x0416, 0x7372, @"\\?\hid#vid_0416&pid_7372#6&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var sli = new LocatedDevice(0x0CF2, 0xA102, @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var n = new LocatedDevice(0x0CF2, 0x5254, @"\\?\hid#vid_0cf2&pid_5254&mi_01#7&1b2c3d4&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var enumerator = new FakeEnumerator(n, sli, tl, WirelessTransmitter(), WirelessReceiver()) {
+            ConfigureTransport = (info, transport) => {
+                if (info.ProductId == 0x7372) {
+                    SeedTlHandshake(info, transport);
+                } else if (info.VendorId == 0x0416 && info.ProductId >= 0x8040) {
+                    SeedWirelessDongles(info, transport);
+                }
+            },
+        };
+        var store = new FakeRememberedControllerStore();
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), new FakeLogger(), LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), store), CopyGuardFixture.Alone());
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Contains("LianLi/0/p0f0/ctl", container.ControlSensors.Select(sensor => sensor.Id));
+        Assert.Equal(1, store.Stored.Single(stored => stored.Key.Contains("pid_a102", StringComparison.Ordinal)).Controller.Index);
+        Assert.Equal(2, store.Stored.Single(stored => stored.Key.Contains("wireless", StringComparison.Ordinal)).Controller.Index);
+        Assert.Equal(3, store.Stored.Single(stored => stored.Key.Contains("pid_5254", StringComparison.Ordinal)).Controller.Index);
+    }
+
     // A hub present but whose WinUSB interface the scan could not resolve is still located, under
     // its instance id, so it keeps its number with nothing remembered: the controllers after it do
     // not move down by one, and their curves stay on their fans. Its open fails with its own line.

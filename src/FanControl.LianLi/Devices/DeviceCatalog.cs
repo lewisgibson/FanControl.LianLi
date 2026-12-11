@@ -21,7 +21,7 @@ namespace FanControl.LianLi.Devices;
 /// </summary>
 internal sealed class DeviceCatalog {
     // The two USB vendors. The Uni family is one vendor; the command-packet family another.
-    private const int UniVendorId = 0x0CF2;
+    internal const int UniVendorId = 0x0CF2;
     private const int CommandPacketVendorId = 0x0416;
 
     // 0x0416 product ids. The Galahad ships in two SKUs (performance / regular) on distinct pids.
@@ -59,6 +59,7 @@ internal sealed class DeviceCatalog {
             { 0xA100, sl },         // Uni SL
             { 0xA101, al },         // Uni AL
             { 0xA102, slInfinity }, // Uni SL-Infinity
+            { 0x5254, slInfinity }, // Uni SL-Infinity N - L-Connect drives it as an SL-Infinity, firmware upgrade aside
             { 0xA103, slV2 },       // Uni SL v2
             { 0xA104, alV2 },       // Uni AL v2
             { 0xA105, slV2 },       // Uni SL v2 (alternate pid)

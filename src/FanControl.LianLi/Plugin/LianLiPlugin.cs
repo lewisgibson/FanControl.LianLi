@@ -284,8 +284,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             located.Count));
 
         // The wireless dongles come in pairs that make one controller, so they are collected
-        // during the walk and planned once it is done.
+        // during the walk and planned once it is done. The SL-Infinity N is planned after the pair
+        // (see SlInfinityNSortPrefix), so adding one moves no other controller's number.
         var plans = new List<ControllerPlan>();
+        var plannedLast = new List<ControllerPlan>();
         var transmitters = new List<LocatedDevice>();
         var receivers = new List<LocatedDevice>();
         foreach (LocatedDevice info in located) {
@@ -297,7 +299,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 case DeviceKind.HydroShiftCurve:
                 case DeviceKind.FlexReceiver:
                 case DeviceKind.LegacyUniHub:
-                    plans.Add(new ControllerPlan(kind, info));
+                    (IsSlInfinityN(info) ? plannedLast : plans).Add(new ControllerPlan(kind, info));
                     break;
                 case DeviceKind.WirelessTransmitter:
                     transmitters.Add(info);
@@ -326,6 +328,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         }
 
         PlanWirelessPair(transmitters, receivers, plans);
+        plans.AddRange(plannedLast);
         BuildAll(plans, scanFailed);
         _runtime.Persist(_log);
         _runtime.Start(this, _controllers.Select(controller => controller.Value).ToArray(), _log);
@@ -1537,9 +1540,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
 #if ENABLE_LIGHTING
     // The product ids this build drives lighting for that have an encoder of their own: the
-    // SL-Infinity, the lighting-only Strimer Plus, and the 0x0416 controllers (Uni Fan TL, Galahad
-    // II Trinity and Vision, HydroShift LCD). The other Uni fan families share one encoder
-    // (UniFanLightingProfiles.ForProduct).
+    // SL-Infinity and SL-Infinity N, the lighting-only Strimer Plus, and the 0x0416 controllers (Uni
+    // Fan TL, Galahad II Trinity and Vision, HydroShift LCD). The other Uni fan families share one
+    // encoder (UniFanLightingProfiles.ForProduct). L-Connect's SL-Infinity N device class inherits
+    // every lighting method of the SL-Infinity's unchanged, so the two share an encoder.
     private const int SlInfinityProductId = 0xA102;
     private const int StrimerPlusProductId = 0xA200;
     private const int TlFanProductId = 0x7372;
@@ -1643,6 +1647,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         switch (info.ProductId)
         {
             case SlInfinityProductId:
+            case SlInfinityNProductId:
                 transfers = SlInfinityLightingEncoder.Encode(match.Ports, match.Quantity, match.MotherboardArgbSync, match.MergeOrder);
                 break;
             case StrimerPlusProductId:
@@ -1851,8 +1856,24 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // has now, then its own path to order two hubs.
     private const string LegacyUniHubSortPrefix = @"\\?\hid#vid_0cf2&pid_7750&mi_01#";
 
-    private static string SortKey(LocatedDevice device)
-        => LegacyUniHubProtocol.IsHub(device.VendorId, device.ProductId)
-            ? LegacyUniHubSortPrefix + device.DevicePath
-            : device.DevicePath;
+    // The SL-Infinity N (0x0CF2:0x5254) was never located before, and its path ("...pid_5254...")
+    // sorts before every other Uni controller's ("pid_7750", "pid_a1xx"). Numbered by it, the N would
+    // take index 0 when nothing is remembered, and every Uni controller after it would move up one,
+    // with each one's curves landing on the next one's fans. So the N sorts after every path the
+    // plugin locates, whatever it starts with: U+FFFF is the last character an ordinal compare can
+    // meet, and its own path orders two of them. The wireless pair is planned after the walk, so the
+    // N's plan is held back until the pair's is in, or the pair's number would move up by one.
+    private const int SlInfinityNProductId = 0x5254;
+    private const string SlInfinityNSortPrefix = "\uFFFF";
+
+    private static string SortKey(LocatedDevice device) {
+        if (LegacyUniHubProtocol.IsHub(device.VendorId, device.ProductId)) {
+            return LegacyUniHubSortPrefix + device.DevicePath;
+        }
+
+        return IsSlInfinityN(device) ? SlInfinityNSortPrefix + device.DevicePath : device.DevicePath;
+    }
+
+    private static bool IsSlInfinityN(LocatedDevice device)
+        => device.VendorId == DeviceCatalog.UniVendorId && device.ProductId == SlInfinityNProductId;
 }

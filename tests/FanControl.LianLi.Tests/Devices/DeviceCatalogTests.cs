@@ -16,6 +16,7 @@ public class DeviceCatalogTests {
     [InlineData(0xA104, "AlV2")]
     [InlineData(0xA105, "SlV2")]
     [InlineData(0xA106, "Sl")] // Uni SL (Redragon OEM variant)
+    [InlineData(0x5254, "SlInfinity")] // Uni SL-Infinity N: L-Connect drives it as an SL-Infinity
     public void ProtocolFor_MapsKnownPidsToFamily(int pid, string expectedFamily)
         => Assert.Equal(expectedFamily, new DeviceCatalog().ProtocolFor(pid).Family.ToString());
 
@@ -59,7 +60,7 @@ public class DeviceCatalogTests {
     [Fact]
     public void ProductIds_ContainEverySupportedPid() {
         var catalog = new DeviceCatalog();
-        foreach (int pid in new[] { 0xA100, 0xA101, 0xA102, 0xA103, 0xA104, 0xA105, 0xA106 }) {
+        foreach (int pid in new[] { 0xA100, 0xA101, 0xA102, 0xA103, 0xA104, 0xA105, 0xA106, 0x5254 }) {
             Assert.Contains(pid, catalog.ProductIds);
         }
 
@@ -83,6 +84,7 @@ public class DeviceCatalogTests {
     [Theory]
     [InlineData(0x0CF2, 0xA102, "UniFan")]   // SL-Infinity fan controller
     [InlineData(0x0CF2, 0xA106, "UniFan")]   // Redragon OEM SL
+    [InlineData(0x0CF2, 0x5254, "UniFan")]   // SL-Infinity N fan controller
     [InlineData(0x0CF2, 0xA200, "LightingOnly")] // Strimer Plus
     [InlineData(0x0416, 0x7372, "TlFan")]    // Uni Fan TL
     [InlineData(0x0416, 0x7371, "Galahad2")] // Galahad II Trinity (performance)

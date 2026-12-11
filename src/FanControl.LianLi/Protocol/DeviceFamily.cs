@@ -12,7 +12,7 @@ internal enum DeviceFamily {
     /// <summary>Uni AL (0xA101).</summary>
     Al,
 
-    /// <summary>Uni SL-Infinity (0xA102).</summary>
+    /// <summary>Uni SL-Infinity (0xA102) and SL-Infinity N (0x5254).</summary>
     SlInfinity,
 
     /// <summary>Uni SL v2 (0xA103, 0xA105).</summary>

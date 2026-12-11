@@ -14,6 +14,7 @@ Every fan-control and config write is a **feature report** (`SET_REPORT(Feature)
 | Uni AL 0xA101 (AL) | 0xA101 | {224, 32+ch, 0, B} | raw | {224, 16, 66, 0x10<<ch, 0, 0} | 1 |
 | Uni SL Redragon 0xA106 (SL) | 0xA106 | {224, 32+ch, 0, B} | raw | {224, 16, 49, 0x10<<ch, 0, 0} | 1 |
 | Uni SL-Infinity 0xA102 (SLI) | 0xA102 | {224, 32+ch, 0, B} | floored | {224, 16, 98, 0x10<<ch, 0, 0} | 1 |
+| Uni SL-Infinity N 0x5254 (SLI) | 0x5254 | {224, 32+ch, 0, B} | floored | {224, 16, 98, 0x10<<ch, 0, 0} | 1 |
 | Uni SL v2 0xA103/0xA105 (SLV2) | 0xA103, 0xA105 | {224, 32+ch, 0, B} | floored | {224, 16, 98, 0x10<<ch, 0, 0} | 2 |
 | Uni AL v2 0xA104 (ALV2) | 0xA104 | {224, 32+ch, 0, B} | floored | {224, 16, 98, 0x10<<ch, 0, 0} | 2 |
 
@@ -37,6 +38,8 @@ L-Connect computes the duty byte in its per-product controller and sends it stra
 - **Floored (v2/SL-Infinity: SLI, SLV2, ALV2).** `B = (d == 0) ? 1 : max(10, d)`. So `0 -> 1`, `1..9 -> 10`, `10..100 -> d`. This matches `SLInfinityController`/`SLV2FanController`/`ALV2FanController`, which compute `num == 0 ? 1 : Math.Max(10, round(rpm / MaxSpeed * 100))`; since FanControl already supplies a duty percent, that reduces to `max(10, d)` with `1` for off.
 
 Whether the fan reaches 0 rpm is up to the controller firmware. On the **SL-Infinity** (`0xA102`) the firmware clamps a sub-floor byte up to its ~210 rpm minimum and does not stop under host duty control (verified on hardware); L-Connect has the same limitation on this family, because host duty control is software-driven, not a firmware start-stop mode.
+
+The **SL-Infinity N** (`0x5254`, new in L-Connect 2.2.1) is an SL-Infinity to everything the plugin sends. L-Connect's `SLInfinityNDevice` derives from `SLInfinityDevice` and overrides only `GetFirmwareVersion` (an output report `{224, 80, 2}` where the `0xA102` takes the feature report `{224, 80, 1}`), which the plugin never sends, and adds firmware upgrade commands; its service controller, `SLInfinityNController`, is `SLInfinityController` with the upgrade handlers added, so the duty floor, the RPM read, the manual-mode report and the lighting are the same bytes. Whether its firmware stops a fan below the floor, as the `0xA102`'s does not, has not been seen.
 
 ## Manual-mode report (take a channel off motherboard sync)
 
