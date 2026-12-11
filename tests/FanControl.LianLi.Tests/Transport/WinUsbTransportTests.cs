@@ -753,4 +753,25 @@ public class WinUsbTransportTests {
             "  close of " + Path + " timed out after 2000 ms; handles left for Windows to reclaim",
             Assert.Single(_log.Messages));
     }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A dongle that opens but fails its first write every time, offered a write a second for a day:
+    // reopened at every write, as it always was, and its first three reopens logged.
+    [Fact]
+    public void LogVolume_ADongleThatReopensAndFailsAgain_AllDay_LogsItsFirstThreeReopens() {
+        using WinUsbTransport transport = Open();
+        for (int second = 0; second < LongRun.Day; second++) {
+            _clock.NowMilliseconds += 1000;
+            if (_api.WriteResults.Count == 0) {
+                _api.WriteResults.Enqueue((false, 0, 31));
+            }
+
+            Assert.Throws<IOException>(() => transport.Write(Packet(1)));
+        }
+
+        int opens = _api.Calls.Count(call => call.StartsWith("OpenDevice", StringComparison.Ordinal));
+        Assert.Equal(LongRun.Day, opens);
+        Assert.Equal(Enumerable.Repeat("  reopened " + Path + " after 1 faulted transfer(s)", ReopenSchedule.LoggedPerHour), _log.Messages);
+    }
 }

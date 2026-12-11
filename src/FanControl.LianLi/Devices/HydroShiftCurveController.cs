@@ -57,6 +57,15 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     private int _setUpGeneration;
     private readonly ReconnectReplay _reconnectReplay;
 
+    // Whether a reconnect is among the first three in an hour, and so logged with the speed it re-sends.
+    private readonly RepeatWindow _reconnects;
+
+    // Runs of the pump following the motherboard header, and of implausible pump readings, logged when
+    // each starts and ends, and summed up once an hour for a pump that keeps starting them. Worker only.
+    private const string SyncKey = "pump sync";
+    private const string RpmKey = "pump rpm";
+    private readonly RunLog _runs;
+
     // Which optional replies are missing, and which data replies echo another command, so each is
     // logged once per run , not every second. Worker-thread only.
     private bool _setPumpReplyMissing;
@@ -71,6 +80,8 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _setUpGeneration = _transport.Generation;
         _reconnectReplay = new ReconnectReplay(_clock);
+        _reconnects = new RepeatWindow(_clock);
+        _runs = new RunLog("H" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
     }
 
     /// <summary>The cooler exposes one channel: the pump.</summary>
@@ -204,6 +215,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// good values instead of taking a tachometer's bytes for a temperature.
     /// </summary>
     public void PollRpm() {
+        _runs.SumUpIfDue();
         lock (_lock) {
             _polls++;
         }
@@ -215,7 +227,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         RecordEcho("status", statusReply, status.HasValue, ref _statusForeign);
         RecordEcho("tachometer", speedReply, rpm.HasValue, ref _speedForeign);
 
-        string? transition = null;
+        (string? Failure, string Line)? transition = null;
         lock (_lock) {
             if (status.HasValue) {
                 _temperature = new PolledReading(status.Value.LiquidTemperature, _polls);
@@ -226,8 +238,8 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
             }
         }
 
-        if (transition != null) {
-            _log.Write(transition);
+        if (transition.HasValue) {
+            _runs.Record(RpmKey, transition.Value.Failure, transition.Value.Line);
         }
 
         if (status.HasValue) {
@@ -236,6 +248,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     }
 
     public void Dispose() {
+        _runs.Flush();
         _transport.Dispose();
     }
 
@@ -315,22 +328,26 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         _reconnectReplay.Owe();
         _reconnectReplay.Apply();
         AssertSoftwareControl();
+        bool logged = _reconnects.IsLogged();
         lock (_lock) {
-            _lastWritten = -2;
+            _lastWritten = logged ? -2 : ChannelWriteDecision.ResendQuietly;
         }
 
         _setUpGeneration = generation;
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "H{0} reconnected: setup replayed (transport generation {1})",
-            _index,
-            generation));
+        if (logged) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "H{0} reconnected: setup replayed (transport generation {1})",
+                _index,
+                generation));
+        }
     }
 
     // L-Connect never acts on the state byte, only reads it. The plugin re-asserts software control
     // once per onset - the pump reporting it follows the header after it did not, or from the first
     // reply - and logs the onset and the recovery once each, so a pump that keeps reverting is
-    // visible without a line every second.
+    // visible without a line every second; one that reverts again and again is summed up once an hour
+    // after its first three onsets in an hour (RunLog).
     private void RecordSyncState(bool followsMotherboard) {
         bool? previous = _followsMotherboard;
         if (followsMotherboard == previous) {
@@ -340,20 +357,21 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         if (followsMotherboard) {
             // A throw leaves the state unrecorded, so the re-assert is tried again next poll.
             AssertSoftwareControl();
-            _log.Write(string.Format(
+            _runs.Failed(SyncKey, "the pump follows the motherboard PWM header", string.Format(
                 CultureInfo.InvariantCulture,
                 "H{0} reports the pump following the motherboard PWM header; software control re-asserted",
                 _index));
         } else if (previous == true) {
-            _log.Write(string.Format(CultureInfo.InvariantCulture, "H{0} reports the pump back under software control", _index));
+            _runs.Recovered(SyncKey, string.Format(CultureInfo.InvariantCulture, "H{0} reports the pump back under software control", _index));
         }
 
         _followsMotherboard = followsMotherboard;
     }
 
     // Caller holds _lock. Mirrors Galahad2Controller: cache a plausible reading, keep the last good
-    // value on a garbage read, and return the onset/recovery transition to log once, or null.
-    private string? UpdateRpm(int rpm) {
+    // value on a garbage read, and return the onset (with what failed) or recovery (with none) for
+    // the pump's runs (_runs), or null.
+    private (string? Failure, string Line)? UpdateRpm(int rpm) {
         if (ChannelReadDecision.IsPlausible(rpm)) {
             _rpm = new PolledReading(rpm, _polls);
             if (!_rpmImplausible) {
@@ -361,7 +379,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
             }
 
             _rpmImplausible = false;
-            return string.Format(CultureInfo.InvariantCulture, "H{0}:pump rpm recovered ({1})", _index, rpm);
+            return (null, string.Format(CultureInfo.InvariantCulture, "H{0}:pump rpm recovered ({1})", _index, rpm));
         }
 
         if (_rpmImplausible) {
@@ -369,7 +387,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         }
 
         _rpmImplausible = true;
-        return string.Format(
-            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm.Last));
+        return (ChannelReadDecision.DescribeImplausible(rpm), string.Format(
+            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm.Last)));
     }
 }

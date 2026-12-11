@@ -735,4 +735,26 @@ public sealed class PluginRuntimeTests {
 
         Assert.True(runtime.TryTakeRefresh(owner, out _));
     }
+
+    [Fact]
+    public void Tick_RunsOneTickOfTheRunningWorker_OnTheCallingThread() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var device = new FakeFanDevice("c0");
+        runtime.Start(new object(), new IFanDevice[] { device }, new FakeLogger());
+        Assert.True(SpinWait.SpinUntil(() => device.PollCount == 1, TimeSpan.FromSeconds(10))); // the loop's own first tick
+
+        runtime.Tick();
+
+        Assert.Equal(2, device.PollCount);
+        runtime.Stop();
+    }
+
+    [Fact]
+    public void Tick_WithNoWorkerRunning_DoesNothing() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+
+        runtime.Tick();
+
+        Assert.False(runtime.IsOwnedBy(new object()));
+    }
 }

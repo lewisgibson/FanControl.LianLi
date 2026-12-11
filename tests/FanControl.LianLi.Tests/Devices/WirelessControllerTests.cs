@@ -6,6 +6,7 @@ using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
+using FanControl.LianLi.Worker;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -742,7 +743,15 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Tick();
         Assert.Single(SpeedPayloads()); // still reporting 100
+        // A device reports a new speed a read or two late, so the first resends are not logged.
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("resending each second", StringComparison.Ordinal));
+        for (int resend = 1; resend < WirelessController.ResendsBeforeLog; resend++) {
+            Tick();
+        }
+
         Assert.Single(_log.Messages, m => m == "W4:a00000000001 reports pwm [100,100,100,100] against [127,127,127,127]; resending each second until it matches");
+        Tick();
+        Assert.Single(_log.Messages, m => m.Contains("resending each second", StringComparison.Ordinal)); // once per run
 
         _rig.Records[0].Pwm = B(123, 127, 127, 132);
         Tick();
@@ -756,6 +765,10 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Empty(SpeedPayloads());
         Tick();
         Assert.Single(SpeedPayloads());
+        for (int resend = 0; resend < WirelessController.ResendsBeforeLog; resend++) {
+            Tick();
+        }
+
         Assert.Equal(2, _log.Messages.Count(m => m.Contains("resending each second")));
     }
 
@@ -1179,7 +1192,13 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.DoesNotContain(_rig.Receiver.Writes, w => w[0] == 0x15);
         Tick();
         Assert.Single(_rig.Receiver.Writes, w => w[0] == 0x15);
+
+        // Each dongle's first reset of a run is logged, and the answer that ends it says how many
+        // each took.
         Assert.Contains("W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver", _log.Messages);
+        _rig.MasterAnswers = true;
+        Tick();
+        Assert.Contains("W4: transmitter answered again after 1 reset(s) of the transmitter and 1 of the receiver for reading nothing", _log.Messages);
     }
 
     // A master query answered with a running clock but no address leaves the controller without
@@ -3897,7 +3916,8 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(B(0x10, 0, 8, 0xFF), header);
         Assert.Equal(Expected(240, (0, B(0x12, 0x15, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)), (8, Master), (14, B(0xFF))), payload);
         Assert.DoesNotContain(TimeSpan.FromMilliseconds(200), _delay.Waits);
-        Assert.Contains("W4: asked every device to save its configuration", _log.Messages);
+        // A periodic save comes round however steady the devices are, so it is not logged.
+        Assert.DoesNotContain(_log.Messages, line => line.Contains("asked every device to save", StringComparison.Ordinal));
 
         Tick();
         Assert.Single(Payloads(0x15));
@@ -4399,5 +4419,197 @@ public sealed class WirelessControllerTests : IDisposable {
             _readsToGo = reads;
             _action = action;
         }
+    }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // The group takes the last speed sent to it, as a device that heard it reports it in the list.
+    private void FollowTheSpeedSent() {
+        List<(byte[] Header, byte[] Payload)> speeds = SpeedPayloads();
+        if (speeds.Count > 0) {
+            byte[] payload = speeds[speeds.Count - 1].Payload;
+            _rig.Records[0].Pwm = payload.Skip(17).Take(4).ToArray();
+        }
+
+        ClearWrites();
+    }
+
+    [Fact]
+    public void LogVolume_ADayOfSteadyRunning_WithTheDutyMovingAndTheResendsGoingOut_WritesNothing() {
+        _rig.Records.Add(Group(1));
+        using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
+        Controller.SetTarget(0, 50);
+        LongRun.Run(loop, _clock, 3, tick => FollowTheSpeedSent());
+        int startup = _log.Messages.Count;
+
+        LongRun.Run(loop, _clock, LongRun.Day, tick => {
+            FollowTheSpeedSent();
+            if (LongRun.MovingDuty(tick) is int duty) {
+                Controller.SetTarget(0, duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(_log, startup));
+    }
+
+    [Fact]
+    public void LogVolume_AnHourLongOutageOfTheReceiver_AndItsRecovery_WriteTheFailuresOnce_ThenTheRecovery() {
+        _rig.Records.Add(Group(1));
+        using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
+        Controller.SetTarget(0, 50);
+        LongRun.Run(loop, _clock, 3, tick => FollowTheSpeedSent());
+        int startup = _log.Messages.Count;
+
+        _rig.ReceiverSilent = true;
+        _rig.MasterAnswers = false;
+        LongRun.Run(loop, _clock, LongRun.Hour, tick => {
+            ClearWrites();
+            Controller.SetTarget(0, LongRun.MovingDuty(tick) ?? 50);
+        });
+        _rig.ReceiverSilent = false;
+        _rig.MasterAnswers = true;
+        LongRun.Run(loop, _clock, LongRun.Hour, tick => FollowTheSpeedSent());
+
+        LongRun.AssertLines(new[] {
+            "W4 master failed: the transmitter did not answer the master query",
+            "W4 list failed: the receiver did not answer the list request",
+            "W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver",
+            "W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter",
+            "W4:a00000000001 not heard for 30 list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
+            "W4: transmitter answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
+            "W4 master recovered",
+            "W4 list recovered",
+            "W4:a00000000001 heard again",
+            "W4:a00000000001 bound to this master: type 0, 2 fan(s), receiver slot 1, channel 8",
+        }, LongRun.Since(_log, startup));
+    }
+
+    // A pair whose transmitter drops off the bus one tick in ten, all day, its devices' looks sent
+    // again each time it is back: its first three runs are logged in full, the reconnect and the looks
+    // included, then one line an hour.
+    [Fact]
+    public void LogVolume_APairThatFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        _rig.Records.Add(Group(1));
+        using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
+        Controller.SetTarget(0, 50);
+        LongRun.Run(loop, _clock, 3, tick => FollowTheSpeedSent());
+        int startup = _log.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, _clock, down => {
+            if (down && !_rig.Transmitter.IsFaulted) {
+                _rig.Transmitter.Generation++;
+            }
+
+            _rig.Transmitter.IsFaulted = down;
+            _rig.MasterAnswers = !down;
+            _rig.ReceiverSilent = down;
+            FollowTheSpeedSent();
+        });
+
+        var firstRuns = new List<string>();
+        for (int generation = 1; generation <= 3; generation++) {
+            string g = generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            firstRuns.Add("W4: the transmitter was lost (generation " + g + "); every device will be sent its screen switch or screen colours again once it is back, as L-Connect's service sends them again when the transmitter is plugged in again");
+            firstRuns.Add("W4 master failed: the transmitter did not answer the master query");
+            firstRuns.Add("W4 list failed: the receiver did not answer the list request");
+            firstRuns.Add("W4 reconnected (transmitter generation " + g + ", receiver generation 0)");
+            firstRuns.Add("W4 master recovered");
+            firstRuns.Add("W4 list recovered");
+        }
+
+        // The wireless controller isolates its own failures, so its fault log sums them up, a run of
+        // the master query and one of the list read for each time the pair went down: one line an
+        // hour, the counts following the one-second cycle against the ticks, then the last part hour.
+        IReadOnlyList<string> lines = LongRun.Since(_log, startup);
+        Assert.Equal(firstRuns, lines.Take(firstRuns.Count));
+        Assert.Equal(firstRuns.Count + 25, lines.Count);
+        Assert.All(lines.Skip(firstRuns.Count), line => Assert.Matches(
+            @"^W4 is failing on and off: \d+ more failure\(s\) and \d+ recovery\(ies\) in the last hour, the last list: the receiver did not answer the list request(; still failing)?$",
+            line));
+    }
+
+    // Four transmitter losses inside an hour, then their device's saved effect given up on: in the
+    // hour after the fourth the lines of the looks sent again are not written, but the line that says
+    // the look was given up on is, since it is the only trace of a device left as it is.
+    [Fact]
+    public void ALookGivenUpOn_InTheHourAfterAFourthTransmitterLoss_IsStillLogged() {
+        _configuration.Effects[MacText(1)] = Effect(B(1, 2, 3, 4));
+        _rig.Records.Add(Group(1, receiver: 1));
+        Controller.SetTarget(0, 50);
+        Tick();
+        for (int generation = 1; generation <= 4; generation++) {
+            _clock.Advance(TimeSpan.FromMinutes(1));
+            Lose(_rig.Transmitter);
+            Tick();
+            Reopen(_rig.Transmitter);
+            Tick();
+        }
+
+        int lines = _log.Messages.Count;
+        for (int stream = 0; stream < 12; stream++) {
+            Tick();
+        }
+
+        List<string> written = _log.Messages.Skip(lines).ToList();
+        Assert.Single(written, m => m.Contains("did not take its saved lighting effect in 10 stream(s)", StringComparison.Ordinal));
+    }
+
+    // A clock stepped back ends the quiet hour after a fourth transmitter loss, as it makes the next
+    // loss logged again: a device that then takes its saved effect is logged as taking it.
+    [Fact]
+    public void AClockSteppedBack_EndsTheQuietHourOfTheLooks() {
+        _configuration.Effects[MacText(1)] = Effect(B(1, 2, 3, 4));
+        _rig.Records.Add(Group(1, receiver: 1));
+        Tick();
+        for (int generation = 1; generation <= 4; generation++) {
+            _clock.Advance(TimeSpan.FromMinutes(1));
+            Lose(_rig.Transmitter);
+            Tick();
+            Reopen(_rig.Transmitter);
+            Tick();
+        }
+
+        _clock.Advance(TimeSpan.FromHours(-2));
+        _rig.Records[0].EffectIndex = B(1, 2, 3, 4);
+        Tick();
+        Tick();
+
+        Assert.Contains("W4:a00000000001 took its saved lighting effect", _log.Messages);
+    }
+
+    // A transmitter lost and back again a fourth time inside an hour is handled as before, but neither
+    // the loss nor the reconnect is logged, and the looks it sends again are not either; once fewer
+    // than three are in the hour before, both are logged again.
+    [Fact]
+    public void ATransmitterLostAFourthTimeInsideAnHour_IsHandledButNotLogged() {
+        _rig.Records.Add(Group(1));
+        Tick();
+        Tick();
+
+        for (int generation = 1; generation <= 3; generation++) {
+            _clock.Advance(TimeSpan.FromMinutes(1));
+            Lose(_rig.Transmitter);
+            Tick();
+            Reopen(_rig.Transmitter);
+            Tick();
+            Assert.Contains(TransmitterLostLine(generation), _log.Messages);
+            Assert.Contains("W4 reconnected (transmitter generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ", receiver generation 0)", _log.Messages);
+        }
+
+        int lines = _log.Messages.Count;
+        _clock.Advance(TimeSpan.FromMinutes(30));
+        Lose(_rig.Transmitter);
+        Tick();
+        Reopen(_rig.Transmitter);
+        Tick();
+        Assert.Equal(lines, _log.Messages.Count);
+
+        _clock.Advance(TimeSpan.FromHours(1));
+        Lose(_rig.Transmitter);
+        Tick();
+        Reopen(_rig.Transmitter);
+        Tick();
+        Assert.Contains(TransmitterLostLine(5), _log.Messages);
+        Assert.Contains("W4 reconnected (transmitter generation 5, receiver generation 0)", _log.Messages);
     }
 }

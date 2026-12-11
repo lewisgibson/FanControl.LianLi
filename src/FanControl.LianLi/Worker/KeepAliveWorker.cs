@@ -18,7 +18,7 @@ namespace FanControl.LianLi.Worker;
 /// </summary>
 internal sealed class KeepAliveWorker : IDisposable {
     // The controllers' own timing: RPM once a second, the keepalive re-assert every 15 s.
-    private const int DefaultTickIntervalMs = 1000;
+    internal const int DefaultTickIntervalMs = 1000;
 
     // How long Dispose waits for every loop to finish, together. FanControl waits for Close.
     private const int JoinTimeoutMs = 2000;
@@ -31,7 +31,15 @@ internal sealed class KeepAliveWorker : IDisposable {
     }
 
     /// <summary>A worker ticking every <paramref name="tickIntervalMs"/>; a test lengthens it to see a wake alone.</summary>
-    internal KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log, int tickIntervalMs) {
+    internal KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log, int tickIntervalMs)
+        : this(controllers, log, tickIntervalMs, new SystemClock()) {
+    }
+
+    /// <summary>
+    /// A worker ticking every <paramref name="tickIntervalMs"/>, whose loops time their failure lines
+    /// by <paramref name="clock"/> (see <see cref="ControllerLoop"/>); a test passes a fake one.
+    /// </summary>
+    internal KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log, int tickIntervalMs, IClock clock) {
         if (controllers is null) {
             throw new ArgumentNullException(nameof(controllers));
         }
@@ -44,9 +52,13 @@ internal sealed class KeepAliveWorker : IDisposable {
             throw new ArgumentOutOfRangeException(nameof(tickIntervalMs));
         }
 
+        if (clock is null) {
+            throw new ArgumentNullException(nameof(clock));
+        }
+
         _loops = new ControllerLoop[controllers.Count];
         for (int i = 0; i < controllers.Count; i++) {
-            _loops[i] = new ControllerLoop(i, controllers[i], log, tickIntervalMs);
+            _loops[i] = new ControllerLoop(i, controllers[i], log, tickIntervalMs, clock);
         }
     }
 

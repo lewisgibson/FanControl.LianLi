@@ -100,15 +100,13 @@ internal sealed class HidTransport : IDeviceTransport {
     // Once one transfer proves the handle stale (a control transfer times out, a device-gone Win32
     // error, a stream I/O failure) every later transfer on it fails too. Latch that so the fault
     // fails fast instead of spawning a fresh watchdog every tick, and route every later transfer
-    // through EnsureOpen, which reopens the device on the backoff schedule. FanControl does refresh
-    // its plugins a few seconds after a resume (Close, then Initialize) but not after every
-    // re-enumeration, and the fans are uncontrolled until it does: this reopen is the plugin's own
-    // recovery and works whether or not the host follows up.
-    private volatile bool _faulted;
-
-    // The reopen schedule: an immediate first attempt, then a gap doubling from five seconds to half
-    // a minute, so a hub plugged back in is driven again within about thirty seconds.
-    private readonly DoublingBackoff _reopenBackoff;
+    // through EnsureOpen, which reopens the device on the schedule: an immediate first attempt, then
+    // a gap doubling from five seconds to half a minute, so a hub plugged back in is driven again
+    // within about thirty seconds. FanControl does refresh its plugins a few seconds after a resume
+    // (Close, then Initialize) but not after every re-enumeration, and the fans are uncontrolled
+    // until it does: this reopen is the plugin's own recovery and works whether or not the host
+    // follows up. The schedule also holds the generation (see ReopenSchedule.Generation).
+    private readonly ReopenSchedule _schedule;
 
     // Each operation's name on this device, built once (see Describe).
     private readonly Dictionary<string, string> _described = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -116,17 +114,10 @@ internal sealed class HidTransport : IDeviceTransport {
     // The last input report read's name and the id it is for, under _described (see InputReportOperation).
     private string? _inputReportOperation;
     private byte _inputReportId;
-    private int _faultedTransfers;
 
     // Whether the last write's flush failed, so a run of them is logged once, not per write.
     // Worker-thread only, like the handles.
     private bool _flushFailing;
-
-    // Moved on by every fault - when the handle is lost, not when it is reopened - so the controller
-    // above sees it before its next transfer reopens the device inside its own call, and replays
-    // its setup on the first tick after the reopen (IsFaulted says when that is), since the device
-    // may have reset. Worker-thread only, like the handles it tracks.
-    private int _generation;
 
     // int (not bool) so the idempotency guard is a lock-free Interlocked.Exchange, as in the worker.
     private int _disposed;
@@ -150,7 +141,7 @@ internal sealed class HidTransport : IDeviceTransport {
         _delay = delay;
         _setFeature = hid.SetFeature;
         _getInputReport = hid.GetInputReport;
-        _reopenBackoff = new DoublingBackoff(DoublingBackoff.DeviceFirstGapMilliseconds, DoublingBackoff.DeviceMaximumGapMilliseconds, calls.Clock);
+        _schedule = new ReopenSchedule(device.DevicePath, calls.Clock, log);
 
         int featureReportLength = device.Capabilities.FeatureReportLength;
         _featureReportLength = featureReportLength > 0 ? featureReportLength : DefaultFeatureReportLength;
@@ -203,9 +194,9 @@ internal sealed class HidTransport : IDeviceTransport {
     // make fails loudly instead of being skipped.
     public bool CanWrite => true;
 
-    public int Generation => _generation;
+    public int Generation => _schedule.Generation;
 
-    public bool IsFaulted => _faulted;
+    public bool IsFaulted => _schedule.IsFaulted;
 
     public void Write(byte[] report) {
         if (report is null) {
@@ -481,21 +472,17 @@ internal sealed class HidTransport : IDeviceTransport {
 
     // The handle no longer reaches the device: latch the fault and move the generation on, so the
     // controller sets the device up again once it is reopened.
-    private void Fault() {
-        _faulted = true;
-        _generation++;
-    }
+    private void Fault() => _schedule.Fault();
 
     // Gate every transfer: a healthy handle passes straight through; a faulted one is either reopened
     // now (when the backoff says so) or refused fast. The refusal is an IOException so the worker's
     // per-controller catch logs and isolates it like any other transfer failure.
     private void EnsureOpen(string operation) {
-        if (!_faulted) {
+        if (!_schedule.IsFaulted) {
             return;
         }
 
-        _faultedTransfers++;
-        if (!_reopenBackoff.ShouldAttempt()) {
+        if (!_schedule.ShouldReopen()) {
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "{0} skipped: HID handle faulted, reopen pending.", operation));
         }
@@ -548,14 +535,7 @@ internal sealed class HidTransport : IDeviceTransport {
         }
 
         _handles = handles;
-        _faulted = false;
-        _reopenBackoff.Reset();
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "  reopened {0} after {1} faulted transfer(s)",
-            _device.DevicePath,
-            _faultedTransfers));
-        _faultedTransfers = 0;
+        _schedule.Reopened();
     }
 
     // Open a fresh stream and control handle on the device, leaving nothing open if any step fails or

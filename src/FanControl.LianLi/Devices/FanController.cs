@@ -56,6 +56,13 @@ internal sealed class FanController : IFanDevice {
     private int _setUpGeneration;
     private readonly ReconnectReplay _reconnectReplay;
 
+    // Whether a reconnect is among the first three in an hour, and so logged with the speeds it re-sends.
+    private readonly RepeatWindow _reconnects;
+
+    // Each channel's runs of implausible readings, which a device that keeps coming back can start
+    // on every reconnect: the first three in an hour in full, then summed up (RunLog).
+    private readonly RunLog _runs;
+
     public FanController(
         int index,
         IDeviceTransport transport,
@@ -81,6 +88,8 @@ internal sealed class FanController : IFanDevice {
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _setUpGeneration = _transport.Generation;
         _reconnectReplay = new ReconnectReplay(_clock);
+        _reconnects = new RepeatWindow(_clock);
+        _runs = new RunLog("C" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
     }
 
     /// <summary>The Uni controllers expose four fan channels.</summary>
@@ -242,6 +251,7 @@ internal sealed class FanController : IFanDevice {
 
     /// <summary>Read every channel's RPM into the cache, ignoring implausible (garbage) readings.</summary>
     public void PollRpm() {
+        _runs.SumUpIfDue();
         lock (_lock) {
             _polls++;
         }
@@ -250,7 +260,7 @@ internal sealed class FanController : IFanDevice {
 
         // Decode and validate under the lock; collect any state-transition messages and write them
         // to the file log AFTER releasing the lock, so log I/O never runs while the lock is held.
-        List<string>? transitions = null;
+        List<(string Key, string? Failure, string Line)>? transitions = null;
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
                 float rpm = _protocol.DecodeRpm(buffer, ch);
@@ -258,29 +268,32 @@ internal sealed class FanController : IFanDevice {
                     _rpm[ch] = new PolledReading(rpm, _polls);
                     if (_rpmImplausible[ch]) {
                         _rpmImplausible[ch] = false;
-                        (transitions ??= new List<string>()).Add(string.Format(
-                            CultureInfo.InvariantCulture, "C{0}:{1} rpm recovered ({2})", _index, ch, rpm));
+                        (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(ch), null, string.Format(
+                            CultureInfo.InvariantCulture, "C{0}:{1} rpm recovered ({2})", _index, ch, rpm)));
                     }
                 } else if (!_rpmImplausible[ch]) {
                     // Idle/garbage read (e.g. ~50000 after hibernate): keep the last good value and
                     // log the onset once, so a persistent garbage read is visible without spamming.
                     _rpmImplausible[ch] = true;
-                    (transitions ??= new List<string>()).Add(string.Format(
-                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch].Last)));
+                    (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(ch), ChannelReadDecision.DescribeImplausible(rpm), string.Format(
+                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch].Last))));
                 }
             }
         }
 
         if (transitions != null) {
-            foreach (string line in transitions) {
-                _log.Write(line);
+            foreach ((string key, string? failure, string line) in transitions) {
+                _runs.Record(key, failure, line);
             }
         }
     }
 
     public void Dispose() {
+        _runs.Flush();
         _transport.Dispose();
     }
+
+    private static string RpmKey(int channel) => "rpm " + channel.ToString(CultureInfo.InvariantCulture);
 
     // A reopened transport means the device was re-enumerated and may have come back reset. Nothing
     // is replayed while the handle is still faulted: the device is off the bus, and a transfer of
@@ -304,18 +317,21 @@ internal sealed class FanController : IFanDevice {
         _reconnectReplay.Owe();
         _reconnectReplay.Apply();
         AssertManualMode();
+        bool logged = _reconnects.IsLogged();
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _lastWritten[ch] = -2;
+                _lastWritten[ch] = logged ? -2 : ChannelWriteDecision.ResendQuietly;
             }
         }
 
         _setUpGeneration = generation;
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "C{0} reconnected: setup replayed (transport generation {1})",
-            _index,
-            generation));
+        if (logged) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "C{0} reconnected: setup replayed (transport generation {1})",
+                _index,
+                generation));
+        }
     }
 
     // Prime the device, then pull the RPM input report. The Uni controllers are request-response:

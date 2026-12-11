@@ -152,6 +152,7 @@ public class KeepAliveWorkerTests {
     public void Constructor_RejectsMissingDependencies() {
         Assert.Throws<ArgumentNullException>(() => new KeepAliveWorker(null!, new FakeLogger()));
         Assert.Throws<ArgumentNullException>(() => new KeepAliveWorker(Array.Empty<IFanDevice>(), null!));
+        Assert.Throws<ArgumentNullException>(() => new KeepAliveWorker(Array.Empty<IFanDevice>(), new FakeLogger(), 1000, null!));
     }
 
     [Fact]

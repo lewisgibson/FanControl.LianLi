@@ -581,4 +581,71 @@ public class ReconnectingFanDeviceTests {
         Assert.Contains(built.Targets, t => t.Key == 1 && t.Value == 45);
         Assert.Contains("C0: 2 of 2 remembered channel(s) are there now", logger.Messages);
     }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A controller the scan could not build, retried on the backoff for an hour, then rebuilt: the
+    // first failure and the rebuild are logged, not each attempt.
+    [Fact]
+    public void LogVolume_AnHourOfFailedRebuilds_ThenTheRebuild_WriteTheFirstFailureAndTheRebuildOnly() {
+        var logger = new FakeLogger();
+        var callClock = new FakeDeviceCallClock();
+        var clock = new FakeClock();
+        bool back = false;
+        var built = new FakeFanDevice("ctl/0", "ctl/1");
+        int attempts = 0;
+        var device = NewDevice(
+            () => {
+                attempts++;
+                return back ? built : throw new IOException("still gone");
+            },
+            logger,
+            clock: callClock);
+        using var loop = new FanControl.LianLi.Worker.ControllerLoop(0, device, logger, 1000, clock);
+
+        LongRun.Run(loop, clock, LongRun.Hour, tick => device.SetTarget(0, LongRun.MovingDuty(tick) ?? 50), callClock);
+        back = true;
+        LongRun.Run(loop, clock, LongRun.Hour, callClock: callClock);
+
+        Assert.Equal(123, attempts);
+        LongRun.AssertLines(new[] {
+            "C0 reconnect attempt 1 failed: still gone",
+            "C0 rebuilt after 123 attempt(s): 2 of 2 remembered channel(s) matched",
+        }, logger.Messages);
+    }
+
+    // A stand-in whose rebuilt controller then goes down one tick in ten, all day: the stand-in adds
+    // nothing, and the controller's first three runs are logged in full, then one line an hour.
+    [Fact]
+    public void LogVolume_AStandInWhoseControllerFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var logger = new FakeLogger();
+        var clock = new FakeClock();
+        var transport = new FakeDeviceTransport();
+        var built = new FanController(0, transport, new FanControl.LianLi.Protocol.SlProtocol(), new bool[4], clock, logger);
+        var device = NewDevice(() => built, logger, channels: new[] { built.Describe(0), built.Describe(1), built.Describe(2), built.Describe(3) });
+        using var loop = new FanControl.LianLi.Worker.ControllerLoop(0, device, logger, 1000, clock);
+        device.SetTarget(0, 50);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, clock, LongRun.Flaps(transport));
+
+        // The first run also fails the apply: the speed set before the run is still to be sent.
+        var firstRuns = new List<string> {
+            "apply err C0: simulated device feature-report failure",
+            "poll err C0: simulated device feature-report failure",
+            "C0 reconnected: setup replayed (transport generation 1)",
+            "Set C0:0 = 50%",
+            "apply C0 recovered after 1 failed tick(s)",
+            "poll C0 recovered after 1 failed tick(s)",
+        };
+        for (int generation = 2; generation <= 3; generation++) {
+            firstRuns.Add("poll err C0: simulated device feature-report failure");
+            firstRuns.Add("C0 reconnected: setup replayed (transport generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")");
+            firstRuns.Add("Set C0:0 = 50%");
+            firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+
+        LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device feature-report failure"), LongRun.Since(logger, startup));
+    }
 }

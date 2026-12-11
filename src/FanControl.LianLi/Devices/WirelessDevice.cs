@@ -290,6 +290,9 @@ internal sealed class WirelessDevice {
     /// <summary>The target last sent, to tell a resend from a new speed in the log.</summary>
     public byte[]? LastSentTarget { get; set; }
 
+    /// <summary>How many times the current target has gone out again since it was first sent.</summary>
+    public int Resends { get; set; }
+
     /// <summary>Whether the current run of resends has been logged.</summary>
     public bool ResendLogged { get; set; }
 

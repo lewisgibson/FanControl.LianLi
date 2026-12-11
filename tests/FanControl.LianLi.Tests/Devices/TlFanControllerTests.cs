@@ -4,6 +4,7 @@ using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Worker;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -599,5 +600,165 @@ public class TlFanControllerTests {
         transport.ReadReplies.Enqueue(HandshakeReply((0, 0, 1000), (0, 1, 1150)));
         controller.PollRpm();
         Assert.Equal(1150f, controller.GetRpm(1));
+    }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A hub that answers every handshake with its one fan, and acknowledges everything else.
+    private static (TlFanController controller, FakeDeviceTransport transport, FakeClock clock, FakeLogger log) NewAnsweringController() {
+        var transport = new FakeDeviceTransport();
+        transport.ReplyFor = written => written[1] == 0xA1 ? HandshakeReply((0, 0, 1000)) : CommandPacket.Build(written[1], 0x00);
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        return (new TlFanController(0, transport, clock, log), transport, clock, log);
+    }
+
+    [Fact]
+    public void LogVolume_ADayOfSteadyRunning_WithTheDutyMovingAndTheRefreshResending_WritesNothing() {
+        var (controller, transport, clock, log) = NewAnsweringController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        LongRun.Run(loop, clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(0, duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(log, startup));
+        Assert.True(transport.Writes.Count(w => w[1] == TlSpeedCommand) >= LongRun.Day / 15);
+    }
+
+    [Fact]
+    public void LogVolume_AnHourLongOutage_AndItsRecovery_WriteTheFailuresOnce_ThenTheReconnect() {
+        var (controller, transport, clock, log) = NewAnsweringController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        transport.FailWrites = true;
+        transport.FailReads = true;
+        transport.IsFaulted = true;
+        transport.Generation = 1;
+        LongRun.Run(loop, clock, LongRun.Hour, tick => controller.SetTarget(0, LongRun.MovingDuty(tick) ?? 50));
+        transport.FailWrites = false;
+        transport.FailReads = false;
+        transport.IsFaulted = false;
+        LongRun.Run(loop, clock, LongRun.Hour);
+
+        LongRun.AssertLines(new[] {
+            "apply err C0: simulated device write failure",
+            "poll err C0: simulated device write failure",
+            "T0 reconnected: setup replayed (transport generation 1)",
+            "Set T0:0/0 = 50%",
+            "apply C0 recovered after 3587 failed tick(s)",
+            "poll C0 recovered after 3600 failed tick(s)",
+        }, LongRun.Since(log, startup));
+    }
+
+    // A hub that goes down one tick in ten, all day: its first three runs are logged in full, the
+    // reconnect and its speed included, then one line an hour.
+    [Fact]
+    public void LogVolume_AHubThatFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, log) = NewAnsweringController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, clock, LongRun.Flaps(transport));
+
+        var firstRuns = new List<string>();
+        for (int generation = 1; generation <= 3; generation++) {
+            string g = generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            firstRuns.Add("poll err C0: simulated device write failure");
+            firstRuns.Add("T0 reconnected: setup replayed (transport generation " + g + ")");
+            firstRuns.Add("Set T0:0/0 = 50%");
+            firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+        LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device write failure"), LongRun.Since(log, startup));
+    }
+
+    // A hub that misses its handshake one poll in ten, all day: its first three runs of missed
+    // handshakes are logged when they start and end, then one line an hour sums them up.
+    [Fact]
+    public void LogVolume_AHubThatMissesItsHandshakeOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, log) = NewAnsweringController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        loop.Tick();
+        int startup = log.Messages.Count;
+        Func<byte[], byte[]>? answers = transport.ReplyFor;
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.ReplyFor = down ? _ => CommandPacket.Build(TlSpeedCommand, 0x00, 0x32) : answers);
+
+        string Summary(int runs) => string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "T0 is failing on and off: {0} more failure(s) and {0} recovery(ies) in the last hour, the last handshake: the hub did not answer",
+            runs);
+        var expected = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            expected.Add("T0: the hub did not answer the handshake (2 ask(s), 64 report(s) read, the last echoing command 0xAA); fans and RPM left as they were (logged once until it does)");
+            expected.Add("T0: the hub answers the handshake again");
+        }
+
+        // The same hours as a controller's own failures (LongRun.FlappingDayLines), from the fourth run.
+        expected.AddRange(Enumerable.Repeat(Summary(360), 23));
+        expected.Add(Summary(357));
+        LongRun.AssertLines(expected, LongRun.Since(log, startup));
+    }
+
+    // A hub whose fan reads 50000 rpm one handshake in ten, all day: the reading is ignored every time,
+    // while the log has the first three runs of it, then one line an hour.
+    [Fact]
+    public void LogVolume_AHubWhoseFanReadsGarbageOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, log) = NewAnsweringController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        loop.Tick();
+        int startup = log.Messages.Count;
+        Func<byte[], byte[]>? answers = transport.ReplyFor;
+        Func<byte[], byte[]> garbage = written => written[1] == 0xA1 ? HandshakeReply((0, 0, 50000)) : answers!(written);
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.ReplyFor = down ? garbage : answers);
+
+        var firstRuns = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            firstRuns.Add("T0:0/0 implausible rpm 50000 ignored, keeping 1000");
+            firstRuns.Add("T0:0/0 rpm recovered (1000)");
+        }
+
+        LongRun.AssertLines(LongRun.RunLogDayLines(firstRuns, "T0", "rpm 0/0: implausible rpm 50000"), LongRun.Since(log, startup));
+    }
+
+    // A device that comes back a fourth time inside an hour is set up and sent its speeds again as
+    // before, but neither the reconnect nor the speeds are logged: the loop sums up a device that
+    // keeps coming back. One that comes back once fewer than three are in the hour before is logged again.
+    [Fact]
+    public void TheFourthReconnectInAnHour_IsReplayedButNotLogged_AndOneOnceFewerThanThreeAreInTheHourBefore_IsLoggedAgain() {
+        var (controller, transport, clock, log) = NewAnsweringController();
+        controller.SetTarget(0, 50);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+            Assert.Contains("T0 reconnected: setup replayed (transport generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", log.Messages);
+        }
+
+        int lines = log.Messages.Count;
+        int sent = transport.Writes.Count + transport.Features.Count;
+
+        clock.Advance(TimeSpan.FromMinutes(50));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count);
+        Assert.True(transport.Writes.Count + transport.Features.Count > sent, "the setup and the speed went out again");
+
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 5;
+        controller.ApplyPending();
+        Assert.Contains("T0 reconnected: setup replayed (transport generation 5)", log.Messages);
     }
 }

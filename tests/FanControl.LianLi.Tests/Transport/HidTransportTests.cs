@@ -783,4 +783,78 @@ public class HidTransportTests {
             Assert.Single(_log.Messages));
         Assert.Equal(1, Control().Releases);
     }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A device that faults on every Nth transfer that reaches it, offered a transfer a second for an
+    // hour. The seconds lost, the longest gap and the opens are the figures v1.1.47 measured on this
+    // same run (each fault costs one second: the next transfer reopens it), and every reopen after the
+    // third has three others inside the hour before it, so the whole hour writes three lines.
+    [Theory]
+    [InlineData(5, 720, 720)]
+    [InlineData(10, 360, 360)]
+    [InlineData(20, 180, 180)]
+    [InlineData(29, 124, 125)]
+    [InlineData(31, 116, 117)]
+    [InlineData(60, 60, 60)]
+    public void LogVolume_ADeviceThatFaultsAgainSoonAfterEachReopen_KeepsItsReopenTiming_AndLogsThreeLines(int period, int lostSeconds, int opens) {
+        using HidTransport transport = Open();
+        int failed = 0;
+        int reached = 0;
+        int run = 0;
+        int longest = 0;
+        for (int second = 0; second < LongRun.Hour; second++) {
+            _clock.NowMilliseconds += 1000;
+            int before = _hid.Features.Count;
+            if (_hid.TransferResults.Count == 0 && (reached + 1) % period == 0) {
+                _hid.TransferResults.Enqueue(1167);
+            }
+
+            try {
+                transport.SetFeature(new byte[] { 0xE0 });
+                run = 0;
+            } catch (IOException) {
+                failed++;
+                run++;
+                longest = Math.Max(longest, run);
+            }
+
+            if (_hid.Features.Count != before) {
+                reached++;
+            }
+        }
+
+        Assert.Equal(lostSeconds, failed);
+        Assert.Equal(1, longest);
+        Assert.Equal(opens, _hid.HandlesOf("stream").Count);
+        Assert.Equal(Enumerable.Repeat("  reopened " + Path + " after 1 faulted transfer(s)", ReopenSchedule.LoggedPerHour), _log.Messages);
+    }
+
+    // A controller that opens but fails its first transfer every time, offered a transfer a second
+    // for a day: reopened at every transfer, as it always was, and its first three reopens logged.
+    // Once it has gone an hour without a reopen, the next is logged again with how many went unlogged.
+    [Fact]
+    public void LogVolume_ADeviceThatReopensAndFailsAgain_AllDay_LogsItsFirstThreeReopens() {
+        using HidTransport transport = Open();
+        for (int second = 0; second < LongRun.Day; second++) {
+            _clock.NowMilliseconds += 1000;
+            if (_hid.TransferResults.Count == 0) {
+                _hid.TransferResults.Enqueue(1167);
+            }
+
+            Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+        }
+
+        Assert.Equal(LongRun.Day, _hid.HandlesOf("stream").Count);
+        Assert.Equal(Enumerable.Repeat("  reopened " + Path + " after 1 faulted transfer(s)", ReopenSchedule.LoggedPerHour), _log.Messages);
+
+        _hid.TransferResults.Clear();
+        transport.SetFeature(new byte[] { 0xE0 });
+        _clock.NowMilliseconds += ReopenSchedule.RepeatWindowMilliseconds;
+        Fault(transport);
+        transport.SetFeature(new byte[] { 0xE0 });
+        Assert.Equal(
+            "  reopened " + Path + " after 1 faulted transfer(s); " + (LongRun.Day - 3).ToString(System.Globalization.CultureInfo.InvariantCulture) + " reopen(s) since the last one logged",
+            _log.Messages[3]);
+    }
 }

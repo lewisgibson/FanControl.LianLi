@@ -296,9 +296,8 @@ internal sealed class PluginRuntime {
             throw new ArgumentNullException(nameof(owner));
         }
 
-        KeepAliveWorker worker = WorkerTickIntervalMilliseconds is int interval
-            ? new KeepAliveWorker(controllers, log, interval)
-            : new KeepAliveWorker(controllers, log);
+        // The loops time their failure lines by the plugin's clock, as the controllers time theirs.
+        var worker = new KeepAliveWorker(controllers, log, WorkerTickIntervalMilliseconds ?? KeepAliveWorker.DefaultTickIntervalMs, _clock);
         KeepAliveWorker? previous;
         lock (_sync) {
             previous = _worker;
@@ -355,6 +354,21 @@ internal sealed class PluginRuntime {
         lock (_sync) {
             _worker?.Wake();
         }
+    }
+
+    /// <summary>
+    /// Run one tick of every controller of the running worker on the calling thread, as
+    /// <see cref="KeepAliveWorker.Tick"/> does; for a test that drives the plugin through a long run on
+    /// a fake clock, with <see cref="WorkerTickIntervalMilliseconds"/> long enough that the loops' own
+    /// ticks do not interleave. Each loop's tick is serialised with its own, so the two never overlap.
+    /// </summary>
+    internal void Tick() {
+        KeepAliveWorker? worker;
+        lock (_sync) {
+            worker = _worker;
+        }
+
+        worker?.Tick();
     }
 
     /// <summary>

@@ -16,6 +16,14 @@ internal static class ChannelWriteDecision {
     public static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// The last-written duty a controller records for a channel to re-send after a reconnect without
+    /// logging it as the channel's first speed: a duty no target ever equals, so the next write goes
+    /// out, and not negative, which is what marks a write as the first since the controller was set
+    /// up. Used when the reconnect itself was not logged (<see cref="RepeatWindow"/>).
+    /// </summary>
+    public const int ResendQuietly = int.MaxValue;
+
+    /// <summary>
     /// Decide whether a channel should be written now.
     /// </summary>
     /// <param name="target">Commanded duty percent; negative means unassigned.</param>

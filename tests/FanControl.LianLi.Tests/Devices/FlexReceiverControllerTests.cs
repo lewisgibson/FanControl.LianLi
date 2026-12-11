@@ -663,7 +663,7 @@ public sealed class FlexReceiverControllerTests {
 
         rig.RadioTakes();
         controller.SetTarget(0, 80);
-        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000);
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
         loop.Tick();
 
         Assert.DoesNotContain(rig.Transport.Writes, w => w[0] == 0x13);
@@ -729,5 +729,113 @@ public sealed class FlexReceiverControllerTests {
         Assert.Throws<ArgumentNullException>(() => new FlexReceiverController(0, rig.Transport, FlexReceiverFamily.TlFlex, rig.Clock, null!, rig.State));
         Assert.Throws<ArgumentNullException>(() => new FlexReceiverController(0, rig.Transport, FlexReceiverFamily.TlFlex, rig.Clock, rig.Logger, null!));
         Assert.Throws<ArgumentNullException>(() => rig.Build().ReplayOnReconnect(null!));
+    }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    [Fact]
+    public void LogVolume_ADayOfSteadyRunning_WithTheDutyMovingAndTheRefreshResending_WritesNothing() {
+        Rig rig = NewRig(Status(2, 1200, 1150));
+        FlexReceiverController controller = rig.Build();
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        LongRun.Run(loop, rig.Clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(0, duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(rig.Logger, startup));
+        Assert.True(rig.Transport.Writes.Count(w => w[0] != 0x12) >= LongRun.Day / 15);
+    }
+
+    [Fact]
+    public void LogVolume_AnHourLongOutage_AndItsRecovery_WriteTheFailuresOnce_ThenTheReconnect() {
+        Rig rig = NewRig(Status(2, 1200, 1150));
+        FlexReceiverController controller = rig.Build();
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        rig.Transport.FailWrites = true;
+        rig.Transport.FailReads = true;
+        rig.Transport.IsFaulted = true;
+        rig.Transport.Generation = 1;
+        LongRun.Run(loop, rig.Clock, LongRun.Hour, tick => controller.SetTarget(0, LongRun.MovingDuty(tick) ?? 50));
+        rig.Transport.FailWrites = false;
+        rig.Transport.FailReads = false;
+        rig.Transport.IsFaulted = false;
+        LongRun.Run(loop, rig.Clock, LongRun.Hour);
+
+        LongRun.AssertLines(new[] {
+            "apply err C0: simulated device write failure",
+            "poll err C0: simulated device write failure",
+            "F0:a1b2c3d4e5f6 reconnected and answers as the same receiver (transport generation 1)",
+            "F0:a1b2c3d4e5f6 duty re-sent after the reconnect",
+            "apply C0 recovered after 3600 failed tick(s)",
+            "poll C0 recovered after 3600 failed tick(s)",
+        }, LongRun.Since(rig.Logger, startup));
+    }
+
+    // A receiver that goes down one tick in ten, all day: its first three runs are logged in full,
+    // the reconnect and the re-sent duty included, then one line an hour.
+    [Fact]
+    public void LogVolume_AReceiverThatFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        Rig rig = NewRig(Status(2, 1200, 1150));
+        FlexReceiverController controller = rig.Build();
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, rig.Clock, LongRun.Flaps(rig.Transport));
+
+        var firstRuns = new List<string>();
+        for (int generation = 1; generation <= 3; generation++) {
+            string g = generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            firstRuns.Add("apply err C0: simulated device write failure");
+            firstRuns.Add("poll err C0: simulated device write failure");
+            firstRuns.Add("F0:a1b2c3d4e5f6 reconnected and answers as the same receiver (transport generation " + g + ")");
+            firstRuns.Add("F0:a1b2c3d4e5f6 duty re-sent after the reconnect");
+            firstRuns.Add("apply C0 recovered after 1 failed tick(s)");
+            firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+        LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device write failure"), LongRun.Since(rig.Logger, startup));
+    }
+
+    // A receiver that comes back again within an hour of its last reconnect is identified and sent
+    // its duty again as before, but neither the reconnect nor the re-send is logged; an hour later
+    // they are again.
+    [Fact]
+    public void TheFourthReconnectInAnHour_IsReplayedButNotLogged_AndOneOnceFewerThanThreeAreInTheHourBefore_IsLoggedAgain() {
+        Rig rig = NewRig(Status(2, 1, 1));
+        FlexReceiverController controller = rig.Build();
+        controller.SetTarget(0, 40);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            rig.Clock.Advance(TimeSpan.FromMinutes(1));
+            rig.Transport.Generation = generation;
+            controller.ApplyPending();
+            Assert.Contains("F0:a1b2c3d4e5f6 reconnected and answers as the same receiver (transport generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", rig.Logger.Messages);
+        }
+
+        Assert.Contains("F0:a1b2c3d4e5f6 duty re-sent after the reconnect", rig.Logger.Messages);
+        int lines = rig.Logger.Messages.Count;
+        rig.Transport.Clear();
+
+        rig.Clock.Advance(TimeSpan.FromMinutes(50));
+        rig.Transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, rig.Logger.Messages.Count);
+        Assert.Contains(rig.Transport.Writes, w => w[0] == 0x13); // the duty went out again
+
+        rig.Clock.Advance(TimeSpan.FromHours(1));
+        rig.Transport.Generation = 5;
+        controller.ApplyPending();
+        Assert.Contains("F0:a1b2c3d4e5f6 reconnected and answers as the same receiver (transport generation 5)", rig.Logger.Messages);
     }
 }

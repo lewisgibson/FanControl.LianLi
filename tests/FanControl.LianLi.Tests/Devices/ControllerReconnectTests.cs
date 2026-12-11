@@ -132,7 +132,7 @@ public sealed class ControllerReconnectTests {
         Assert.True(Replay(transport, look));
         controller.AssertManualMode();
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         // The device drops off the bus: the next control transfer fails with
@@ -226,7 +226,7 @@ public sealed class ControllerReconnectTests {
         var controller = new Galahad2Controller(0, transport, device.ProductId, _clock, _log);
         controller.ReplayOnReconnect(() => Replay(transport, look));
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         hid.BeginFailure = new IOException("device gone");
@@ -261,7 +261,7 @@ public sealed class ControllerReconnectTests {
         var controller = new TlFanController(0, transport, _clock, _log);
         controller.ReplayOnReconnect(() => Replay(transport, look));
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         hid.BeginFailure = new IOException("device gone");
@@ -300,7 +300,7 @@ public sealed class ControllerReconnectTests {
         controller.ReplayOnReconnect(() => Replay(transport, work));
         controller.AssertSoftwareControl();
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         api.WriteResults.Enqueue((false, 0, 31));
@@ -606,7 +606,7 @@ public sealed class ControllerReconnectTests {
         controller.SettleOwnership();
         controller.ReplayOnReconnect(() => Replay(transport, work));
         controller.SetTarget(0, 40);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         api.WriteResults.Enqueue((false, 0, 31));

@@ -41,3 +41,5 @@ When reviewing C# changes, verify each item. Flag violations as review comments.
 18. **No planning artifacts in comments.** Flag "Phase", "Stream", "Stage" + number, ticket IDs, milestone references. Code comments describe WHAT and WHY, never project-management context.
 
 19. **Full words in naming.** Flag abbreviations: "config" should be "configuration", "ctrl" should be "controller", "btn" should be "button". Use complete words in identifiers.
+
+20. **Log volume.** Flag any log line on a path that runs every tick, every keepalive or refresh re-send, or every retry, unless it is gated to log only a change, a first failure or a recovery (`operational-awareness.md`, "Log Volume"). A steady state must write nothing, and a line written on every reconnect is logged only for the first three runs in an hour, the fourth and later going into an hourly summary. A new controller kind needs tests asserting the lines over a long steady state, a long outage and a day of failing again soon after each reconnect.

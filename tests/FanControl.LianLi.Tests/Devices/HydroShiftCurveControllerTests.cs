@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Worker;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -509,5 +510,171 @@ public class HydroShiftCurveControllerTests {
 
         Poll(controller, transport, 32, followsMotherboard: false, raw: 1850);
         Assert.Equal(32f, controller.GetTemperature(0));
+    }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A pump that answers every status and speed request, under software control, and takes every
+    // command.
+    private static void AnswerEverything(FakeDeviceTransport transport)
+        => transport.ReplyFor = written => written[0] == 0x60 ? StatusReply(31, followsMotherboard: false)
+            : written[0] == 0x62 ? SpeedReply(600)
+            : new[] { written[0], (byte)0 };
+
+    [Fact]
+    public void LogVolume_ADayOfSteadyRunning_WithTheDutyMovingAndTheRefreshResending_WritesNothing() {
+        var (controller, transport, clock, logger) = NewController();
+        AnswerEverything(transport);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        controller.SetTarget(PumpChannel, 50);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+
+        LongRun.Run(loop, clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(PumpChannel, duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(logger, startup));
+        Assert.True(transport.Writes.Count(w => w[0] == 0x61) >= LongRun.Day / 15);
+    }
+
+    [Fact]
+    public void LogVolume_AnHourLongOutage_AndItsRecovery_WriteTheFailuresOnce_ThenTheReconnect() {
+        var (controller, transport, clock, logger) = NewController();
+        AnswerEverything(transport);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        controller.SetTarget(PumpChannel, 50);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+
+        transport.FailWrites = true;
+        transport.FailReads = true;
+        transport.IsFaulted = true;
+        transport.Generation = 1;
+        LongRun.Run(loop, clock, LongRun.Hour, tick => controller.SetTarget(PumpChannel, LongRun.MovingDuty(tick) ?? 50));
+        transport.FailWrites = false;
+        transport.FailReads = false;
+        transport.IsFaulted = false;
+        LongRun.Run(loop, clock, LongRun.Hour);
+
+        LongRun.AssertLines(new[] {
+            "apply err C0: simulated device write failure",
+            "poll err C0: simulated device write failure",
+            "H0 reconnected: setup replayed (transport generation 1)",
+            "Set H0:pump = 50% (2000 rpm, output 979)",
+            "apply C0 recovered after 3600 failed tick(s)",
+            "poll C0 recovered after 3600 failed tick(s)",
+        }, LongRun.Since(logger, startup));
+    }
+
+    // A pump MCU that goes down one tick in ten, all day: its first three runs are logged in full,
+    // the reconnect and its speed included, then one line an hour.
+    [Fact]
+    public void LogVolume_APumpThatFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, logger) = NewController();
+        AnswerEverything(transport);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        controller.SetTarget(PumpChannel, 50);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, clock, LongRun.Flaps(transport));
+
+        var firstRuns = new List<string>();
+        for (int generation = 1; generation <= 3; generation++) {
+            string g = generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            firstRuns.Add("poll err C0: simulated device write failure");
+            firstRuns.Add("H0 reconnected: setup replayed (transport generation " + g + ")");
+            firstRuns.Add("Set H0:pump = 50% (2000 rpm, output 979)");
+            firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+        LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device write failure"), LongRun.Since(logger, startup));
+    }
+
+    // A pump that reports following the motherboard header one poll in ten, all day: software control
+    // is re-asserted at every onset, while the log has the first three onsets and recoveries, then
+    // one line an hour.
+    [Fact]
+    public void LogVolume_APumpThatFallsBackToItsHeaderOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, logger) = NewController();
+        AnswerEverything(transport);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+        Func<byte[], byte[]>? answers = transport.ReplyFor;
+        Func<byte[], byte[]> following = written => written[0] == 0x60 ? StatusReply(31, followsMotherboard: true) : answers!(written);
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.ReplyFor = down ? following : answers);
+
+        Assert.Equal(LongRun.Day / LongRun.FlapEveryTicks, transport.Writes.Count(w => w[0] == 0x64)); // re-asserted at every onset
+        string Summary(int runs) => string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "H0 is failing on and off: {0} more failure(s) and {0} recovery(ies) in the last hour, the last pump sync: the pump follows the motherboard PWM header",
+            runs);
+        var expected = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            expected.Add("H0 reports the pump following the motherboard PWM header; software control re-asserted");
+            expected.Add("H0 reports the pump back under software control");
+        }
+
+        // The same hours as a controller's own failures (LongRun.FlappingDayLines), from the fourth run.
+        expected.AddRange(Enumerable.Repeat(Summary(360), 23));
+        expected.Add(Summary(357));
+        LongRun.AssertLines(expected, LongRun.Since(logger, startup));
+    }
+
+    // A pump whose tachometer reads a garbage count one poll in ten, all day: the reading is ignored
+    // every time, while the log has the first three runs of it, then one line an hour.
+    [Fact]
+    public void LogVolume_APumpThatReadsGarbageOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, logger) = NewController();
+        AnswerEverything(transport);
+        using var loop = new ControllerLoop(0, controller, logger, 1000, clock);
+        loop.Tick();
+        int startup = logger.Messages.Count;
+        Func<byte[], byte[]>? answers = transport.ReplyFor;
+        Func<byte[], byte[]> garbage = written => written[0] == 0x62 ? SpeedReply(50000) : answers!(written);
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.ReplyFor = down ? garbage : answers);
+
+        var firstRuns = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            firstRuns.Add("H0:pump implausible rpm 49970 ignored, keeping *");
+            firstRuns.Add("H0:pump rpm recovered (*");
+        }
+
+        LongRun.AssertLines(LongRun.RunLogDayLines(firstRuns, "H0", "pump rpm: implausible rpm 49970"), LongRun.Since(logger, startup));
+    }
+
+    // A device that comes back a fourth time inside an hour is set up and sent its speeds again as
+    // before, but neither the reconnect nor the speeds are logged: the loop sums up a device that
+    // keeps coming back. One that comes back once fewer than three are in the hour before is logged again.
+    [Fact]
+    public void TheFourthReconnectInAnHour_IsReplayedButNotLogged_AndOneOnceFewerThanThreeAreInTheHourBefore_IsLoggedAgain() {
+        var (controller, transport, clock, log) = NewController();
+        controller.SetTarget(PumpChannel, 50);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+            Assert.Contains("H0 reconnected: setup replayed (transport generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", log.Messages);
+        }
+
+        int lines = log.Messages.Count;
+        int sent = transport.Writes.Count + transport.Features.Count;
+
+        clock.Advance(TimeSpan.FromMinutes(50));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count);
+        Assert.True(transport.Writes.Count + transport.Features.Count > sent, "the setup and the speed went out again");
+
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 5;
+        controller.ApplyPending();
+        Assert.Contains("H0 reconnected: setup replayed (transport generation 5)", log.Messages);
     }
 }

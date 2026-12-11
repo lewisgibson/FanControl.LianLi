@@ -98,6 +98,58 @@ public sealed class LianLiPluginLightingTests : IDisposable
         Assert.True(IndexOfSequence(transport, expected) >= 0, "saved look was not replayed after the reconnect");
     }
 
+    // A controller with a saved look that goes down once a minute, its look replayed every time it is
+    // back: the look's line is written for its first three looks in an hour, as the reconnect is, and
+    // the loop sums up the rest.
+    [Fact]
+    public void LogVolume_AControllerThatFaultsOnceAMinute_LogsItsLookForThreeLooksAnHour_ThenOneLineAnHour()
+    {
+        WriteSavedLook();
+        var logger = new FakeLogger();
+        var clock = new FakeClock();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, _lConnect.Locations, runtime, CopyGuardFixture.Alone());
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        container.ControlSensors[0].Set(50);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        runtime.Tick();
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        int startup = logger.Messages.Count;
+
+        // Down one tick a minute for an hour and a half, then two quiet hours: a failure through the
+        // plugin's own worker costs real time, so this run is shorter than a day.
+        Action<bool> flap = LongRun.Flaps(transport);
+        for (int tick = 0; tick < 3 * LongRun.Hour + (LongRun.Hour / 2); tick++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            flap(tick < 3 * LongRun.Hour / 2 && tick % 60 == 0);
+            runtime.Tick();
+        }
+
+        // The look applied at the build is the first of the hour's three, so the third reconnect's is not
+        // written; the fourth run, at 180 s, starts the hours summed up.
+        var expected = new List<string>();
+        for (int generation = 1; generation <= 3; generation++)
+        {
+            expected.Add("poll err C0: simulated device feature-report failure");
+            if (generation < 3)
+            {
+                expected.Add("  lighting applied for 9c2f7a3 (8 writes)");
+            }
+
+            expected.Add("C0 reconnected: setup replayed (transport generation " + generation.ToString(CultureInfo.InvariantCulture) + ")");
+            expected.Add("Set C0:0 = 50%");
+            expected.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+
+        expected.Add("C0 is failing on and off: 60 more failure(s), 60 recovery(ies) and 60 failed tick(s) in the last hour, the last poll: simulated device feature-report failure");
+        expected.Add("C0 is failing on and off: 27 more failure(s), 27 recovery(ies) and 27 failed tick(s) in the last hour, the last poll: simulated device feature-report failure");
+        LongRun.AssertLines(expected, LongRun.Since(logger, startup));
+    }
+
     // The same through the real HID transport, with the worker running: the controller drops off
     // the bus on a poll and refuses one reopen, so the replay is not tried while it is gone - it
     // would be refused, and the look then lost - and the saved look, the manual-mode assert and

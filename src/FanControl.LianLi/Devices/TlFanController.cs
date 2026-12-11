@@ -62,9 +62,12 @@ internal sealed class TlFanController : IFanDevice {
     // How many polls in a row have reported each address that is not a channel yet. Worker only.
     private readonly Dictionary<int, int> _unconfirmed = new Dictionary<int, int>();
 
-    // Whether the last handshake went unanswered, so the log says it once, and whether any has been
-    // answered, so the line when one is says which. Set at construction, then worker only.
-    private bool _handshakeMissing;
+    // A run of unanswered handshakes, and each fan's run of implausible readings, logged when it
+    // starts and ends (and summed up once an hour for a hub that keeps starting them), and whether
+    // any handshake has been answered, so the line when one is says which. Set at construction, then
+    // worker only.
+    private const string HandshakeKey = "handshake";
+    private readonly RunLog _runs;
     private bool _handshakeAnswered;
 
     // The transport generation this hub last took software control under. A newer one means the
@@ -75,12 +78,17 @@ internal sealed class TlFanController : IFanDevice {
     private int _setUpGeneration;
     private readonly ReconnectReplay _reconnectReplay;
 
+    // Whether a reconnect is among the first three in an hour, and so logged with the speeds it re-sends.
+    private readonly RepeatWindow _reconnects;
+
     public TlFanController(int index, IDeviceTransport transport, IClock clock, ILog log) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _reconnectReplay = new ReconnectReplay(_clock);
+        _reconnects = new RepeatWindow(_clock);
+        _runs = new RunLog("T" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
 
         // Discover the fans once. Order by (port, fan-index) so the channel order - and therefore the
         // sensor ids below - is deterministic regardless of the reply's record order.
@@ -95,7 +103,7 @@ internal sealed class TlFanController : IFanDevice {
 
         // Each fan takes the reading it was discovered with, so a hub whose later handshakes go
         // unanswered still reports what it measured rather than nothing.
-        List<string>? transitions = null;
+        List<(string Key, string? Failure, string Line)>? transitions = null;
         foreach (TlFanReading fan in detected) {
             int channel = AddChannel(fan.Port, fan.FanIndex);
             lock (_lock) {
@@ -104,8 +112,8 @@ internal sealed class TlFanController : IFanDevice {
         }
 
         if (transitions != null) {
-            foreach (string line in transitions) {
-                _log.Write(line);
+            foreach ((string key, string? failure, string line) in transitions) {
+                _runs.Record(key, failure, line);
             }
         }
 
@@ -239,6 +247,7 @@ internal sealed class TlFanController : IFanDevice {
 
     /// <summary>Write a handshake and match the reply's RPM records back to the fan channels.</summary>
     public void PollRpm() {
+        _runs.SumUpIfDue();
         lock (_lock) {
             _polls++;
         }
@@ -252,7 +261,7 @@ internal sealed class TlFanController : IFanDevice {
 
         IReadOnlyList<TlFanReading> readings = TlFanProtocol.DecodeHandshake(reply);
 
-        List<string>? transitions = null;
+        List<(string Key, string? Failure, string Line)>? transitions = null;
         var unknown = new List<TlFanReading>();
         lock (_lock) {
             foreach (TlFanReading reading in readings) {
@@ -304,13 +313,14 @@ internal sealed class TlFanController : IFanDevice {
         }
 
         if (transitions != null) {
-            foreach (string line in transitions) {
-                _log.Write(line);
+            foreach ((string key, string? failure, string line) in transitions) {
+                _runs.Record(key, failure, line);
             }
         }
     }
 
     public void Dispose() {
+        _runs.Flush();
         _transport.Dispose();
     }
 
@@ -356,9 +366,8 @@ internal sealed class TlFanController : IFanDevice {
         if (answered) {
             bool answeredBefore = _handshakeAnswered;
             _handshakeAnswered = true;
-            if (_handshakeMissing) {
-                _handshakeMissing = false;
-                _log.Write(string.Format(
+            if (_runs.IsFailing(HandshakeKey)) {
+                _runs.Recovered(HandshakeKey, string.Format(
                     CultureInfo.InvariantCulture,
                     answeredBefore ? "T{0}: the hub answers the handshake again" : "T{0}: the hub answers the handshake for the first time",
                     _index));
@@ -367,12 +376,7 @@ internal sealed class TlFanController : IFanDevice {
             return;
         }
 
-        if (_handshakeMissing) {
-            return;
-        }
-
-        _handshakeMissing = true;
-        _log.Write(string.Format(
+        _runs.Failed(HandshakeKey, "the hub did not answer", string.Format(
             CultureInfo.InvariantCulture,
             "T{0}: the hub did not answer the handshake ({1} ask(s), {2} report(s) read, the last echoing command 0x{3:X2}); fans and RPM left as they were (logged once until it does)",
             _index,
@@ -421,39 +425,45 @@ internal sealed class TlFanController : IFanDevice {
         TakeSoftwareControl();
         _reconnectReplay.Owe();
         _reconnectReplay.Apply();
+        bool logged = _reconnects.IsLogged();
         lock (_lock) {
             foreach (Channel channel in _channels) {
-                channel.LastWritten = -2;
+                channel.LastWritten = logged ? -2 : ChannelWriteDecision.ResendQuietly;
             }
         }
 
         _setUpGeneration = generation;
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "T{0} reconnected: setup replayed (transport generation {1})",
-            _index,
-            generation));
+        if (logged) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "T{0} reconnected: setup replayed (transport generation {1})",
+                _index,
+                generation));
+        }
     }
 
     private static int Address(int port, int fanIndex) => ((port & 0x0F) << 4) | (fanIndex & 0x0F);
 
     // Caller holds _lock. Mirrors FanController: cache plausible readings, keep the last good value
-    // on a garbage read, and log each onset/recovery transition once.
-    private void UpdateRpm(int index, int rpm, ref List<string>? transitions) {
+    // on a garbage read, and return each onset/recovery transition for the fan's runs (_runs).
+    private void UpdateRpm(int index, int rpm, ref List<(string Key, string? Failure, string Line)>? transitions) {
         Channel channel = _channels[index];
         if (ChannelReadDecision.IsPlausible(rpm)) {
             channel.Rpm = new PolledReading(rpm, _polls);
             if (channel.RpmImplausible) {
                 channel.RpmImplausible = false;
-                (transitions ??= new List<string>()).Add(string.Format(
-                    CultureInfo.InvariantCulture, "T{0}:{1}/{2} rpm recovered ({3})", _index, channel.Port, channel.Fan, rpm));
+                (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), null, string.Format(
+                    CultureInfo.InvariantCulture, "T{0}:{1}/{2} rpm recovered ({3})", _index, channel.Port, channel.Fan, rpm)));
             }
         } else if (!channel.RpmImplausible) {
             channel.RpmImplausible = true;
-            (transitions ??= new List<string>()).Add(string.Format(
-                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm.Last)));
+            (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), ChannelReadDecision.DescribeImplausible(rpm), string.Format(
+                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm.Last))));
         }
     }
+
+    private static string RpmKey(Channel channel)
+        => string.Format(CultureInfo.InvariantCulture, "rpm {0}/{1}", channel.Port, channel.Fan);
 
     // One fan: its address, fixed, and its state, guarded by the controller's _lock.
     private sealed class Channel {

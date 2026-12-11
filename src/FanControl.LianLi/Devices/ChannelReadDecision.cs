@@ -26,6 +26,9 @@ internal static class ChannelReadDecision {
     /// </summary>
     public static bool IsPlausible(float rpm) => rpm >= 0f && rpm <= MaxPlausibleRpm;
 
+    /// <summary>A rejected reading as the hourly summary of a channel's runs of them names it (RunLog).</summary>
+    public static string DescribeImplausible(float rpm) => "implausible rpm " + rpm.ToString(CultureInfo.InvariantCulture);
+
     /// <summary>The cached reading as a log names it: its value, or "no reading" before one was read.</summary>
     public static string Describe(float? rpm) => rpm.HasValue ? rpm.Value.ToString(CultureInfo.InvariantCulture) : "no reading";
 }

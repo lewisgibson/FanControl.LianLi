@@ -76,6 +76,9 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     private volatile bool _anotherReceiver;
     private readonly ReconnectReplay _reconnectReplay;
 
+    // Whether a reconnect is among the first three in an hour, and so logged with the re-send that follows it.
+    private readonly RepeatWindow _reconnects;
+
     /// <summary>
     /// Take ownership of the receiver and read its status once for its address and fan count.
     /// Throws when the receiver does not answer, or answers with something other than its status.
@@ -90,6 +93,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _processState = processState ?? throw new ArgumentNullException(nameof(processState));
         _reconnectReplay = new ReconnectReplay(_clock);
+        _reconnects = new RepeatWindow(_clock);
 
         WirelessDeviceRecord status = ReadStatus();
         _mac = status.Mac;
@@ -437,18 +441,21 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         if (generation != _identifiedGeneration) {
             _reconnectReplay.Owe();
             _reconnectReplay.Apply();
+            bool logged = _reconnects.IsLogged();
             lock (_lock) {
                 _lastWritten = -2;
-                _resendAfterReconnect = true;
+                _resendAfterReconnect = logged;
             }
 
             Volatile.Write(ref _identifiedGeneration, generation);
-            _log.Write(string.Format(
-                CultureInfo.InvariantCulture,
-                "F{0}:{1} reconnected and answers as the same receiver (transport generation {2})",
-                _index,
-                MacText,
-                generation));
+            if (logged) {
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "F{0}:{1} reconnected and answers as the same receiver (transport generation {2})",
+                    _index,
+                    MacText,
+                    generation));
+            }
         }
 
         return true;

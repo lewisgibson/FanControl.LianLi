@@ -267,4 +267,45 @@ public sealed class WirelessDonglePairTests {
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, null!, 0, new FakeLogger()));
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, null!));
     }
+
+    // A dongle gone for a long time is reset every five failures for as long as it is gone; only the
+    // first reset of the run is logged, failed or not, and the success that ends it says how many.
+    [Fact]
+    public void LogVolume_ARunOfResets_LogsItsFirstReset_AndTheRecovery_ForWritesAndForReads() {
+        var logger = new FakeLogger();
+        bool transmitterFails = true;
+        bool receiverFails = true;
+        bool silent = true;
+        var transmitter = new FakeWirelessDongle { FailWrite = _ => transmitterFails, Responder = _ => silent ? null : new byte[] { 7 } };
+        var receiver = new FakeWirelessDongle { FailWrite = _ => receiverFails };
+        using var pair = new WirelessDonglePair(transmitter, receiver, 1, logger);
+
+        for (int i = 0; i < 1000; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+            _ = pair.ReadTransmitter(2);
+        }
+
+        receiverFails = false; // the resets through the receiver now go out, still unlogged
+        for (int i = 0; i < 100; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+            _ = pair.ReadTransmitter(2);
+        }
+
+        transmitterFails = false;
+        silent = false;
+        pair.WriteTransmitter(Packet);
+        _ = pair.ReadTransmitter(2);
+
+        LongRun.AssertLines(
+            new[] {
+                "W1: transmitter failed 5 writes in a row; resetting it through the receiver failed too: simulated write failure",
+                "W1: transmitter read nothing for the 5th time in a row across both dongles; resetting it through the receiver failed too: simulated write failure",
+                // The resets themselves are writes to the receiver, and fail there too, so it is reset in turn.
+                "W1: receiver failed 5 writes in a row; resetting it through the transmitter failed too: simulated write failure",
+                "W1: receiver takes writes again after 83 reset(s)",
+                "W1: transmitter takes writes again after 236 reset(s)",
+                "W1: transmitter answered again after 220 reset(s) of the transmitter and 0 of the receiver for reading nothing",
+            },
+            logger.Messages);
+    }
 }

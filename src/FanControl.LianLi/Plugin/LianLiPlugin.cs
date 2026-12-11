@@ -866,8 +866,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // (OpenRGB, the motherboard) left it. The look is volatile on the device, so it is also
         // replayed whenever the transport reconnects a re-enumerated (possibly reset) controller -
         // the same guarded apply, driven on the worker thread through the controller's replay.
-        _ = ApplyLighting(transport, info, _lightingConfigurations);
-        controller.ReplayOnReconnect(() => ApplyLighting(transport, info, _lightingConfigurations));
+        var lightingApplies = new RepeatWindow(_clock);
+        _ = ApplyLighting(transport, info, _lightingConfigurations, lightingApplies);
+        controller.ReplayOnReconnect(() => ApplyLighting(transport, info, _lightingConfigurations, lightingApplies));
 #endif
         AssertManualMode(controller, info);
         DetectPopulation(controller, info);
@@ -1134,9 +1135,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             // a poll only ever takes the reply that echoes its handshake. ApplyLighting never throws.
             IDeviceTransport ownedTransport = transport;
             transport = null;
-            _ = ApplyLighting(ownedTransport, info, _lightingConfigurations);
+            var lightingApplies = new RepeatWindow(_clock);
+            _ = ApplyLighting(ownedTransport, info, _lightingConfigurations, lightingApplies);
             // And again whenever the transport reconnects a re-enumerated (possibly reset) device.
-            controller.ReplayOnReconnect(() => ApplyLighting(ownedTransport, info, _lightingConfigurations));
+            controller.ReplayOnReconnect(() => ApplyLighting(ownedTransport, info, _lightingConfigurations, lightingApplies));
 #else
             transport = null; // ownership passed to the controller, which disposes it
 #endif
@@ -1415,9 +1417,29 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // since the plugin has no sensor reading to colour it from. The same runs on every reconnect,
     // as L-Connect's resume does. Returns true once the device's lighting is done - applied, or
     // nothing to apply - and false when the writes failed, so the controller's reconnect replay
-    // keeps the look owed and tries it again.
+    // keeps the look owed and tries it again. What was done is logged for the first three looks done
+    // in any hour (applies), so a device that keeps coming back writes its look's lines for its first
+    // three reconnects in an hour and its loop sums up the rest (operational-awareness.md, "Log Volume").
     private bool ApplyLighting(
-        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations)
+        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations, RepeatWindow applies)
+    {
+        var notes = new List<string>();
+        bool done = TryApplyLighting(transport, info, configurations, notes);
+        if (done && notes.Count > 0 && applies.IsLogged())
+        {
+            foreach (string note in notes)
+            {
+                _log.Write(note);
+            }
+        }
+
+        return done;
+    }
+
+    // ApplyLighting's work: the lines of an apply that went through, or of a look left alone, go to
+    // notes for ApplyLighting to write or not; a failed apply is logged here.
+    private bool TryApplyLighting(
+        IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations, List<string> notes)
     {
         LConnectControllerConfiguration? match = Galahad2Protocol.IsLcdCooler(info.ProductId)
             ? configurations.FirstOrDefault(configuration => configuration.ProductId == info.ProductId)
@@ -1457,7 +1479,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             case TlFanProductId:
                 if (match.MotherboardArgbSync)
                 {
-                    _log.Write(string.Format(
+                    notes.Add(string.Format(
                         CultureInfo.InvariantCulture, "  lighting left to the motherboard for {0}: L-Connect writes a TL hub nothing when its sync switch is on", match.InstanceToken));
                     return true;
                 }
@@ -1467,7 +1489,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 // (TLFanController.setLightConfig). The saved look does not carry those counts, so a
                 // replay from it alone could light the wrong fans; until it can be placed as L-Connect
                 // places it, a TL hub's lighting is left as found.
-                _log.Write(string.Format(
+                notes.Add(string.Format(
                     CultureInfo.InvariantCulture,
                     "  lighting left as found for {0}: a TL hub's saved look cannot yet be placed on the fans L-Connect places it on",
                     match.InstanceToken));
@@ -1483,7 +1505,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                     IReadOnlyList<Galahad2PumpLightingState> pumps = match.GalahadPumps ?? new[] { Galahad2PumpLightingState.LConnectDefault };
                     if (match.GalahadFan is null || match.GalahadPumps is null)
                     {
-                        _log.Write(string.Format(
+                        notes.Add(string.Format(
                             CultureInfo.InvariantCulture,
                             "  lighting handed to the motherboard for {0} with L-Connect's default {1} light, since none was saved",
                             match.InstanceToken,
@@ -1496,7 +1518,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
                 if (match.GalahadFan is null || match.GalahadPumps is null)
                 {
-                    _log.Write(string.Format(
+                    notes.Add(string.Format(
                         CultureInfo.InvariantCulture, "  lighting skipped for {0}: incomplete Galahad look saved", match.InstanceToken));
                     return true;
                 }
@@ -1510,14 +1532,14 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 {
                     // L-Connect recolours a dynamic ring every second from a CPU, GPU, pump or
                     // coolant reading; with none to hand, the ring keeps whatever it shows.
-                    _log.Write(string.Format(
+                    notes.Add(string.Format(
                         CultureInfo.InvariantCulture, "  screen ring left as found for {0}: its saved look follows a live sensor in L-Connect", match.InstanceToken));
                     screen = null;
                 }
 
                 if (match.GalahadFan is null && screen is null)
                 {
-                    _log.Write(string.Format(
+                    notes.Add(string.Format(
                         CultureInfo.InvariantCulture, "  lighting skipped for {0}: no Vision look saved", match.InstanceToken));
                     return true;
                 }
@@ -1529,7 +1551,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             case Galahad2Protocol.HydroShiftLcdTlProductId:
                 if (match.GalahadFan is null)
                 {
-                    _log.Write(string.Format(
+                    notes.Add(string.Format(
                         CultureInfo.InvariantCulture, "  lighting skipped for {0}: no HydroShift LCD fan look saved", match.InstanceToken));
                     return true;
                 }
@@ -1537,7 +1559,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 transfers = Galahad2LightingEncoder.EncodeHydroShiftLcd(match.GalahadFan);
                 break;
             default:
-                _log.Write(string.Format(
+                notes.Add(string.Format(
                     CultureInfo.InvariantCulture,
                     "  lighting skipped for {0}: family pid=0x{1:x4} not supported",
                     match.InstanceToken,
@@ -1550,7 +1572,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         try
         {
             LightingReplay.Apply(transport, transfers);
-            _log.Write(string.Format(
+            notes.Add(string.Format(
                 CultureInfo.InvariantCulture,
                 match.MotherboardArgbSync ? "  lighting left to the motherboard for {0} ({1} writes)" : "  lighting applied for {0} ({1} writes)",
                 match.InstanceToken,
@@ -1582,7 +1604,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         try
         {
             transport = _enumerator.Open(info);
-            _ = ApplyLighting(transport, info, configurations);
+            _ = ApplyLighting(transport, info, configurations, new RepeatWindow(_clock));
         }
 #pragma warning disable CA1031 // host boundary: a lighting-only device that fails to open is skipped, never fatal
         catch (Exception ex)
