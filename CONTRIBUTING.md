@@ -38,6 +38,16 @@ See [docs/architecture.md](docs/architecture.md) for the layering, and [docs/pro
 - **Protocol encoders are pure.** Device state in, exact byte buffer out - no I/O and no clock. Any change to an encoder must be covered by a test that asserts the exact bytes.
 - **Analyzer-clean.** The build treats warnings as errors and requires XML docs on public members. Keep it green; justify any suppression inline.
 
+## Checking a change against L-Connect
+
+The device protocols come from Lian Li's own L-Connect 3, so a change to what the plugin sends should be checked against the newest release. You don't need to install it on Windows to do that, and it is better not to: its installer resets USB drivers and wipes `C:\ProgramData\Lian-Li\L-Connect 3`. Instead:
+
+1. Download the newest installer from [lian-li.com/l-connect3](https://lian-li.com/l-connect3/). It is a modified NSIS build that 7-Zip cannot open.
+2. Run it silently under Wine with no USB devices attached, for example inside WSL: `xvfb-run -a wine installer.exe /S` in a fresh 32-bit-capable prefix (`wine64` and `wine32`). Its driver steps fail harmlessly and the program files land in `drive_c/Program Files/Lian-Li/L-Connect 3`.
+3. Decompile the .NET assemblies with [`ilspycmd`](https://www.nuget.org/packages/ilspycmd) (`ilspycmd -p -o <out> <assembly>`), keeping every DLL from the install folder beside the one you decompile so references resolve. The protocol code is mostly in `L-Connect.Core.dll`, `lianli.slv3.dll`, `slv3.models.dll`, `lianli.lcd207.dll` and `L-Connect-Service.exe`.
+
+Take only protocol facts from it (ids, offsets, timings, duty rules), never code, and cite the class and method in `docs/` as the existing sections do.
+
 ## Pull requests
 
 1. Fork and create a branch.
