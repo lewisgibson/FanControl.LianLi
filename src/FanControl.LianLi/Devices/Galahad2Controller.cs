@@ -48,23 +48,22 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
 
     private readonly object _lock = new object();
     private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
-    private readonly int[] _target = { -1, -1 };          // commanded duty %, -1 = unassigned
-    private readonly int[] _lastWritten = { -2, -2 };     // last duty written
+    private readonly int[] _target = { ChannelWriteDecision.Unassigned, ChannelWriteDecision.Unassigned };      // commanded duty %
+    private readonly int[] _lastWritten = { ChannelWriteDecision.NotWritten, ChannelWriteDecision.NotWritten }; // last duty written
     private readonly DateTime[] _lastWriteUtc = { DateTime.MinValue, DateTime.MinValue };
-    private readonly PolledReading[] _rpm = new PolledReading[2]; // last measured RPM and the poll that took it, nothing until one is read
-    private readonly bool[] _rpmImplausible = { false, false }; // last read rejected as garbage
+    private readonly RpmReading[] _rpm = new RpmReading[Channels]; // last measured RPM, nothing until one is read
     private PolledReading _coolant;                        // last coolant temperature and the poll that took it, nothing when not measured
 
-    // The transport generation this cooler was last set up under. A newer one means the transport
-    // lost its handle to the device after that; the cooler needs no setup writes of its own, but a
-    // re-enumerated one may have been power-cycled and lost its saved look, so once the transport
-    // has reopened it, that is replayed and both duties re-sent before the next write.
-    // Worker-thread only; the replay is registered before the worker starts.
-    private int _setUpGeneration;
-    private readonly ReconnectReplay _reconnectReplay;
+    // The cooler needs no setup writes of its own, but a re-enumerated one may have been
+    // power-cycled and lost its saved look, so once the transport has reopened it, that is replayed
+    // and both duties re-sent before the next write, the speeds logged for the first three
+    // reconnects in an hour. Worker-thread only; the replay is registered before the worker starts.
+    private readonly ReconnectSetup _reconnect;
 
-    // Whether a reconnect is among the first three in an hour, and so logged with the speeds it re-sends.
-    private readonly RepeatWindow _reconnects;
+    // Whether the first speeds of this build go unlogged: a build past the third of this controller
+    // in an hour, which only a FanControl refreshing again and again makes. A logged reconnect logs
+    // its speeds again. Worker-thread only after the constructor.
+    private bool _firstSpeedsQuiet;
 
     // A run of unanswered handshakes, and each channel's run of implausible readings, logged when it
     // starts and ends (and summed up once an hour for a cooler that keeps starting them), and whether
@@ -73,17 +72,21 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     private readonly RunLog _runs;
     private bool _handshakeAnswered;
 
-    public Galahad2Controller(int index, IDeviceTransport transport, int productId, IClock clock, ILog log) {
+    public Galahad2Controller(int index, IDeviceTransport transport, int productId, IClock clock, ILog log, LogBudgets? budgets = null) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _productId = productId;
         _reportsCoolant = Galahad2Protocol.IsLcdCooler(productId);
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _setUpGeneration = _transport.Generation;
-        _reconnectReplay = new ReconnectReplay(_clock);
-        _reconnects = new RepeatWindow(_clock);
-        _runs = new RunLog("G" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
+        string owner = "G" + index.ToString(CultureInfo.InvariantCulture);
+        _reconnect = new ReconnectSetup(_transport, _clock, LogBudgets.WindowOf(budgets, owner + " reconnects", _clock));
+        for (int ch = 0; ch < Channels; ch++) {
+            _rpm[ch] = new RpmReading(string.Format(CultureInfo.InvariantCulture, "G{0}:{1}", index, ch));
+        }
+
+        _runs = new RunLog(owner, _log, _clock, budgets);
+        _firstSpeedsQuiet = !LogBudgets.WindowOf(budgets, owner + " builds", _clock).IsLogged();
     }
 
     /// <summary>The Galahad exposes two channels: the fan and the pump.</summary>
@@ -126,7 +129,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     }
 
     /// <inheritdoc />
-    public void ReplayOnReconnect(Func<bool> replay) => _reconnectReplay.Register(replay);
+    public void ReplayOnReconnect(Func<bool> replay) => _reconnect.Register(replay);
 
     // ---------- FanControl-thread methods (no I/O) ----------
 
@@ -140,7 +143,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     /// <summary>Release a channel so the keepalive stops asserting it (used by Reset).</summary>
     public void ReleaseChannel(int channel) {
         lock (_lock) {
-            _target[channel] = -1;
+            _target[channel] = ChannelWriteDecision.Unassigned;
         }
     }
 
@@ -190,7 +193,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
             // Only the first speed after the controller is set up (at start or after a reconnect) is
             // logged, to show it is being driven. Each later change and the 15-second keepalive
             // re-send are not: a curve moves the speed hundreds of times a day.
-            if (lastWritten < 0) {
+            if (lastWritten < 0 && !_firstSpeedsQuiet) {
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "Set G{0}:{1} = {2}%",
@@ -205,7 +208,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     public void ForgetReadings() {
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _rpm[ch] = default;
+                _rpm[ch].Forget();
             }
 
             _coolant = default;
@@ -306,35 +309,26 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
             lastCommand));
     }
 
-    // A reopened transport means the cooler was re-enumerated and may have come back reset. Nothing
-    // is replayed while the handle is still faulted: the cooler is off the bus, and the next poll's
-    // handshake is what reopens it, on the backoff. Once it is back, replay the saved look (if the
-    // Lighting build registered one) and forget every last-written duty so the loop that follows
-    // re-sends the fan and pump now. A throw leaves the generation unrecorded, so the replay is
-    // retried on the next tick; a look that reports failure stays owed and is tried again on its own.
+    // A reopened transport means the cooler was re-enumerated and may have come back reset (see
+    // ReconnectSetup; the next poll's handshake is what reopens it). Once it is back, replay the
+    // saved look (if the Lighting build registered one) and forget every last-written duty so the
+    // loop that follows re-sends the fan and pump now. A throw leaves the reconnect uncompleted, so
+    // the replay is retried on the next tick; a look that reports failure stays owed and is tried
+    // again on its own.
     private void ReplaySetupIfReconnected() {
-        if (_transport.IsFaulted) {
+        if (_reconnect.Pending() is not int generation) {
             return;
         }
 
-        int generation = _transport.Generation;
-        if (generation == _setUpGeneration) {
-            _reconnectReplay.Apply();
-            return;
-        }
-
-        _reconnectReplay.Owe(generation);
-        _reconnectReplay.Apply();
-        bool logged = _reconnects.IsLogged();
+        _reconnect.Replay(generation);
+        bool logged = _reconnect.Complete(generation);
+        _firstSpeedsQuiet &= !logged;
         lock (_lock) {
-            // Only a speed being re-sent is re-sent quietly: a channel with none keeps its first
-            // speed logged, however much later FanControl gives it one.
             for (int ch = 0; ch < Channels; ch++) {
-                _lastWritten[ch] = logged || _target[ch] < 0 ? -2 : ChannelWriteDecision.ResendQuietly;
+                _lastWritten[ch] = ChannelWriteDecision.LastWrittenAfterReconnect(logged, _target[ch]);
             }
         }
 
-        _setUpGeneration = generation;
         if (logged) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -354,19 +348,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource {
     }
 
     // Caller holds _lock. Mirrors FanController: cache plausible readings, keep the last good value
-    // on a garbage read, and return each onset/recovery transition for the channel's runs (_runs).
+    // on a garbage read, and collect each onset/recovery transition for the channel's runs (_runs).
     private void UpdateRpm(int channel, int rpm, ref List<(string Key, string? Failure, string Line)>? transitions) {
-        if (ChannelReadDecision.IsPlausible(rpm)) {
-            _rpm[channel] = new PolledReading(rpm, _polls);
-            if (_rpmImplausible[channel]) {
-                _rpmImplausible[channel] = false;
-                (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), null, string.Format(
-                    CultureInfo.InvariantCulture, "G{0}:{1} rpm recovered ({2})", _index, channel, rpm)));
-            }
-        } else if (!_rpmImplausible[channel]) {
-            _rpmImplausible[channel] = true;
-            (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), ChannelReadDecision.DescribeImplausible(rpm), string.Format(
-                CultureInfo.InvariantCulture, "G{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, channel, rpm, ChannelReadDecision.Describe(_rpm[channel].Last))));
+        if (_rpm[channel].Take(rpm, _polls) is (var failure, var line)) {
+            (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), failure, line));
         }
     }
 

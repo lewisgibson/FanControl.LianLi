@@ -37,22 +37,9 @@ public sealed class LianLiPluginPairingTests {
     private static LocatedDevice Receiver() => new LocatedDevice(0x0416, 0x8041, "fake/rx", null);
 
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator, PluginRuntime? runtime = null, FakeLogger? logger = null)
-        => new LianLiPlugin(
-            enumerator,
-            new DeviceCatalog(),
-            new FakeClock(),
-            new FakeDelay(),
-            logger ?? new FakeLogger(),
-            LConnectDirectory.Absent,
-            runtime ?? new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()),
-            CopyGuardFixture.Alone());
+        => PluginFixture.NewPlugin(enumerator, runtime, logger);
 
-    private static FakeSensorsContainer Load(LianLiPlugin plugin) {
-        plugin.Initialize();
-        var container = new FakeSensorsContainer();
-        plugin.Load(container);
-        return container;
-    }
+    private static FakeSensorsContainer Load(LianLiPlugin plugin) => PluginFixture.Load(plugin);
 
     // Every pairing names exactly one fan sensor of the same load, by FanControl's own identifier.
     private static Dictionary<string, string?> Pairings(LianLiPlugin plugin, FakeSensorsContainer container) {

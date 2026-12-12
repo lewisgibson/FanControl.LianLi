@@ -20,6 +20,20 @@ $plugin = 'src/FanControl.LianLi/FanControl.LianLi.csproj'
 Invoke-Step 'restore' { dotnet restore }
 Invoke-Step 'format' { dotnet format --verify-no-changes }
 
+# The ARGB and Lighting code sits in #if regions the standard pass cannot see, so the format check
+# runs again with each variant's symbol defined. dotnet format takes no -p, but MSBuild reads an
+# environment variable as a property. The released lighting encoders the tests keep verbatim as
+# their oracle are left in the style they shipped in (see .editorconfig).
+$released = 'tests/FanControl.LianLi.Tests/Protocol/Released'
+Invoke-Step 'format (argb)' {
+    $env:EnableArgb = 'true'
+    try { dotnet format --verify-no-changes --exclude $released } finally { Remove-Item Env:EnableArgb }
+}
+Invoke-Step 'format (lighting)' {
+    $env:EnableLighting = 'true'
+    try { dotnet format --verify-no-changes --exclude $released } finally { Remove-Item Env:EnableLighting }
+}
+
 # Standard variant (no ARGB): the default plugin DLL.
 Invoke-Step 'build (standard)' { dotnet build -c Release --no-restore }
 Invoke-Step 'test (standard)' { dotnet test -c Release --no-build -p:CollectCoverage=true }

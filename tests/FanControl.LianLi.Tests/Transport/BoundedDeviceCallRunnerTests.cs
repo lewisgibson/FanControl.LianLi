@@ -18,7 +18,7 @@ public class BoundedDeviceCallRunnerTests {
         bool ran = false;
         int returns = 0;
 
-        bool completed = new BoundedDeviceCallRunner(log, new FakeDeviceCallClock()).TryRun("open of fake/0", _ => ran = true, 1000, () => { }, () => returns++);
+        bool completed = new BoundedDeviceCallRunner(log, new FakeDeviceCallClock()).TryRun("open of fake/0", _ => ran = true, TestWait.EventuallyMilliseconds, () => { }, () => returns++);
 
         Assert.True(completed);
         Assert.True(ran);
@@ -139,7 +139,7 @@ public class BoundedDeviceCallRunnerTests {
 
         Assert.False(completed);
         release.Set();
-        Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+        Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
         return running.IsSet;
     }
 }

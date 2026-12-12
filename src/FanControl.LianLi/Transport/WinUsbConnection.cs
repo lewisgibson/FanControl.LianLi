@@ -50,7 +50,7 @@ internal sealed class WinUsbConnection : IDisposable {
         _log = log;
         _setup = setup;
         _heldElsewhereHint = heldElsewhereHint;
-        _schedule = new ReopenSchedule(devicePath, calls.Clock, log);
+        _schedule = new ReopenSchedule(devicePath, calls.Clock, log, calls.ReopenLogOf(devicePath));
     }
 
     /// <summary>

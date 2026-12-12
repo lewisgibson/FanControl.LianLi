@@ -95,7 +95,7 @@ internal sealed class WinUsbControlTransport : IDeviceTransport {
             api,
             calls,
             log,
-            new ControlPipeTimeout(devicePath, log).Set,
+            new ControlPipeTimeout(devicePath, log, calls).Set,
             HeldElsewhereHint,
             token);
         return new WinUsbControlTransport(connection, api, calls);
@@ -230,7 +230,8 @@ internal sealed class WinUsbControlTransport : IDeviceTransport {
     public void Dispose() => _connection.Dispose();
 
     // Give the control pipe its transfer timeout on a freshly bound interface, at the open and at
-    // every reopen. A refused timeout is logged once per device, not at every reopen, and the open
+    // every reopen. A refused timeout is logged once per device for the process (DeviceCallGate.NoteOnce),
+    // not at every reopen nor at every open a refresh or a stand-in's rebuild makes, and the open
     // goes on: WinUSB's own default then applies, and every call is bounded regardless. An open given
     // up on during that call goes no further: nothing will take the handles, so the open releases them
     // rather than leaving them for Windows to reclaim. Worker-thread only after the open, like the
@@ -238,17 +239,18 @@ internal sealed class WinUsbControlTransport : IDeviceTransport {
     private sealed class ControlPipeTimeout {
         private readonly string _devicePath;
         private readonly ILog _log;
-        private bool _refusalLogged;
+        private readonly DeviceCallGate _calls;
 
-        public ControlPipeTimeout(string devicePath, ILog log) {
+        public ControlPipeTimeout(string devicePath, ILog log, DeviceCallGate calls) {
             _devicePath = devicePath;
             _log = log;
+            _calls = calls;
         }
 
         public void Set(IWinUsbApi api, SafeHandle usbInterface, CancellationToken token) {
             token.ThrowIfCancellationRequested();
-            if (!api.SetPipeTransferTimeout(usbInterface, ControlPipe, ControlTransferTimeoutMilliseconds, out int error) && !_refusalLogged) {
-                _refusalLogged = true;
+            if (!api.SetPipeTransferTimeout(usbInterface, ControlPipe, ControlTransferTimeoutMilliseconds, out int error)
+                && _calls.NoteOnce("control pipe timeout refused " + _devicePath)) {
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "  WinUsb_SetPipePolicy(control pipe) refused for {0} (error {1}); WinUSB's default timeout applies (logged once for this device)",

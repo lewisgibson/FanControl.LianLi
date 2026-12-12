@@ -11,20 +11,24 @@ namespace FanControl.LianLi.Devices;
 /// answering, a pump that falls back to its header - under the rule the loop applies to a controller's
 /// own failures (operational-awareness.md, "Log Volume"). Each key has its own runs: the first
 /// <see cref="RepeatWindow.LoggedPerHour"/> runs of a key in any hour are logged in full, its failure
-/// when the run starts and again only when the failure changes, and its recovery once. From the next
+/// when the run starts and again only for a failure not yet seen in the run (up to
+/// <see cref="FailureTexts.MaximumWritten"/> of them, so two failures that take turns are written once
+/// each, and one that carries a changing number a few times, never once a tick), and its recovery once. From the next
 /// run of that key in the hour nothing is written per failure or recovery while its runs keep coming
 /// that often, and <see cref="SumUpIfDue"/> writes one line an hour with how many there were and what
 /// failed last, until an hour passes with nothing to sum up. Whatever is still to be summed up when
-/// the owner is disposed is written by <see cref="Flush"/>. Worker-thread only, like the controller
-/// that owns it.
+/// the owner is disposed is written by <see cref="Flush"/>. The count of each key's runs in the hour
+/// is kept in the process's <see cref="LogBudgets"/> when it is given them, so a refresh, which builds
+/// the controller again, does not start it afresh. Worker-thread only, like the controller that owns it.
 /// </summary>
 internal sealed class RunLog {
     // How often what is summed up is written.
-    private static readonly TimeSpan SummaryInterval = TimeSpan.FromHours(1);
+    private static readonly TimeSpan SummaryInterval = LogVolume.Hour;
 
     private readonly string _owner;
     private readonly ILog _log;
     private readonly IClock _clock;
+    private readonly LogBudgets? _budgets;
     private readonly Dictionary<string, Run> _runs = new Dictionary<string, Run>(StringComparer.Ordinal);
 
     // While summing up: when the hour being summed up began, and what it holds so far.
@@ -34,27 +38,34 @@ internal sealed class RunLog {
     private int _recoveries;
     private string _lastFailure = string.Empty;
 
-    // owner: the controller the lines are about, as its lines name it ("W0").
-    public RunLog(string owner, ILog log, IClock clock) {
+    // owner: the controller the lines are about, as its lines name it ("W0"), and what its keys'
+    // budgets are kept under. budgets: the process's, or null for budgets of its own.
+    public RunLog(string owner, ILog log, IClock clock, LogBudgets? budgets = null) {
         _owner = owner ?? throw new ArgumentNullException(nameof(owner));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        _budgets = budgets;
     }
 
     /// <summary>
     /// <paramref name="key"/> failed with <paramref name="failure"/>: write <paramref name="line"/> when
-    /// this starts a run that is logged in full, or changes the failure of one; count it otherwise.
+    /// this starts a run that is logged in full, or is a failure that run has not written yet; count it otherwise.
     /// </summary>
     public void Failed(string key, string failure, string line) {
+        // An hour that is due to be summed up is closed first, as AttemptLog and the loop's log do: an
+        // owner can record a failure on a tick before it sums up (one that fails in ApplyPending), and
+        // the first failure after a long gap - a sleep, with no ticks - is not folded into an hour long
+        // gone.
+        SumUpIfDue();
         if (!_runs.TryGetValue(key, out Run? run)) {
-            run = new Run(new RepeatWindow(_clock));
+            run = new Run(LogBudgets.WindowOf(_budgets, _owner + " " + key, _clock));
             _runs[key] = run;
         }
 
         if (!run.Failing) {
             run.Failing = true;
             run.Logged = run.Window.IsLogged();
-            run.Failure = null;
+            run.Written.Clear();
             if (!run.Logged) {
                 if (!_summing) {
                     _summing = true;
@@ -70,8 +81,7 @@ internal sealed class RunLog {
             return;
         }
 
-        if (run.Failure != failure) {
-            run.Failure = failure;
+        if (run.Written.IsNew(failure)) {
             _log.Write(line);
         }
     }
@@ -80,17 +90,32 @@ internal sealed class RunLog {
     /// <paramref name="key"/> went through: write <paramref name="line"/> when it ends a run that was
     /// logged in full, count it when it ends one that is summed up, and do nothing when it was not failing.
     /// </summary>
-    public void Recovered(string key, string line) {
+    public void Recovered(string key, string line) => _ = EndRun(key, line);
+
+    /// <summary>
+    /// As <see cref="Recovered"/>, returning whether the line was written; a null line ends a run
+    /// logged in full without one, for an owner whose one line ends the runs of two keys.
+    /// </summary>
+    public bool EndRun(string key, string? line) {
+        // As in Failed, and as AttemptLog.Succeeded does: a recovery once the hour being summed up is
+        // due is counted in the next hour, not folded into one that is over.
+        SumUpIfDue();
         if (!_runs.TryGetValue(key, out Run? run) || !run.Failing) {
-            return;
+            return false;
         }
 
         run.Failing = false;
-        if (run.Logged) {
-            _log.Write(line);
-        } else {
+        if (!run.Logged) {
             _recoveries++;
+            return false;
         }
+
+        if (line is null) {
+            return false;
+        }
+
+        _log.Write(line);
+        return true;
     }
 
     /// <summary>
@@ -103,6 +128,30 @@ internal sealed class RunLog {
             Recovered(key, line);
         } else {
             Failed(key, failure, line);
+        }
+    }
+
+    /// <summary>
+    /// End every run whose key <paramref name="which"/> picks, as <see cref="EndRun"/> does with no
+    /// line, and forget those keys: for an owner whose subject of those keys is gone (a wireless device
+    /// the table dropped), so a run it left open is not summed up as still failing every hour until
+    /// the subject comes back.
+    /// </summary>
+    public void EndRuns(Func<string, bool> which) {
+        if (which is null) {
+            throw new ArgumentNullException(nameof(which));
+        }
+
+        var ended = new List<string>();
+        foreach (KeyValuePair<string, Run> entry in _runs) {
+            if (which(entry.Key)) {
+                ended.Add(entry.Key);
+            }
+        }
+
+        foreach (string key in ended) {
+            _ = EndRun(key, null);
+            _ = _runs.Remove(key);
         }
     }
 
@@ -174,6 +223,7 @@ internal sealed class RunLog {
 
         public bool Logged { get; set; }
 
-        public string? Failure { get; set; }
+        // The failures the run has written.
+        public FailureTexts Written { get; } = new FailureTexts();
     }
 }

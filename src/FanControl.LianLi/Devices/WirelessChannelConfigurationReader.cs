@@ -39,7 +39,19 @@ internal static class WirelessChannelConfigurationReader {
             return null;
         }
 
-        byte channel = byte.Parse(text, NumberStyles.Integer, CultureInfo.InvariantCulture);
+        // TryParse and the reader's own words, never the file's: on .NET 8 and later a failed Parse
+        // quotes its input in the exception message, which the caller logs, and the file is in a
+        // folder any local account can write.
+        if (!byte.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte channel)) {
+            if (decimal.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)) {
+                throw new OverflowException(string.Format(
+                    CultureInfo.InvariantCulture, "L-Connect file {0} holds a channel outside 0 to 255.", Path.GetFileName(path)));
+            }
+
+            throw new FormatException(string.Format(
+                CultureInfo.InvariantCulture, "L-Connect file {0} does not hold a channel number.", Path.GetFileName(path)));
+        }
+
         return channel == 0 ? (int?)null : channel;
     }
 }

@@ -17,8 +17,7 @@ namespace FanControl.LianLi.Devices;
 /// the user handed that controller's LEDs to the motherboard's ARGB header
 /// (<see cref="MotherboardArgbSync"/>). The encoder is chosen later by the located device's product id.
 /// </summary>
-internal sealed class LConnectControllerConfiguration
-{
+internal sealed class LConnectControllerConfiguration {
     /// <summary>Create a controller look from its parsed L-Connect settings.</summary>
     public LConnectControllerConfiguration(
         string instanceToken,
@@ -30,10 +29,8 @@ internal sealed class LConnectControllerConfiguration
         bool motherboardArgbSync = false,
         Galahad2ScreenLightingState? galahadScreen = null,
         IReadOnlyList<int>? mergeOrder = null,
-        int? productId = null)
-    {
-        if (string.IsNullOrEmpty(instanceToken))
-        {
+        int? productId = null) {
+        if (string.IsNullOrEmpty(instanceToken)) {
             throw new ArgumentException("Instance token is required.", nameof(instanceToken));
         }
 

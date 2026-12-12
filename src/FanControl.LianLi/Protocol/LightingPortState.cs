@@ -11,11 +11,9 @@ namespace FanControl.LianLi.Protocol;
 /// integer enum values L-Connect stores; <see cref="SlInfinityLightingEncoder"/> translates
 /// the mode to its wire byte and expands the colours per the family's LED layout.
 /// </summary>
-internal sealed class LightingPortState
-{
+internal sealed class LightingPortState {
     /// <summary>Create the saved state for one port.</summary>
-    public LightingPortState(int port, int mode, int speed, int direction, int brightness, IReadOnlyList<RgbColor> colors)
-    {
+    public LightingPortState(int port, int mode, int speed, int direction, int brightness, IReadOnlyList<RgbColor> colors) {
         Port = port;
         Mode = mode;
         Speed = speed;

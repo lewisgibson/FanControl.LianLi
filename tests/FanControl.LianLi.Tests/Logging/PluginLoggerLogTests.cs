@@ -19,7 +19,7 @@ public sealed class PluginLoggerLogTests {
             log.Write("m" + i);
         }
 
-        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count == 50, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count == 50, TestWait.Eventually));
         Assert.Equal(Enumerable.Range(0, 50).Select(i => "m" + i), host.Messages);
     }
 
@@ -29,7 +29,7 @@ public sealed class PluginLoggerLogTests {
         var host = new FakePluginLogger { HoldUntil = release };
         var log = new PluginLoggerLog(host, new FakeLogger());
         log.Write("m0");
-        Assert.True(host.Entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.True(host.Entered.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
 
         // 1000 lines wait; the 99 after them are dropped. None of the writes waits on the host.
         var writer = new Thread(() => {
@@ -38,10 +38,10 @@ public sealed class PluginLoggerLogTests {
             }
         });
         writer.Start();
-        Assert.True(writer.Join(TimeSpan.FromSeconds(5)));
+        Assert.True(writer.Join(TestWait.Eventually));
         release.Set();
 
-        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count == 1002, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count == 1002, TestWait.Eventually));
         Assert.Equal("m0", host.Messages[0]);
         Assert.Equal("99 line(s) were not passed to FanControl's log while it was not taking them; the plugin's own log has them", host.Messages[1]);
         Assert.Equal("m1", host.Messages[2]);
@@ -57,14 +57,14 @@ public sealed class PluginLoggerLogTests {
         log.Write("first");
         log.Write("second");
         log.Write("third");
-        Assert.True(SpinWait.SpinUntil(() => host.Calls == 3, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => host.Calls == 3, TestWait.Eventually));
         host.Failures = 1;
         log.Write("fourth");
 
         // The failure line is written after the host call returns, so wait for the line itself.
         const string Refused = "FanControl's log refused a line (InvalidOperationException: host logger failed); the plugin's own log keeps every line";
-        Assert.True(SpinWait.SpinUntil(() => file.Messages.Count(m => m == Refused) == 2, TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => host.Calls == 4, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => file.Messages.Count(m => m == Refused) == 2, TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => host.Calls == 4, TestWait.Eventually));
     }
 
     [Fact]

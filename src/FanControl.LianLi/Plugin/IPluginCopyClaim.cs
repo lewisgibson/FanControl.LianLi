@@ -10,4 +10,11 @@ internal interface IPluginCopyClaim {
 
     /// <summary>Give the claim up, if this holds it. Safe to call when it does not.</summary>
     void Release();
+
+    /// <summary>
+    /// Asked when <see cref="TryTake"/> fails: whether what holds the claim may be another copy of
+    /// the plugin in this process. False only when no other copy here has ever tried to take it, so
+    /// the holder is some other program that took the name first.
+    /// </summary>
+    bool MayBeHeldByACopy();
 }

@@ -46,9 +46,7 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     }
 
     public void Dispose() {
-        if (Directory.Exists(_root)) {
-            Directory.Delete(_root, recursive: true);
-        }
+        TempDirectory.Delete(_root);
     }
 
     private void WritePumpSettings(string json) => WriteGzip(_pumpFile, Encoding.UTF8.GetBytes(json));
@@ -405,7 +403,7 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
 
     [Fact]
     public void AnOversizedDocument_IsLoggedAndCostsOnlyTheScreens() {
-        WriteGzip(new byte[(8 * 1024 * 1024) + 1]);
+        WriteGzip(new byte[LConnectFile.MaxDecompressedBytes + 1]);
 
         Assert.Null(Configuration().FindPumpPresentation("aabbccddeeff"));
         Assert.Contains(_log.Messages, m => m.Contains("saved pump settings unusable") && m.Contains("FormatException"));
@@ -522,6 +520,84 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
         Assert.Equal(4, locked[0].TargetReceiverType);
         Assert.False(locked[0].Record.RightAttached);
         Assert.True(locked[1].Record.RightAttached);
+    }
+
+    // A 1.36 MB list of 5,000 entries, the first saved in sync mode, locked the table to 5,000
+    // devices for as long as they went unheard. L-Connect binds at most twelve to a master.
+    [Fact]
+    public void ParseLockedDevices_AListLongerThanAnyLConnectWrites_IsNoLock() {
+        string entry = LockedEntry("oAAAAAAB", MasterBase64);
+        string atTheCap = "[" + string.Join(",", Enumerable.Repeat(entry, LConnectWirelessConfiguration.MaximumLockedDevices)) + "]";
+        string overTheCap = "[" + string.Join(",", Enumerable.Repeat(entry, LConnectWirelessConfiguration.MaximumLockedDevices + 1)) + "]";
+
+        Assert.Equal(LConnectWirelessConfiguration.MaximumLockedDevices, Locked(atTheCap)!.Count);
+        Assert.Equal(
+            "The locked list holds 65 devices; L-Connect binds at most twelve to a master, and a list of more than 64 is not one it wrote.",
+            Assert.Throws<FormatException>(() => Locked(overTheCap)).Message);
+    }
+
+    [Fact]
+    public void FindLockedDevices_AListLongerThanAnyLConnectWrites_IsLoggedOnce_AndIsNoLock() {
+        File.WriteAllText(
+            Path.Combine(_wireless, "savedDevices.config"),
+            "[" + string.Join(",", Enumerable.Repeat(LockedEntry("oAAAAAAB", MasterBase64), 100)) + "]");
+
+        Assert.Null(Configuration().FindLockedDevices("aabbccddeeff"));
+        Assert.Contains("FormatException: The locked list holds 100 devices", Assert.Single(_log.Messages), StringComparison.Ordinal);
+    }
+
+    // A member name is the file's to choose. With a line break in it, it once wrote a complete,
+    // correctly timestamped forged line into plugin.log; it is now shown escaped and cut short.
+    [Fact]
+    public void Shown_EscapesControlCharacters_AndCutsALongName() {
+        Assert.Equal("aa:bb:cc:dd:ee:ff", LConnectWirelessConfiguration.Shown("aa:bb:cc:dd:ee:ff"));
+        Assert.Equal("aa\\u000d\\u000a2026", LConnectWirelessConfiguration.Shown("aa\r\n2026"));
+        Assert.Equal(new string('x', 64) + "...", LConnectWirelessConfiguration.Shown(new string('x', 65)));
+        Assert.Equal(new string('x', 64), LConnectWirelessConfiguration.Shown(new string('x', 64)));
+    }
+
+    [Fact]
+    public void PumpSettings_AMemberName_CannotForgeALogLine() {
+        const string forged = "2026-12-12 03:00:00.000  FORGED: lighting applied for 1234abcd (9 writes)";
+        string folder = Path.Combine(_root, "log");
+        var log = new FanControl.LianLi.Logging.FileLogger(folder);
+        WritePumpSettings("{\"Data\":{\"aa\\r\\n" + forged + "\\r\\nzz\":{}}}");
+
+        _ = new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, readsEffects: true, log);
+
+        string[] lines = File.ReadAllLines(log.FilePath);
+        Assert.DoesNotContain(forged, lines);
+        Assert.Contains("wireless: saved screen settings for aa\\u000d\\u000a2026-12-12 03:00:00.000  FORGED: lighting applied for 1234ab...: ", Assert.Single(lines), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChannelFile_ItsText_CannotForgeALogLine_NorFillTheLog() {
+        const string forged = "2026-12-12 03:00:00.000  FORGED: lighting applied for 1234abcd (9 writes)";
+        var log = new FanControl.LianLi.Logging.FileLogger(Path.Combine(_root, "log"));
+        var configuration = new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, readsEffects: true, log);
+        File.WriteAllText(Path.Combine(_wireless, "aabbccddeeff.config"), "x\r\n" + forged + "\r\nSECRET-" + new string('A', 900 * 1024));
+
+        Assert.Null(configuration.FindChannel("aabbccddeeff"));
+
+        string text = File.ReadAllText(log.FilePath);
+        Assert.DoesNotContain(forged, File.ReadAllLines(log.FilePath));
+        Assert.DoesNotContain("SECRET-", text, StringComparison.Ordinal);
+        Assert.True(text.Length < 1024, "one read of a channel file grew the log by " + text.Length + " characters");
+    }
+
+    // A document is read at every build, and a hostile one can hold thousands of malformed devices:
+    // the first sixteen get a line each, and the rest one line between them.
+    [Fact]
+    public void ManyUnusableBlocks_AreLoggedSixteenInFull_AndTheRestCounted() {
+        IEnumerable<string> blocks = Enumerable.Range(0, 40).Select(i => "\"a0:00:00:00:00:" + i.ToString("x2", System.Globalization.CultureInfo.InvariantCulture) + "\":{}");
+        WritePumpSettings("{\"Data\":{" + string.Join(",", blocks) + "}}");
+        WriteScreenSettings("{\"Data\":{" + string.Join(",", blocks.Select(b => b.Replace("{}", "{\"TemplateParams\":{\"Theme1\":300}}"))) + "}}");
+
+        _ = Configuration();
+
+        Assert.Equal(16, _log.Messages.Count(m => m.EndsWith("; that water block keeps L-Connect's default screen", StringComparison.Ordinal)));
+        Assert.Equal(16, _log.Messages.Count(m => m.EndsWith("; that group's screens get L-Connect's default entry", StringComparison.Ordinal)));
+        Assert.Equal(2, _log.Messages.Count(m => m == "wireless: 24 more devices' saved screen settings were unusable and left out, without a line each"));
     }
 
     [Theory]

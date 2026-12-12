@@ -28,8 +28,7 @@ public class FanControllerTests {
 
 #if ENABLE_ARGB
     [Fact]
-    public void AssertManualMode_EmitsArgbSyncThenManualModeOnEveryChannel()
-    {
+    public void AssertManualMode_EmitsArgbSyncThenManualModeOnEveryChannel() {
         var (controller, transport, _) = NewSlController();
 
         controller.AssertManualMode();
@@ -807,6 +806,44 @@ public class FanControllerTests {
         controller.ApplyPending();
         Assert.Contains("C0 reconnected: setup replayed (transport generation 5)", log.Messages);
     }
+
+    // FanControl refreshing again and again builds the controller again each time: with the process's
+    // budgets the first speeds of its first three builds in an hour are logged, a fourth build's go
+    // out without a line, and a logged reconnect of that build logs its speeds again.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedsWithoutALine_UntilALoggedReconnect() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        var budgets = new LogBudgets();
+        FanController Build() {
+            var built = new FanController(0, transport, new SlProtocol(), NoStartStop, clock, log, budgets);
+            built.SetTarget(0, 50);
+            built.ApplyPending();
+            clock.Advance(TimeSpan.FromSeconds(30));
+            return built;
+        }
+
+        for (int build = 0; build < 3; build++) {
+            _ = Build();
+        }
+
+        Assert.Equal(3, log.Messages.Count(m => m == "Set C0:0 = 50%"));
+        int sent = transport.Features.Count;
+        FanController fourth = Build();
+        Assert.Equal(3, log.Messages.Count(m => m == "Set C0:0 = 50%"));
+        Assert.True(transport.Features.Count > sent, "the fourth build's speed went out");
+
+        int beforeReconnect = log.Messages.Count;
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 1;
+        fourth.ApplyPending();
+        Assert.Equal(4, log.Messages.Count(m => m == "Set C0:0 = 50%"));
+        IReadOnlyList<string> reconnect = log.Messages.Skip(beforeReconnect).ToList();
+        Assert.Contains("C0 reconnected: setup replayed (transport generation 1)", reconnect);
+        Assert.Contains("Set C0:0 = 50%", reconnect);
+    }
+
     // A reconnect that is not logged re-sends the speeds it had quietly, but a channel that had no
     // speed then has nothing re-sent: the first speed FanControl gives it later is its first, and logged.
     // A speed of 0% is a speed like any other: it is re-sent quietly, not logged again.

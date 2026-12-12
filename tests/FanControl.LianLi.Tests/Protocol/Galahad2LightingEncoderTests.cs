@@ -12,13 +12,11 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// light then its screen ring through the same 0x83 with the sliders scaled; and the HydroShift
 /// LCD's fan light alone.
 /// </summary>
-public sealed class Galahad2LightingEncoderTests
-{
+public sealed class Galahad2LightingEncoderTests {
     private static RgbColor Rgb(int r, int g, int b) => new RgbColor((byte)r, (byte)g, (byte)b);
 
     [Fact]
-    public void Encode_WritesFanLightThenPumpLight()
-    {
+    public void Encode_WritesFanLightThenPumpLight() {
         var fan = new Galahad2FanLightingState(
             mode: 1, speed: 3, direction: 4, brightness: 2, numberOfLed: 24, syncToPump: true,
             colors: new[] { Rgb(255, 0, 0) });
@@ -61,8 +59,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void Encode_MotherboardArgbSync_SetsTheMotherboardAsTheSourceOnBoth()
-    {
+    public void Encode_MotherboardArgbSync_SetsTheMotherboardAsTheSourceOnBoth() {
         // L-Connect's setFanLEDLighting(isSync: true) / setPumpLEDLighting(isSync: true): the
         // saved settings are still written, with Source = ARGBSignalSource.Motherboard (1) and
         // Disabled = false, so the colours ride along and the motherboard's header shows.
@@ -80,15 +77,12 @@ public sealed class Galahad2LightingEncoderTests
         Assert.Equal(0, synced[0].Report[22]); // fan payload[16] = not disabled
         Assert.Equal(1, synced[1].Report[24]); // pump payload[18] = source
         Assert.Equal(0, synced[1].Report[23]); // pump payload[17] = not disabled
-        for (int i = 0; i < 64; i++)
-        {
-            if (i != 23)
-            {
+        for (int i = 0; i < 64; i++) {
+            if (i != 23) {
                 Assert.Equal(own[0].Report[i], synced[0].Report[i]);
             }
 
-            if (i != 24)
-            {
+            if (i != 24) {
                 Assert.Equal(own[1].Report[i], synced[1].Report[i]);
             }
         }
@@ -97,8 +91,7 @@ public sealed class Galahad2LightingEncoderTests
     // setPumpLEDLighting writes every saved PumpLightingSetting in order: an individual-mode look
     // is an Inner (0) and an Outer (1) scope, each its own 0x83, after the one 0x85.
     [Fact]
-    public void Encode_WritesOnePumpLightPerSavedScope_InOrder()
-    {
+    public void Encode_WritesOnePumpLightPerSavedScope_InOrder() {
         var fan = new Galahad2FanLightingState(1, 0, 0, 0, 24, false, new List<RgbColor>());
         var inner = new Galahad2PumpLightingState(scope: 0, mode: 1, speed: 1, direction: 0, brightness: 2, new[] { Rgb(1, 2, 3) });
         var outer = new Galahad2PumpLightingState(scope: 1, mode: 1002, speed: 3, direction: 1, brightness: 4, new[] { Rgb(4, 5, 6) });
@@ -116,8 +109,7 @@ public sealed class Galahad2LightingEncoderTests
     // new FanLightingSetting() and new PumpLightingSetting(): what Galahad2TrinityController holds
     // and writes for a half the user never saved.
     [Fact]
-    public void LConnectDefaults_AreTheControllersInitialSettings()
-    {
+    public void LConnectDefaults_AreTheControllersInitialSettings() {
         IReadOnlyList<LightingTransfer> transfers = Galahad2LightingEncoder.Encode(
             Galahad2FanLightingState.LConnectDefault, new[] { Galahad2PumpLightingState.LConnectDefault }, motherboardArgbSync: true);
 
@@ -145,8 +137,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void Encode_CapsColoursAtFourSlots()
-    {
+    public void Encode_CapsColoursAtFourSlots() {
         var fan = new Galahad2FanLightingState(1, 0, 0, 0, 24, false,
             new[] { Rgb(1, 1, 1), Rgb(2, 2, 2), Rgb(3, 3, 3), Rgb(4, 4, 4), Rgb(5, 5, 5) });
         var pump = new Galahad2PumpLightingState(0, 1, 0, 0, 0, new List<RgbColor>());
@@ -160,8 +151,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void EncodeVision_WritesFanLightThenScreenRingWithTheSlidersScaled()
-    {
+    public void EncodeVision_WritesFanLightThenScreenRingWithTheSlidersScaled() {
         // Galahad2VisionController.ApplyAll: setFanLEDLighting (0x85, source MCU) then
         // device.SetPumpLighting with the ScreenLEDLighting static look mapped by
         // setScreenLEDLighting: scope Inner (0), the ring mode as-is, brightness and speed each
@@ -185,8 +175,7 @@ public sealed class Galahad2LightingEncoderTests
         expectedFan[6] = 5;    // mode (Runway)
         expectedFan[7] = 3;    // brightness
         expectedFan[8] = 2;    // speed
-        for (int i = 0; i < 12; i++)
-        {
+        for (int i = 0; i < 12; i++) {
             expectedFan[9 + i] = (byte)(i + 1); // Color1..Color4 as R,G,B
         }
 
@@ -219,8 +208,7 @@ public sealed class Galahad2LightingEncoderTests
     [InlineData(25, 1)]
     [InlineData(75, 3)]
     [InlineData(80, 3)]           // integer division, as L-Connect's (uint)(value / 25)
-    public void EncodeVision_ScalesEachScreenSliderByTwentyFive(int slider, byte wire)
-    {
+    public void EncodeVision_ScalesEachScreenSliderByTwentyFive(int slider, byte wire) {
         var screen = new Galahad2ScreenLightingState(1, false, speed: slider, brightness: slider, direction: 0, new List<RgbColor>());
 
         IReadOnlyList<LightingTransfer> transfers = Galahad2LightingEncoder.EncodeVision(null, screen);
@@ -231,8 +219,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void EncodeVision_WritesOnlyTheHalfThatWasSaved_AndNeedsOne()
-    {
+    public void EncodeVision_WritesOnlyTheHalfThatWasSaved_AndNeedsOne() {
         var fan = new Galahad2FanLightingState(1, 0, 0, 0, 24, false, new List<RgbColor>());
         var screen = new Galahad2ScreenLightingState(1, false, 0, 0, 0, new List<RgbColor>());
 
@@ -242,8 +229,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void EncodeHydroShiftLcd_WritesTheFanLightAlone()
-    {
+    public void EncodeHydroShiftLcd_WritesTheFanLightAlone() {
         // HydroShiftLCDController.ApplyAll ends in setFanLEDLighting and nothing else: the 0x85
         // packet with the Colors array (black past its end), source MCU, not disabled.
         var fan = new Galahad2FanLightingState(
@@ -271,8 +257,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void Encode_NullLook_Throws()
-    {
+    public void Encode_NullLook_Throws() {
         var fan = new Galahad2FanLightingState(0, 0, 0, 0, 0, false, new List<RgbColor>());
         var pump = new Galahad2PumpLightingState(0, 0, 0, 0, 0, new List<RgbColor>());
 
@@ -283,8 +268,7 @@ public sealed class Galahad2LightingEncoderTests
     }
 
     [Fact]
-    public void States_RejectMissingColours()
-    {
+    public void States_RejectMissingColours() {
         Assert.Throws<System.ArgumentNullException>(() => new Galahad2FanLightingState(0, 0, 0, 0, 0, false, null!));
         Assert.Throws<System.ArgumentNullException>(() => new Galahad2PumpLightingState(0, 0, 0, 0, 0, null!));
         Assert.Throws<System.ArgumentNullException>(() => new Galahad2ScreenLightingState(0, false, 0, 0, 0, null!));

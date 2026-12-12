@@ -623,6 +623,28 @@ public class Galahad2ControllerTests {
         return (new Galahad2Controller(0, transport, productId, clock, log), transport, clock, log);
     }
 
+    // FanControl refreshing again and again builds the cooler again each time: the first speeds of
+    // its first three builds in an hour are logged, a fourth's go out without a line, and a logged
+    // reconnect of that build logs them again.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedsWithoutALine_UntilALoggedReconnect() {
+        var (_, transport, clock, log) = NewAnsweringCooler(TrinityProductId);
+        var budgets = new LogBudgets();
+        Galahad2Controller? built = null;
+        for (int build = 0; build < 4; build++) {
+            built = new Galahad2Controller(0, transport, TrinityProductId, clock, log, budgets);
+            built.SetTarget(0, 50);
+            built.ApplyPending();
+            clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(3, log.Messages.Count(m => m.StartsWith("Set G0:", StringComparison.Ordinal)));
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 1;
+        built!.ApplyPending();
+        Assert.Equal(4, log.Messages.Count(m => m.StartsWith("Set G0:", StringComparison.Ordinal)));
+    }
+
     [Theory]
     [InlineData(TrinityProductId)]
     [InlineData(VisionProductId)]

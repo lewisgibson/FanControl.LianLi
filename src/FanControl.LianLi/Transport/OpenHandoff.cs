@@ -37,7 +37,7 @@ internal sealed class OpenHandoff<T> where T : class, IDisposable {
     /// <summary>
     /// Called once by the waiting caller after its bounded wait ended, either way. Returns the result
     /// if the open has completed, else null - and from then on the handoff is abandoned, so a result
-    /// completed later is disposed on its thread , not leaked.
+    /// completed later is disposed on its thread, not leaked.
     /// </summary>
     public T? Take() {
         lock (_gate) {

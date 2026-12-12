@@ -29,8 +29,7 @@ namespace FanControl.LianLi.Protocol;
 /// and frame latch share the SL-Infinity byte layout; only the values captured in the profile
 /// differ across families.
 /// </remarks>
-internal static class UniFanLightingEncoder
-{
+internal static class UniFanLightingEncoder {
     // Every Uni report starts with report id 0xE0 (224). Feature reports are a fixed 7 bytes (the
     // 8-byte merge-order and StartMerge reports excepted, which carry L-Connect's exact length) and
     // the colour output report a fixed 353 bytes (header + per-LED data, zero-padded) - the same
@@ -88,28 +87,23 @@ internal static class UniFanLightingEncoder
         IReadOnlyList<LightingPortState> ports,
         IReadOnlyList<int>? quantity,
         bool motherboardArgbSync = false,
-        IReadOnlyList<int>? mergeOrder = null)
-    {
-        if (profile is null)
-        {
+        IReadOnlyList<int>? mergeOrder = null) {
+        if (profile is null) {
             throw new ArgumentNullException(nameof(profile));
         }
 
-        if (ports is null)
-        {
+        if (ports is null) {
             throw new ArgumentNullException(nameof(ports));
         }
 
         var transfers = new List<LightingTransfer>();
 
         IReadOnlyList<int> fanQuantity = NormalizeQuantity(profile, quantity);
-        for (int group = 0; group < profile.QuantityGroupCount; group++)
-        {
+        for (int group = 0; group < profile.QuantityGroupCount; group++) {
             transfers.Add(Feature(EncodeQuantity(profile, group, fanQuantity[group])));
         }
 
-        if (motherboardArgbSync)
-        {
+        if (motherboardArgbSync) {
             AppendMergeOrder(profile, transfers, mergeOrder);
             transfers.Add(Feature(EncodeArgbSync(profile.ArgbSyncRegister)));
             return transfers;
@@ -118,8 +112,7 @@ internal static class UniFanLightingEncoder
         IEnumerable<LightingPortState> ordered = profile.ReverseApplyOrder
             ? ports.OrderByDescending(p => p.Port)
             : ports.OrderBy(p => p.Port);
-        foreach (LightingPortState port in ordered)
-        {
+        foreach (LightingPortState port in ordered) {
             AppendPort(profile, transfers, port);
         }
 
@@ -130,8 +123,7 @@ internal static class UniFanLightingEncoder
 
         // Only port 0 decides merge mode, as L-Connect's isMergeMode reads only port 0's saved mode.
         LightingPortState? merged = ports.FirstOrDefault(p => p.Port == 0 && profile.MergeModes.Contains(p.Mode));
-        if (merged != null)
-        {
+        if (merged != null) {
             AppendMergeSequence(profile, transfers, merged);
         }
 
@@ -148,14 +140,11 @@ internal static class UniFanLightingEncoder
 
     // Fan i takes colours[i] across all its LEDs; fans past the supplied colours go black. Used by
     // the per-fan ring models (SL/SL v2 full, AL/AL v2 inner and outer).
-    internal static RgbColor[] ExpandPerFan(int fanCount, int ledsPerFan, IReadOnlyList<RgbColor> colors)
-    {
+    internal static RgbColor[] ExpandPerFan(int fanCount, int ledsPerFan, IReadOnlyList<RgbColor> colors) {
         var leds = new RgbColor[fanCount * ledsPerFan];
-        for (int fan = 0; fan < fanCount; fan++)
-        {
+        for (int fan = 0; fan < fanCount; fan++) {
             RgbColor color = fan < colors.Count ? colors[fan] : default;
-            for (int led = 0; led < ledsPerFan; led++)
-            {
+            for (int led = 0; led < ledsPerFan; led++) {
                 leds[(fan * ledsPerFan) + led] = color;
             }
         }
@@ -166,20 +155,14 @@ internal static class UniFanLightingEncoder
     // Every fan shows the same palette across its slots; slot j takes colours[j]. cycleFill wraps
     // the palette (colours[j % count]) instead of padding past its end with black - AL v2's Meteor
     // modes cycle-fill, every other fan-group mode black-pads.
-    internal static RgbColor[] ExpandFanGroup(int fanCount, int slots, IReadOnlyList<RgbColor> colors, bool cycleFill)
-    {
+    internal static RgbColor[] ExpandFanGroup(int fanCount, int slots, IReadOnlyList<RgbColor> colors, bool cycleFill) {
         var leds = new RgbColor[fanCount * slots];
-        for (int fan = 0; fan < fanCount; fan++)
-        {
-            for (int slot = 0; slot < slots; slot++)
-            {
+        for (int fan = 0; fan < fanCount; fan++) {
+            for (int slot = 0; slot < slots; slot++) {
                 RgbColor color;
-                if (cycleFill)
-                {
+                if (cycleFill) {
                     color = colors.Count > 0 ? colors[slot % colors.Count] : default;
-                }
-                else
-                {
+                } else {
                     color = slot < colors.Count ? colors[slot] : default;
                 }
 
@@ -192,17 +175,13 @@ internal static class UniFanLightingEncoder
 
     // Outer-corner ring (AL / AL v2 colourful outer modes): each fan's 12 outer LEDs split into 4
     // corners of 3 LEDs; corner j shows colours[j], black past the end.
-    internal static RgbColor[] ExpandOuterCorner(int fanCount, IReadOnlyList<RgbColor> colors)
-    {
+    internal static RgbColor[] ExpandOuterCorner(int fanCount, IReadOnlyList<RgbColor> colors) {
         int ledsPerFan = OuterCorners * LedsPerCorner;
         var leds = new RgbColor[fanCount * ledsPerFan];
-        for (int fan = 0; fan < fanCount; fan++)
-        {
-            for (int corner = 0; corner < OuterCorners; corner++)
-            {
+        for (int fan = 0; fan < fanCount; fan++) {
+            for (int corner = 0; corner < OuterCorners; corner++) {
                 RgbColor color = corner < colors.Count ? colors[corner] : default;
-                for (int led = 0; led < LedsPerCorner; led++)
-                {
+                for (int led = 0; led < LedsPerCorner; led++) {
                     leds[(fan * ledsPerFan) + (corner * LedsPerCorner) + led] = color;
                 }
             }
@@ -213,20 +192,16 @@ internal static class UniFanLightingEncoder
 
     // Only on the families whose device has the register (SLV2FanDevice and ALV2FanDevice's
     // SetMergeOrder; SLFanDevice's and ALFanDevice's are empty).
-    private static void AppendMergeOrder(UniFanLightingProfile profile, List<LightingTransfer> transfers, IReadOnlyList<int>? mergeOrder)
-    {
-        if (profile.MergeOrderRegister.HasValue)
-        {
+    private static void AppendMergeOrder(UniFanLightingProfile profile, List<LightingTransfer> transfers, IReadOnlyList<int>? mergeOrder) {
+        if (profile.MergeOrderRegister.HasValue) {
             transfers.Add(Feature(EncodeMergeOrder(profile.MergeOrderRegister.Value, NormalizeMergeOrder(mergeOrder))));
         }
     }
 
-    private static void AppendPort(UniFanLightingProfile profile, List<LightingTransfer> transfers, LightingPortState port)
-    {
+    private static void AppendPort(UniFanLightingProfile profile, List<LightingTransfer> transfers, LightingPortState port) {
         // Only a port whose saved mode is in the family lookup is applied; an unrecognised mode
         // leaves that port untouched while the others still apply.
-        if (!profile.ModeToWire.TryGetValue(port.Mode, out byte wireMode))
-        {
+        if (!profile.ModeToWire.TryGetValue(port.Mode, out byte wireMode)) {
             return;
         }
 
@@ -238,41 +213,32 @@ internal static class UniFanLightingEncoder
 
     // L-Connect's setMergeLighting for the family: its merge command (SL, AL), then port 0's colour
     // and effect, then (AL v2) the blank on ports 1 to 7 ascending, and no frame latch.
-    private static void AppendMergeSequence(UniFanLightingProfile profile, List<LightingTransfer> transfers, LightingPortState merged)
-    {
-        if (profile.MergeCommand != null)
-        {
+    private static void AppendMergeSequence(UniFanLightingProfile profile, List<LightingTransfer> transfers, LightingPortState merged) {
+        if (profile.MergeCommand != null) {
             transfers.Add(Feature(profile.MergeCommand.ToArray()));
         }
 
         AppendPort(profile, transfers, merged);
 
-        if (profile.BlankOtherPortsInMerge)
-        {
+        if (profile.BlankOtherPortsInMerge) {
             byte blankWireMode = profile.ModeToWire[RainbowMode];
-            for (int port = 1; port < PortCount; port++)
-            {
+            for (int port = 1; port < PortCount; port++) {
                 transfers.Add(Feature(EncodeEffectSetting(port, blankWireMode, speed: 0, direction: 0, BrightnessOff)));
             }
         }
     }
 
-    private static byte NormalizeBrightness(int brightness)
-    {
+    private static byte NormalizeBrightness(int brightness) {
         return brightness == BrightnessLowest ? BrightnessOff : (byte)brightness;
     }
 
-    private static IReadOnlyList<int> NormalizeQuantity(UniFanLightingProfile profile, IReadOnlyList<int>? quantity)
-    {
-        if (quantity is null || quantity.Count != profile.QuantityGroupCount)
-        {
+    private static IReadOnlyList<int> NormalizeQuantity(UniFanLightingProfile profile, IReadOnlyList<int>? quantity) {
+        if (quantity is null || quantity.Count != profile.QuantityGroupCount) {
             return profile.DefaultQuantity;
         }
 
-        foreach (int value in quantity)
-        {
-            if (value < 0 || value > profile.MaxQuantity)
-            {
+        foreach (int value in quantity) {
+            if (value < 0 || value > profile.MaxQuantity) {
                 return profile.DefaultQuantity;
             }
         }
@@ -280,17 +246,13 @@ internal static class UniFanLightingEncoder
         return quantity;
     }
 
-    private static IReadOnlyList<int> NormalizeMergeOrder(IReadOnlyList<int>? mergeOrder)
-    {
-        if (mergeOrder is null || mergeOrder.Count != DefaultMergeOrder.Length)
-        {
+    private static IReadOnlyList<int> NormalizeMergeOrder(IReadOnlyList<int>? mergeOrder) {
+        if (mergeOrder is null || mergeOrder.Count != DefaultMergeOrder.Length) {
             return DefaultMergeOrder;
         }
 
-        foreach (int value in mergeOrder)
-        {
-            if (value < 0 || value > MergeOrderMax)
-            {
+        foreach (int value in mergeOrder) {
+            if (value < 0 || value > MergeOrderMax) {
                 return DefaultMergeOrder;
             }
         }
@@ -300,14 +262,12 @@ internal static class UniFanLightingEncoder
 
     // Colour output report: {E0, 0x30|port} then each LED as R, B, G (the wire order swaps green
     // and blue). Built by index because the LED count varies; the rest of the 353 bytes stays zero.
-    private static byte[] EncodeColorSetting(int port, RgbColor[] leds)
-    {
+    private static byte[] EncodeColorSetting(int port, RgbColor[] leds) {
         var report = new byte[ColorReportLength];
         report[0] = ReportId;
         report[1] = (byte)(0x30 | (port & 0x0F));
         int offset = 2;
-        foreach (RgbColor led in leds)
-        {
+        foreach (RgbColor led in leds) {
             report[offset] = led.R;
             report[offset + 1] = led.B;
             report[offset + 2] = led.G;
@@ -323,10 +283,8 @@ internal static class UniFanLightingEncoder
 
     // Fan-quantity feature report (7 bytes). Packed families put group in the high nibble and
     // quantity in the low nibble of byte[3]; the others send group+1 (1-based) then quantity.
-    private static byte[] EncodeQuantity(UniFanLightingProfile profile, int group, int quantity)
-    {
-        if (profile.PackQuantityNibbles)
-        {
+    private static byte[] EncodeQuantity(UniFanLightingProfile profile, int group, int quantity) {
+        if (profile.PackQuantityNibbles) {
             return new byte[] { ReportId, LightingCommand, profile.QuantityRegister, (byte)((group << 4) | (quantity & 0x0F)), 0, 0, 0 };
         }
 

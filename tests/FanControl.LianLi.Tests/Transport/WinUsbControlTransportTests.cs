@@ -58,6 +58,19 @@ public class WinUsbControlTransportTests {
         Assert.Contains("WinUsb_SetPipePolicy(control pipe) refused for " + Path + " (error 87)", Assert.Single(_log.Messages));
     }
 
+    // A remembered hub whose stand-in opens it again and again (every refresh and every rebuild opens
+    // a new transport on the process's gate) says the refusal once for the process.
+    [Fact]
+    public void Open_ARefusedControlPipeTimeout_IsLoggedOnceForTheProcess_HoweverOftenItIsOpened() {
+        _api.PipePolicyErrors[0x00] = 87;
+
+        for (int open = 0; open < 4; open++) {
+            using WinUsbControlTransport transport = Open();
+        }
+
+        Assert.Single(_log.Messages, m => m.Contains("WinUsb_SetPipePolicy(control pipe) refused", StringComparison.Ordinal));
+    }
+
     // The setup runs again at every reopen; a hub that keeps refusing the timeout says so once.
     [Fact]
     public void Reopen_ARefusedControlPipeTimeout_IsLoggedOnceForTheDevice() {

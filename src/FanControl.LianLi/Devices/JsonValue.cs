@@ -12,6 +12,14 @@ namespace FanControl.LianLi.Devices;
 /// L-Connect writes. Throws <see cref="FormatException"/> on malformed input.
 /// </summary>
 internal sealed class JsonValue {
+    /// <summary>
+    /// The most values one document may hold; <see cref="Parse"/> throws <see cref="FormatException"/>
+    /// past it. Each value is an object, and a document of a million bare zeros is only 2 MB of text,
+    /// so without it a small file could hold hundreds of megabytes once parsed. L-Connect's documents
+    /// and the plugin's own remembered controllers hold hundreds, a few thousand at most.
+    /// </summary>
+    internal const int MaxValues = 50000;
+
     // Dictionary<string,JsonValue> for objects, List<JsonValue> for arrays, string / double /
     // bool for scalars, null for JSON null. The stored runtime type is the discriminator.
     private readonly object? _value;
@@ -81,6 +89,7 @@ internal sealed class JsonValue {
         private readonly string _text;
         private int _index;
         private int _depth;
+        private int _values;
 
         public Parser(string text) {
             _text = text;
@@ -107,6 +116,10 @@ internal sealed class JsonValue {
             SkipWhitespace();
             if (AtEnd) {
                 throw Error("unexpected end of input");
+            }
+
+            if (++_values > MaxValues) {
+                throw Error("more than " + MaxValues.ToString(CultureInfo.InvariantCulture) + " values");
             }
 
             switch (_text[_index]) {
@@ -258,8 +271,13 @@ internal sealed class JsonValue {
                             throw Error("incomplete \\u escape");
                         }
 
-                        builder.Append((char)int.Parse(
-                            _text.Substring(_index, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                        // TryParse, so the escape's own text never reaches an exception message (and
+                        // from there the log): on .NET 8 and later a failed Parse quotes its input.
+                        if (!int.TryParse(_text.Substring(_index, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int code)) {
+                            throw Error("invalid \\u escape");
+                        }
+
+                        builder.Append((char)code);
                         _index += 4;
                         break;
                     default:

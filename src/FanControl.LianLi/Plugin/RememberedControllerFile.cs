@@ -37,8 +37,7 @@ internal sealed class RememberedControllerFile : IRememberedControllerStore {
     }
 
     /// <summary>The file beside the plugin's log, under the local application data of the account that runs FanControl.</summary>
-    public static RememberedControllerFile Machine => new RememberedControllerFile(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi"));
+    public static RememberedControllerFile Machine => new RememberedControllerFile(PluginDataFolder.Current);
 
     /// <summary>The file the controllers are kept in.</summary>
     public string FilePath => _path;

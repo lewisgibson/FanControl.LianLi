@@ -1,8 +1,12 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Text;
+using System.Threading.Tasks;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Tests.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -20,9 +24,7 @@ public sealed class LConnectFileTests : IDisposable {
     }
 
     public void Dispose() {
-        if (Directory.Exists(_dir)) {
-            Directory.Delete(_dir, recursive: true);
-        }
+        TempDirectory.Delete(_dir);
     }
 
     private string WriteGZip(string content, string name = "doc.0") {
@@ -62,6 +64,39 @@ public sealed class LConnectFileTests : IDisposable {
         }
 
         Assert.Throws<FormatException>(() => LConnectFile.ReadText(path));
+    }
+
+    // The cap is far above any real setting (the largest on a real install is 292 bytes) and low
+    // enough that a few kilobytes on disk cannot expand into hundreds of megabytes of parsed values.
+    [Fact]
+    public void ReadText_ReadsADocumentAtTheCap_AndRefusesOneByteMore() {
+        Assert.Equal(LConnectFile.MaxDecompressedBytes, LConnectFile.ReadText(WriteGZip(new string('a', LConnectFile.MaxDecompressedBytes))).Length);
+
+        FormatException refused = Assert.Throws<FormatException>(() => LConnectFile.ReadText(WriteGZip(new string('a', LConnectFile.MaxDecompressedBytes + 1), "over.0")));
+        Assert.Equal("L-Connect file over.0 decompresses to more than 1048576 bytes.", refused.Message);
+    }
+
+    // A name in L-Connect's folder can be made to resolve to a named pipe, which .NET 8 and later
+    // open like a file: a read of a gzipped document then waited for as long as the pipe's server
+    // kept it open. Anything that is not a file on a disk is refused at once.
+    [WindowsFact]
+    public void ReadText_OnAPipe_IsRefusedAtOnce()
+        => AssertRefusedAtOnce(LConnectFile.ReadText);
+
+    [WindowsFact]
+    public void ReadPlainText_OnAPipe_IsRefusedAtOnce()
+        => AssertRefusedAtOnce(LConnectFile.ReadPlainText);
+
+    private static void AssertRefusedAtOnce(Func<string, string> read) {
+        string name = "lianli-file-" + Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        Task<Exception?> reading = Task.Run(() => Record.Exception(() => read(@"\\.\pipe\" + name)), TestContext.Current.CancellationToken);
+
+        bool finished = reading.Wait(3000, TestContext.Current.CancellationToken);
+        server.Dispose();
+
+        Assert.True(finished, "the read was still waiting on the pipe after 3 s");
+        Assert.Equal("L-Connect file " + name + " is not a file on a disk.", Assert.IsType<IOException>(reading.Result).Message);
     }
 
     [Fact]

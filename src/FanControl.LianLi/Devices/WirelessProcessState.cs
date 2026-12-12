@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace FanControl.LianLi.Devices;
 
 /// <summary>
-/// What the wireless controller keeps for the whole process not for itself, because
+/// What the wireless controller keeps for the whole process, not for itself, because
 /// FanControl builds a new controller on every refresh - each wake, logon and unlock - where
 /// L-Connect's service runs one from start to stop, and does some things only when it starts:
 ///

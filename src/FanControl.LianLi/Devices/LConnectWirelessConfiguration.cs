@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Security;
+using System.Text;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
 
@@ -45,6 +46,18 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
     // RFController.LockDevice and CheckLockAndInitData.
     private const string LockedDevicesFileName = "savedDevices.config";
+
+    // L-Connect binds at most twelve devices to a master, so its locked list never comes near this.
+    // A longer one is not one it wrote, and is treated as no lock rather than a table of thousands.
+    internal const int MaximumLockedDevices = 64;
+
+    // A saved document's member name is shown in the log at most this long. Real ones are RF
+    // addresses, 17 characters with their colons.
+    internal const int MaximumShownNameLength = 64;
+
+    // How many of one document's left-out devices are logged a line each; the rest are counted in
+    // one line. A real document has none.
+    internal const int MaximumProblemLines = 16;
 
     // ConfigFile.BackupPath: L-Connect 2.2.1 writes this mirror of an effect or the locked list
     // before every save of the file itself.
@@ -215,9 +228,17 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
             }
         }
 
+        IReadOnlyList<JsonValue> entries = root.Elements;
+        if (entries.Count > MaximumLockedDevices) {
+            throw new FormatException(string.Format(
+                CultureInfo.InvariantCulture,
+                "The locked list holds {0} devices; L-Connect binds at most twelve to a master, and a list of more than {1} is not one it wrote.",
+                entries.Count,
+                MaximumLockedDevices));
+        }
+
         var locked = new List<WirelessLockedDevice>();
         JsonValue? first = null;
-        IReadOnlyList<JsonValue> entries = root.Elements;
         for (int i = 0; i < entries.Count; i++) {
             string? malformed = MalformedAddress(entries[i], "mac_addr") ?? MalformedAddress(entries[i], "master_mac_addr");
             if (malformed != null) {
@@ -310,7 +331,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
                 // The key came from MemberNames, so the member is there.
                 presentations[NormaliseAddress(key)] = ParsePresentation(data.Member(key)!);
             } catch (FormatException ex) {
-                problems.Add(key + ": " + ex.Message);
+                problems.Add(Shown(key) + ": " + ex.Message);
             }
         }
 
@@ -345,7 +366,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
                 // The key came from MemberNames, so the member is there.
                 presentations[NormaliseAddress(key)] = ParseFanScreens(data.Member(key)!);
             } catch (FormatException ex) {
-                problems.Add(key + ": " + ex.Message);
+                problems.Add(Shown(key) + ": " + ex.Message);
             }
         }
 
@@ -582,6 +603,21 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
         return Convert.FromBase64String(text);
     }
 
+    // A member name from a saved document as the log shows it: cut to MaximumShownNameLength, and a
+    // control character written as its code, so a name can neither fill the log nor break a line.
+    internal static string Shown(string name) {
+        var shown = new StringBuilder();
+        foreach (char c in name.Length > MaximumShownNameLength ? name.Substring(0, MaximumShownNameLength) : name) {
+            if (char.IsControl(c)) {
+                shown.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+            } else {
+                shown.Append(c);
+            }
+        }
+
+        return name.Length > MaximumShownNameLength ? shown.Append("...").ToString() : shown.ToString();
+    }
+
     private static FormatException Missing(string name) => new FormatException("\"" + name + "\" is missing or of the wrong type.");
 
     /// <summary>
@@ -612,9 +648,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
             var problems = new List<string>();
             IReadOnlyDictionary<string, WirelessAioPresentation> presentations = ParsePumpSettings(LConnectFile.ReadText(path), problems);
-            foreach (string problem in problems) {
-                _log.Write("wireless: saved screen settings for " + problem + "; that water block keeps L-Connect's default screen");
-            }
+            WriteProblems(problems, problem => "wireless: saved screen settings for " + problem + "; that water block keeps L-Connect's default screen");
 
             return presentations;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
@@ -632,9 +666,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
             var problems = new List<string>();
             IReadOnlyDictionary<string, WirelessFanScreenPresentation> presentations = ParseFanScreenSettings(LConnectFile.ReadText(path), problems);
-            foreach (string problem in problems) {
-                _log.Write("wireless: saved screen settings for " + problem + "; that group's screens get L-Connect's default entry");
-            }
+            WriteProblems(problems, problem => "wireless: saved screen settings for " + problem + "; that group's screens get L-Connect's default entry");
 
             return presentations;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
@@ -687,6 +719,21 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
                 Report(what, mirror, mirrorEx);
                 return null;
             }
+        }
+    }
+
+    // A line for each of a document's left-out devices, up to MaximumProblemLines, and one counting
+    // the rest: a document is read at every build, and its folder is writable by any local account.
+    private void WriteProblems(List<string> problems, Func<string, string> line) {
+        for (int i = 0; i < problems.Count && i < MaximumProblemLines; i++) {
+            _log.Write(line(problems[i]));
+        }
+
+        if (problems.Count > MaximumProblemLines) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "wireless: {0} more devices' saved screen settings were unusable and left out, without a line each",
+                problems.Count - MaximumProblemLines));
         }
     }
 

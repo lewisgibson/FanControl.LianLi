@@ -277,11 +277,11 @@ public sealed class PluginRuntimeTests {
         };
         var first = new Thread(() => runtime.Persist(new FakeLogger()));
         first.Start();
-        Assert.True(inside.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.True(inside.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
         var second = new Thread(() => runtime.Persist(new FakeLogger()));
         second.Start();
         // The second is blocked - on the save gate, the only place it can wait - not in the store.
-        Assert.True(SpinWait.SpinUntil(() => (second.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => (second.ThreadState & ThreadState.WaitSleepJoin) != 0, TestWait.Eventually));
         Assert.Equal(1, store.MostAtOnce);
 
         release.Set();
@@ -290,6 +290,39 @@ public sealed class PluginRuntimeTests {
 
         Assert.Equal(1, store.MostAtOnce);
         Assert.Equal(2, store.Saves);
+    }
+
+    // A saved file that cannot be read for a long while (another program holding it): every scan,
+    // close and sensor report asks for a save, and the save that is refused says why once, not each time.
+    [Fact]
+    public void Persist_WhileTheFileHasNotBeenRead_SaysSoOnce_NotAtEverySave() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore { UnreadableLoads = 1000 };
+        var runtime = new PluginRuntime(clock, store);
+        var logger = new FakeLogger();
+
+        for (int scan = 0; scan < 100; scan++) {
+            runtime.Restore(logger);
+            runtime.Persist(logger);
+            runtime.Persist(logger);
+        }
+
+        Assert.Equal(0, store.Saves);
+        Assert.Single(logger.Messages, m => m == "remembered controllers not saved: the saved ones have not been read yet");
+    }
+
+    // The lines of the last scan written, kept for the next plugin object's scan to compare with.
+    [Fact]
+    public void LastScan_IsNoneAtFirst_ThenACopyOfTheLinesKept() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+        Assert.Empty(runtime.LastScan);
+
+        var lines = new System.Collections.Generic.List<string> { "a", "b" };
+        runtime.LastScan = lines;
+        lines.Add("c");
+
+        Assert.Equal(new[] { "a", "b" }, runtime.LastScan);
+        Assert.Throws<ArgumentNullException>(() => runtime.LastScan = null!);
     }
 
     // A saved file that could not be read at boot is read again at the next scan, and nothing is
@@ -390,18 +423,28 @@ public sealed class PluginRuntimeTests {
         Assert.False(runtime.IsOwnedBy(ownerB));
     }
 
+    // What follows the stop (the plugin giving up its claim on driving the fans) runs once the owner's
+    // controllers are released, and not at all for an instance that runs nothing.
     [Fact]
     public void StopIfOwnedBy_LeavesAnotherInstancesWorkerRunning() {
         var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
         var device = new FakeFanDevice(new[] { "c0" }, Array.Empty<string>());
         object owner = new object();
         runtime.Start(owner, new IFanDevice[] { device }, new FakeLogger());
+        bool? disposedWhenStopped = null;
 
-        runtime.StopIfOwnedBy(new object());
+        Assert.Throws<ArgumentNullException>(() => runtime.StopIfOwnedBy(owner, null!));
+        Assert.False(runtime.StopIfOwnedBy(new object(), () => disposedWhenStopped = false));
         Assert.False(device.IsDisposed);
+        Assert.Null(disposedWhenStopped);
 
-        runtime.StopIfOwnedBy(owner);
+        Assert.True(runtime.StopIfOwnedBy(owner, () => disposedWhenStopped = device.IsDisposed));
+
+        // The stop waits a bounded time for the loop; a starved one finishes after it, so its end is
+        // waited for rather than assumed.
+        Assert.True(SpinWait.SpinUntil(() => disposedWhenStopped.HasValue, TestWait.Eventually));
         Assert.True(device.IsDisposed);
+        Assert.True(disposedWhenStopped);
     }
 
     [Fact]
@@ -743,15 +786,37 @@ public sealed class PluginRuntimeTests {
 
     [Fact]
     public void Tick_RunsOneTickOfTheRunningWorker_OnTheCallingThread() {
-        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()) { TicksByHandOnly = true };
         var device = new FakeFanDevice("c0");
         runtime.Start(new object(), new IFanDevice[] { device }, new FakeLogger());
-        Assert.True(SpinWait.SpinUntil(() => device.PollCount == 1, TimeSpan.FromSeconds(10))); // the loop's own first tick
 
+        runtime.Tick();
+        Assert.Equal(1, device.PollCount);
         runtime.Tick();
 
         Assert.Equal(2, device.PollCount);
         runtime.Stop();
+    }
+
+    // A test driving the plugin by hand has the worker built without its loops' threads: nothing
+    // ticks but the test, however long it waits, and stopping the worker still releases every
+    // controller, as it does a loop that never started.
+    [Fact]
+    public void TicksByHandOnly_StartsNoLoopThread_AndAStopStillReleasesTheControllers() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()) { TicksByHandOnly = true, WorkerTickIntervalMilliseconds = 1 };
+        var device = new FakeFanDevice("c0");
+        object owner = new object();
+        runtime.Start(owner, new IFanDevice[] { device }, new FakeLogger());
+        runtime.Wake();
+
+        Thread.Sleep(200); // a started loop ticking every millisecond would have polled by now
+        Assert.Equal(0, device.PollCount);
+        bool stopped = false;
+        Assert.True(runtime.StopIfOwnedBy(owner, () => stopped = true));
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref stopped), TestWait.Eventually));
+        Assert.True(device.IsDisposed);
+        Assert.Equal(0, device.PollCount);
     }
 
     [Fact]
@@ -830,7 +895,7 @@ public sealed class PluginRuntimeTests {
 
         for (int day = 0; day < 100 && store.Stored.Any(stored => stored.Key == "gone" && !stored.IsReservation); day++) {
             clock.Advance(TimeSpan.FromHours(14)); // the PC off overnight
-            var runtime = new PluginRuntime(clock, store) { WorkerTickIntervalMilliseconds = int.MaxValue };
+            var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
             runtime.Restore(new FakeLogger());
             runtime.Persist(new FakeLogger());     // the start's scan
             runtime.Start(owner, Array.Empty<IFanDevice>(), new FakeLogger());
@@ -859,7 +924,7 @@ public sealed class PluginRuntimeTests {
 
         for (int session = 0; session < 3000 && store.Stored.Any(stored => stored.Key == "gone" && !stored.IsReservation); session++) {
             clock.Advance(TimeSpan.FromHours(5)); // the PC off between sessions
-            var runtime = new PluginRuntime(clock, store) { WorkerTickIntervalMilliseconds = int.MaxValue };
+            var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
             runtime.Restore(new FakeLogger());
             runtime.Persist(new FakeLogger());     // the start's scan
             runtime.Start(owner, Array.Empty<IFanDevice>(), new FakeLogger());
@@ -886,7 +951,7 @@ public sealed class PluginRuntimeTests {
         var store = new FakeRememberedControllerStore();
         store.Stored.Add(new StoredController("file", Remembered("file", 5), clock.UtcNow));
         store.SavedUtc = clock.UtcNow;
-        var runtime = new PluginRuntime(clock, store) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
         var owner = new object();
         runtime.Restore(new FakeLogger());
         runtime.PersistIfDue(owner, new FakeLogger()); // read, but nothing running: nothing saved
@@ -930,7 +995,7 @@ public sealed class PluginRuntimeTests {
                 new KeyValuePair<string, IFanDevice>("unremembered", unremembered),
             },
             new FakeLogger());
-        Assert.True(SpinWait.SpinUntil(() => answering.PollCount > 0 && silent.PollCount > 0 && fromFile.PollCount > 0 && aroundBuilt.PollCount > 0, 5000));
+        runtime.Tick();
 
         for (int day = 0; day < 40; day++) {
             clock.Advance(TimeSpan.FromDays(1));
@@ -958,7 +1023,7 @@ public sealed class PluginRuntimeTests {
     public void PersistIfDue_WhileTheSavedOnesCouldNotBeRead_SavesNothing_AndSaysNothing() {
         var clock = new FakeClock();
         var store = new FakeRememberedControllerStore { UnreadableLoads = 1 };
-        var runtime = new PluginRuntime(clock, store) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
         var log = new FakeLogger();
         var owner = new object();
         runtime.Restore(new FakeLogger());
@@ -977,7 +1042,7 @@ public sealed class PluginRuntimeTests {
     public void PersistIfDue_SavesAtMostOnceAnInterval_LoggingAFailureOnceAndItsEnd() {
         var clock = new FakeClock();
         var store = new FakeRememberedControllerStore();
-        var runtime = new PluginRuntime(clock, store) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
         var log = new FakeLogger();
         var owner = new object();
         runtime.PersistIfDue(owner, log); // nothing read yet: nothing saved, nothing said
@@ -1004,6 +1069,143 @@ public sealed class PluginRuntimeTests {
         Assert.Equal(2, store.Saves);
         Assert.Equal(new[] { "remembered controllers not saved: simulated failure", "remembered controllers saved again" }, log.Messages);
         runtime.Stop();
+    }
+
+    // FanControl's Update runs PersistIfDue holding the lock over every device it drives. With no
+    // save due it returns at once, even while another thread (a worker remembering a sensor, a late
+    // build) is inside a save, a file write flushed to disk that a stalled disk can hold for seconds.
+    [Fact]
+    public void PersistIfDue_WithNoSaveDue_DoesNotWaitForAnotherThreadsSave() {
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(new FakeClock(), store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(log);
+        runtime.Start(owner, new[] { new KeyValuePair<string, IFanDevice>("a", new FakeFanDevice("c0")) }, log);
+        runtime.Persist(log); // saved just now: nothing is due for a quarter of an hour
+        using var inSave = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        store.DuringSave = () => {
+            inSave.Set();
+            release.Wait();
+        };
+        var saver = new Thread(() => runtime.Persist(log));
+        saver.Start();
+        Assert.True(inSave.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
+
+        var update = new Thread(() => runtime.PersistIfDue(owner, log));
+        update.Start();
+        // Update must return while the other thread's write is still held: one that waited for it
+        // would wait until the release below, which comes only after this bound.
+        bool returnedWhileTheSaveRan = update.Join(TestWait.Eventually);
+
+        release.Set();
+        saver.Join();
+        update.Join();
+        runtime.Stop();
+        Assert.True(returnedWhileTheSaveRan, "PersistIfDue was still blocked behind another thread's save, with no save due");
+        Assert.Equal(2, store.Saves);
+    }
+
+    // A save is due, but another thread is inside one: Update skips its own rather than wait for that
+    // write, since the save in flight is as new as its own would be and starts the interval again.
+    [Fact]
+    public void PersistIfDue_WhileAnotherThreadSaves_SkipsItsOwnSave_WithoutWaiting() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(log);
+        runtime.Start(owner, new[] { new KeyValuePair<string, IFanDevice>("a", new FakeFanDevice("c0")) }, log);
+        using var inSave = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        store.DuringSave = () => {
+            inSave.Set();
+            release.Wait();
+        };
+        var saver = new Thread(() => runtime.Persist(log));
+        saver.Start();
+        Assert.True(inSave.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
+        clock.Advance(PluginRuntime.SaveWhileRunningInterval); // due by the time of the save in flight
+
+        var update = new Thread(() => runtime.PersistIfDue(owner, log));
+        update.Start();
+        // Update must return while the other thread's write is still held: one that waited for it
+        // would wait until the release below, which comes only after this bound.
+        bool returnedWhileTheSaveRan = update.Join(TestWait.Eventually);
+
+        release.Set();
+        saver.Join();
+        update.Join();
+        runtime.Stop();
+        Assert.True(returnedWhileTheSaveRan, "PersistIfDue was still blocked behind another thread's save");
+        Assert.Equal(1, store.Saves);
+        Assert.Empty(log.Messages);
+    }
+
+    // A save is due when Update looks, and another thread saves before Update reaches the gate: the
+    // save that landed starts the interval again, so Update does not write the file a second time.
+    [Fact]
+    public void PersistIfDue_WhenAnotherThreadSavesAfterItFoundASaveDue_DoesNotSaveAgain() {
+        var clock = new FakeClock();
+        var hooked = new ClockWithHook(clock);
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(hooked, store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(log);
+        runtime.Start(owner, new[] { new KeyValuePair<string, IFanDevice>("a", new FakeFanDevice("c0")) }, log);
+        runtime.Persist(log);
+        clock.Advance(PluginRuntime.SaveWhileRunningInterval);
+
+        // Update's first read of the clock is the check that finds the save due, made with the time
+        // of the last save already read; the other thread saves inside that read.
+        hooked.RunOnRead(1, () => {
+            var saver = new Thread(() => runtime.Persist(log));
+            saver.Start();
+            Assert.True(saver.Join(TestWait.Eventually));
+        });
+        runtime.PersistIfDue(owner, log);
+
+        runtime.Stop();
+        Assert.Equal(2, store.Saves);
+    }
+
+    // Restore marks the saved controllers as read, so saves go through again, only inside the lock
+    // that merges them in: a save from another thread while Restore runs (a late build, a stand-in's
+    // adoption, a loop that outlived its stop) either is refused or writes the file with them, never
+    // the memory without them over the file. The file was unreadable at the first Initialize (the
+    // only way a plugin thread runs before it has been read), and that scan built "b". The save is
+    // made from the store's own load, after the file is read and before Restore merges it.
+    [Fact]
+    public void Restore_ASaveFromAnotherThreadWhileItRuns_NeverWritesTheFileWithoutWhatTheFileHeld() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore { UnreadableLoads = 1 };
+        store.Stored.Add(new StoredController("a", Remembered("a", 0), clock.UtcNow));
+        var runtime = new PluginRuntime(clock, store);
+        var log = new FakeLogger();
+        runtime.Restore(log);
+        _ = runtime.Remember("b", Remembered("b", 1));
+        bool savedBetweenReadAndMerge = false;
+        int savesMidRestore = -1;
+        store.AfterRead = () => {
+            store.AfterRead = null;
+            var late = new Thread(() => runtime.Persist(log));
+            late.Start();
+            Assert.True(late.Join(TestWait.Eventually));
+            savesMidRestore = store.Saves;
+            savedBetweenReadAndMerge = true;
+        };
+
+        runtime.Restore(log);
+
+        // The save between the read and the merge was refused, so the file still holds "a".
+        Assert.True(savedBetweenReadAndMerge);
+        Assert.Equal(0, savesMidRestore);
+        Assert.Equal(new[] { "a" }, store.Snapshot().Select(c => c.Key));
+        runtime.Persist(log);
+        Assert.Equal(new[] { "a", "b" }, store.Snapshot().Select(c => c.Key));
     }
 
     // A file an earlier version saved has no time of its own and is aged from its newest controller

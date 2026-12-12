@@ -297,7 +297,7 @@ public class ReconnectingFanDeviceTests {
 
         Assert.False(device.IsConnected);
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => device.IsConnected, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => device.IsConnected, TestWait.Eventually));
         Assert.Equal(1, builds);
     }
 
@@ -312,7 +312,7 @@ public class ReconnectingFanDeviceTests {
         device.Dispose();
         gate.Set();
 
-        Assert.True(SpinWait.SpinUntil(() => built.IsDisposed, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => built.IsDisposed, TestWait.Eventually));
         Assert.False(device.IsConnected);
     }
 
@@ -329,7 +329,7 @@ public class ReconnectingFanDeviceTests {
         gate.Set();
 
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m == "C0 closing a controller rebuilt after shutdown failed: handle gone"), TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m == "C0 closing a controller rebuilt after shutdown failed: handle gone"), TestWait.Eventually));
     }
 
     [Fact]
@@ -583,6 +583,54 @@ public class ReconnectingFanDeviceTests {
     }
 
     // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A remembered hub whose stand-in opens it and then fails its firmware read, alternating with an
+    // open that fails, for an hour: each different reason is written once in the run, however they
+    // take turns, and a firmware reply whose bytes change every attempt writes a few lines at most.
+    [Fact]
+    public void LogVolume_AnHourOfRebuildsFailingForReasonsThatTakeTurns_WritesEachReasonOnce() {
+        var logger = new FakeLogger();
+        var callClock = new FakeDeviceCallClock();
+        var clock = new FakeClock();
+        int attempts = 0;
+        var device = NewDevice(
+            () => {
+                attempts++;
+                if (attempts % 2 == 0) {
+                    throw new IOException("Failed to open WinUSB device at \\\\?\\usb#vid_0cf2&pid_7750 (error 2).");
+                }
+
+                throw new IOException(string.Format(System.Globalization.CultureInfo.InvariantCulture, "the hub answered its firmware read with e0 50 {0:x2}", attempts & 0xff));
+            },
+            logger,
+            clock: callClock);
+        using var loop = new FanControl.LianLi.Worker.ControllerLoop(0, device, logger, 1000, clock);
+
+        LongRun.Run(loop, clock, LongRun.Hour, callClock: callClock);
+
+        Assert.True(attempts > 100);
+        Assert.Equal(FailureTexts.MaximumWritten, logger.Messages.Count(m => m.Contains("reconnect attempt", StringComparison.Ordinal)));
+        Assert.Single(logger.Messages, m => m.EndsWith("failed: Failed to open WinUSB device at \\\\?\\usb#vid_0cf2&pid_7750 (error 2).", StringComparison.Ordinal));
+    }
+
+    // A stand-in past the third of its controller in an hour (the process's budget, as every refresh
+    // makes a new one) writes none of its failures.
+    [Fact]
+    public void AStandInWhoseFailuresAreNotLogged_WritesNoFailure() {
+        var logger = new FakeLogger();
+        var clock = new FakeClock();
+        var window = new RepeatWindow(clock);
+        for (int standIn = 0; standIn < 4; standIn++) {
+            var device = new ReconnectingFanDevice(
+                0, TwoChannels, Array.Empty<FanSpeedDescriptor>(), Array.Empty<TemperatureDescriptor>(),
+                () => throw new IOException("still gone"), logger, work => work(), new FakeDeviceCallClock(), window);
+            device.ApplyPending();
+            device.ApplyPending();
+        }
+
+        Assert.Equal(3, logger.Messages.Count(m => m == "C0 reconnect attempt 1 failed: still gone"));
+        Assert.Equal(3, logger.Messages.Count);
+    }
 
     // A controller the scan could not build, retried on the backoff for an hour, then rebuilt: the
     // first failure and the rebuild are logged, not each attempt.

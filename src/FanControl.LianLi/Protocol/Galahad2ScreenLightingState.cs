@@ -14,11 +14,9 @@ namespace FanControl.LianLi.Protocol;
 /// (<see cref="IsDynamicMode"/>) is one L-Connect recolours every second from a live sensor
 /// reading; the plugin has no such reading, so it carries the flag and leaves the ring alone.
 /// </summary>
-internal sealed class Galahad2ScreenLightingState
-{
+internal sealed class Galahad2ScreenLightingState {
     /// <summary>Create the saved screen-ring state.</summary>
-    public Galahad2ScreenLightingState(int mode, bool isDynamicMode, int speed, int brightness, int direction, IReadOnlyList<RgbColor> colors)
-    {
+    public Galahad2ScreenLightingState(int mode, bool isDynamicMode, int speed, int brightness, int direction, IReadOnlyList<RgbColor> colors) {
         Mode = mode;
         IsDynamicMode = isDynamicMode;
         Speed = speed;

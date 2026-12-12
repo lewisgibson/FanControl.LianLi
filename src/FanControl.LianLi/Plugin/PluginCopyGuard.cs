@@ -50,6 +50,13 @@ internal sealed class PluginCopyGuard {
     // The plugin instance this copy's claim is held for, or null when this copy holds none.
     private object? _owner;
 
+    // Whether the claim was taken with another copy loaded beside this one (DrivesBesideAnotherCopy).
+    private bool _beside;
+
+    // Whether this copy drives without the claim, which another program holds (see TryActivate):
+    // each activation tries to take it again, so the claim is held as soon as it is free.
+    private bool _unclaimed;
+
     // The last decision logged: why this copy is idle, or why it drives while a newer copy is
     // loaded; null when it drives with nothing to say. Each is logged once while it stands, rather
     // than on every refresh, and going back to driving plainly is logged too.
@@ -66,6 +73,11 @@ internal sealed class PluginCopyGuard {
     // (the same build loaded from a second path) would otherwise ask on every pass.
     private bool _refreshForGoneFile;
     private bool _askedForGoneFile;
+
+    // The instance whose last activation found the claim held by another copy, with nothing else
+    // keeping it idle (no copy without the guard running): it takes the fans once the claim frees
+    // (ClaimFreed). Null otherwise.
+    private object? _waiting;
 
     // The winners this copy has already driven beside. Beside one a second time, the winner has had
     // its chance to remove this copy and has not: it is disabled, or the rename was refused.
@@ -140,7 +152,8 @@ internal sealed class PluginCopyGuard {
             }
 
             if (Claim(owner)) {
-                Watch(own, others.Count > 0);
+                _beside = others.Count > 0;
+                Watch(own, _beside);
                 return Active(
                     own,
                     ownWins
@@ -154,11 +167,30 @@ internal sealed class PluginCopyGuard {
                     log);
             }
 
+            // The claim is held with no other copy loaded, and no copy in this process has ever
+            // tried to take it: another program created the name first. Staying idle would leave
+            // the fans undriven until FanControl restarts, so this copy drives without it, as a
+            // lone copy that cannot check for another drives.
+            if (others.Count == 0 && !_claim.MayBeHeldByACopy()) {
+                _owner = owner;
+                _unclaimed = true;
+                _beside = false;
+                Watch(own, beside: false);
+                return Active(
+                    own,
+                    "this copy of the plugin (" + own.ToString() + ") drives the fans: the name it claims to keep a second copy idle is held by another program, "
+                        + "not a copy of the plugin, and no other copy is loaded",
+                    log);
+            }
+
             // Another copy holds the claim. One whose file is still there after the renames could
             // not be removed, and starts first on every refresh, so it keeps the fans.
             PluginCopy? driving = ownWins ? StillThere(others) : null;
 
-            return Idle(
+            // Idle only while the claim is held: a copy still closing (its loops inside a device
+            // call keep it until they return) lets it go with nothing to refresh FanControl, so the
+            // newest copy watches for that (ClaimFreed).
+            bool idle = Idle(
                 others.Count == 0
                     ? "this copy of the plugin (" + own.ToString() + ") stays idle: another copy in this FanControl process is already driving the fans. "
                         + "Keep only one Lian Li plugin DLL in FanControl's Plugins folder"
@@ -170,6 +202,38 @@ internal sealed class PluginCopyGuard {
                                 + "It takes over at FanControl's next refresh, or straight away if FanControl is restarted"
                             : loser,
                 log);
+            // The newest copy waits for the claim; a loser leaves the fans to the newer copy holding it.
+            _waiting = ownWins ? owner : null;
+            return idle;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="owner"/> is idle only because another copy holds the claim, so it
+    /// watches for the claim to free (<see cref="ClaimFreed"/>).
+    /// </summary>
+    public bool WaitsForClaim(object owner) {
+        lock (_sync) {
+            return ReferenceEquals(_waiting, owner);
+        }
+    }
+
+    /// <summary>
+    /// Whether the claim <paramref name="owner"/> was left idle for, held by another copy, is free
+    /// now: taken and given straight back inside the guard's lock, so no copy of this assembly can
+    /// take it in between. False for an instance not waiting for it (one that drives, or is idle for
+    /// another reason), and once another instance of this copy has activated since.
+    /// </summary>
+    public bool ClaimFreed(object owner) {
+        lock (_sync) {
+            // While an instance waits, no instance of this copy holds the claim: one that took it since
+            // would have ended the wait (Active), so a take here never takes this copy's own claim.
+            if (!ReferenceEquals(_waiting, owner) || !_claim.TryTake()) {
+                return false;
+            }
+
+            _claim.Release();
+            return true;
         }
     }
 
@@ -205,6 +269,19 @@ internal sealed class PluginCopyGuard {
         }
     }
 
+    /// <summary>
+    /// Whether <paramref name="owner"/> holds the claim with another copy of the plugin loaded beside
+    /// this one. Such an instance must register at least one sensor: FanControl closes only an
+    /// instance that registered one, and hears its refresh only then, so one that registered nothing
+    /// would hold the claim for good once the other copy had renamed its file away, and that copy
+    /// would stay idle until FanControl was restarted.
+    /// </summary>
+    public bool DrivesBesideAnotherCopy(object owner) {
+        lock (_sync) {
+            return _beside && ReferenceEquals(_owner, owner);
+        }
+    }
+
     // The claim lives as long as the process, as this guard does: it holds a handle only while this
     // copy is active, and Release (from the plugin's Close) closes it, so nothing disposes it.
     private static PluginCopyGuard ForCurrentProcess() {
@@ -217,11 +294,12 @@ internal sealed class PluginCopyGuard {
     // Another instance of this copy taking over from the one that holds the claim keeps it: it is
     // the same copy, and FanControl may initialise the new instance before it closes the old.
     private bool Claim(object owner) {
-        if (_owner is null && !_claim.TryTake()) {
+        if ((_owner is null || _unclaimed) && !_claim.TryTake()) {
             return false;
         }
 
         _owner = owner;
+        _unclaimed = false;
         return true;
     }
 
@@ -232,9 +310,12 @@ internal sealed class PluginCopyGuard {
 
         _claim.Release();
         _owner = null;
+        _beside = false;
+        _unclaimed = false;
     }
 
     private bool Active(PluginCopy own, string? note, ILog log) {
+        _waiting = null;
         if (!string.Equals(note, _reported, StringComparison.Ordinal)) {
             log.Write(note ?? "this copy of the plugin (" + own.ToString() + ") now drives the fans");
             _reported = note;
@@ -245,6 +326,7 @@ internal sealed class PluginCopyGuard {
 
     private bool Idle(string reason, ILog log) {
         Unclaim();
+        _waiting = null;
         _watchedFile = null;
         _refreshForGoneFile = false;
         if (!string.Equals(reason, _reported, StringComparison.Ordinal)) {

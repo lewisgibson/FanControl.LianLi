@@ -732,6 +732,28 @@ public class TlFanControllerTests {
         LongRun.AssertLines(LongRun.RunLogDayLines(firstRuns, "T0", "rpm 0/0: implausible rpm 50000"), LongRun.Since(log, startup));
     }
 
+    // FanControl refreshing again and again builds the hub again each time: the first speeds of its
+    // first three builds in an hour are logged, a fourth's go out without a line, and a logged
+    // reconnect of that build logs them again.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedsWithoutALine_UntilALoggedReconnect() {
+        var (_, transport, clock, log) = NewAnsweringController();
+        var budgets = new LogBudgets();
+        TlFanController? built = null;
+        for (int build = 0; build < 4; build++) {
+            built = new TlFanController(0, transport, clock, log, budgets);
+            built.SetTarget(0, 50);
+            built.ApplyPending();
+            clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(3, log.Messages.Count(m => m.StartsWith("Set T0:", StringComparison.Ordinal)));
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 1;
+        built!.ApplyPending();
+        Assert.Equal(4, log.Messages.Count(m => m.StartsWith("Set T0:", StringComparison.Ordinal)));
+    }
+
     // A device that comes back a fourth time inside an hour is set up and sent its speeds again as
     // before, but neither the reconnect nor the speeds are logged: the loop sums up a device that
     // keeps coming back. One that comes back once fewer than three are in the hour before is logged again.

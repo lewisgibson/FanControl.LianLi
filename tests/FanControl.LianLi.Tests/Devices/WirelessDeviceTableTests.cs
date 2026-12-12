@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
@@ -137,6 +138,29 @@ public sealed class WirelessDeviceTableTests {
         Assert.True(twelfth.IsRefused);
         Assert.False(twelfth.IsBound);
         Assert.Single(log.Messages, m => m.Contains("W3:a0000000000c names this master but 11 devices already do"));
+    }
+
+    // The radio protocol is not authenticated: a receiver or a neighbour reporting a stream of new
+    // addresses naming this master wrote one refusal line for each. They share one budget now, kept
+    // under one subject for the whole table, so a stream of them costs its first three lines.
+    [Fact]
+    public void Apply_RefusalsOfManyNewAddresses_ShareOneBudget() {
+        var log = new FakeLogger();
+        var asked = new Dictionary<string, int>();
+        var table = new WirelessDeviceTable(3, log, (subject, line) => {
+            asked.TryGetValue(subject + "/" + line, out int count);
+            asked[subject + "/" + line] = count + 1;
+            return count < 3;
+        });
+        FakeWirelessRecord[] bound = Enumerable.Range(1, 11).Select(i => Rec(i, receiver: (byte)i)).ToArray();
+        Read(table, bound);
+
+        for (int invented = 12; invented < 40; invented++) {
+            Read(table, bound.Append(Rec(invented, receiver: (byte)invented)).ToArray());
+        }
+
+        Assert.Equal(3, log.Messages.Count(m => m.Contains("names this master but 11 devices already do")));
+        Assert.Equal(28, asked["any device/refused"]);
     }
 
     // A bound device counts down even while bound, so it can be dropped; the refused device is then
@@ -476,6 +500,7 @@ public sealed class WirelessDeviceTableTests {
         var (table, _) = NewTable();
 
         Assert.Throws<ArgumentNullException>(() => new WirelessDeviceTable(0, null!));
+        Assert.Throws<ArgumentNullException>(() => new WirelessDeviceTable(0, new FakeLogger(), null!));
         Assert.Throws<ArgumentNullException>(() => table.Find(null!));
         Assert.Throws<ArgumentNullException>(() => table.Apply(null, null!, 0));
         Assert.Throws<ArgumentNullException>(() => WirelessDeviceTable.IsClockDrifted(null!));

@@ -34,6 +34,12 @@ internal sealed class WindowsHidApi : IHidApi, IHidOverlappedApi {
     // with a deadline of its own instead of inside the driver.
     private const uint FileFlagOverlapped = 0x40000000;
 
+    // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION. A remembered controller is opened by the path
+    // saved in remembered-controllers.json; were that path ever a named pipe's, its server could ask
+    // to act as this process (SYSTEM, in FanControl's service). With these the most it gets is to
+    // identify the caller. A device's driver ignores them, so a real controller opens as before.
+    private const uint IdentifyOnly = 0x00110000;
+
     // HIDP_STATUS_SUCCESS: HidP_GetCaps returns an NTSTATUS-style code, not a Win32 BOOL.
     private const int HidpStatusSuccess = 0x00110000;
 
@@ -108,7 +114,7 @@ internal sealed class WindowsHidApi : IHidApi, IHidOverlappedApi {
             FileShareRead | FileShareWrite,
             IntPtr.Zero,
             OpenExisting,
-            flags,
+            flags | IdentifyOnly,
             IntPtr.Zero);
         if (opened.IsInvalid) {
             error = Marshal.GetLastWin32Error();

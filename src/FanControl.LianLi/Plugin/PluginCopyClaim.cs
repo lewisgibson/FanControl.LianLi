@@ -14,6 +14,13 @@ namespace FanControl.LianLi.Plugin;
 internal sealed class PluginCopyClaim : IPluginCopyClaim, IDisposable {
     private readonly string _name;
 
+    // This claim's mark in the process's environment, which every copy in the process shares
+    // whatever assembly or application domain it is in, and which no other process can write. Set
+    // before every take and never cleared, so a claim that finds the semaphore held can tell a copy
+    // that holds it (or is about to) from another program that created the name first: the name has
+    // no prefix, and any process may create it before the plugin does.
+    private readonly string _mark;
+
     // Held only while the claim is: closing the last handle to a named semaphore destroys it, so a
     // copy that is not driving anything keeps no kernel object open.
     private Semaphore? _held;
@@ -25,6 +32,7 @@ internal sealed class PluginCopyClaim : IPluginCopyClaim, IDisposable {
         }
 
         _name = name;
+        _mark = name + "." + Guid.NewGuid().ToString("N");
     }
 
     /// <summary>The name every copy of the plugin in process <paramref name="processId"/> claims.</summary>
@@ -36,6 +44,7 @@ internal sealed class PluginCopyClaim : IPluginCopyClaim, IDisposable {
             return true;
         }
 
+        Environment.SetEnvironmentVariable(_mark, "1");
         var semaphore = new Semaphore(1, 1, _name);
         if (!semaphore.WaitOne(0)) {
             semaphore.Dispose();
@@ -55,6 +64,20 @@ internal sealed class PluginCopyClaim : IPluginCopyClaim, IDisposable {
         _held.Release();
         _held.Dispose();
         _held = null;
+    }
+
+    /// <inheritdoc />
+    public bool MayBeHeldByACopy() {
+        string prefix = _name + ".";
+        foreach (object key in Environment.GetEnvironmentVariables().Keys) {
+            string variable = (string)key;
+            if (variable.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(variable, _mark, StringComparison.OrdinalIgnoreCase)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Give the claim up if it is held. Safe to call more than once.</summary>

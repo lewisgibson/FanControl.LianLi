@@ -63,15 +63,15 @@ public sealed class FlexReceiverControllerTests {
         public List<FlexReceiverChange> Changes { get; } = new List<FlexReceiverChange>();
 
         /// <summary>A receiver identified and settled, as the plugin builds one.</summary>
-        public FlexReceiverController Build(FlexReceiverFamily family = FlexReceiverFamily.TlFlex, int index = 0) {
-            FlexReceiverController controller = Identify(family, index);
+        public FlexReceiverController Build(FlexReceiverFamily family = FlexReceiverFamily.TlFlex, int index = 0, LogBudgets? budgets = null) {
+            FlexReceiverController controller = Identify(family, index, budgets);
             controller.SettleOwnership();
             return controller;
         }
 
         /// <summary>A receiver identified but not yet settled: what a scan has while it waits for the wireless pair.</summary>
-        public FlexReceiverController Identify(FlexReceiverFamily family = FlexReceiverFamily.TlFlex, int index = 0) {
-            var controller = new FlexReceiverController(index, Transport, family, Clock, Logger, State);
+        public FlexReceiverController Identify(FlexReceiverFamily family = FlexReceiverFamily.TlFlex, int index = 0, LogBudgets? budgets = null) {
+            var controller = new FlexReceiverController(index, Transport, family, Clock, Logger, State, budgets);
             controller.Changed += (_, change) => Changes.Add(change);
             return controller;
         }
@@ -521,10 +521,11 @@ public sealed class FlexReceiverControllerTests {
 
         rig.Transport.ReplyFor = _ => new byte[] { 0x13, 1 };
         IOException refused = Assert.Throws<IOException>(controller.ApplyPending);
-        Assert.Equal("a1b2c3d4e5f6 refused the speed write: reply 13 01", refused.Message);
+        Assert.Equal("a1b2c3d4e5f6 refused the speed write", refused.Message);
+        Assert.Contains("F0:a1b2c3d4e5f6 refused a speed write with reply 13 01 (said once)", rig.Logger.Messages);
 
         rig.Transport.ReplyFor = _ => new byte[] { 0x12, 0 };
-        Assert.Contains("reply 12 00", Assert.Throws<IOException>(controller.ApplyPending).Message);
+        Assert.Equal("a1b2c3d4e5f6 refused the speed write", Assert.Throws<IOException>(controller.ApplyPending).Message);
 
         rig.Transport.ReplyFor = _ => SpeedTaken;
         controller.ApplyPending();
@@ -848,6 +849,83 @@ public sealed class FlexReceiverControllerTests {
         Assert.Equal(new[] { FlexReceiverChange.AnotherReceiverAnswered }, rig.Changes);
     }
 
+    // A receiver that answers every speed with a reply whose second byte counts up, all day, through
+    // the worker's loop: the refusal's text is fixed and its bytes are said once for the process, so
+    // the run writes one failure line, not one a tick.
+    [Fact]
+    public void LogVolume_ADayOfSpeedRepliesWhoseBytesChangeEveryTick_WritesTheRefusalOnce() {
+        Rig rig = NewRig(Status(2, 1, 1));
+        FlexReceiverController controller = rig.Build();
+        controller.SetTarget(0, 40);
+        byte counter = 0;
+        byte[] status = Status(2, 1, 1);
+        rig.Transport.ReplyFor = written => written[0] == 0x12 ? status : new byte[] { 0x13, ++counter == 0 ? (byte)1 : counter };
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+
+        LongRun.Run(loop, rig.Clock, LongRun.Day);
+
+        Assert.Equal(
+            new[] {
+                "F0:a1b2c3d4e5f6 refused a speed write with reply 13 01 (said once)",
+                "apply err C0: a1b2c3d4e5f6 refused the speed write",
+            },
+            rig.Lines.Where(m => !m.StartsWith("Set F0", StringComparison.Ordinal)));
+    }
+
+    // Two receivers in range whose records name this master on one read and another on the next:
+    // the chain flips hands every second all day. What a write is decided on follows every read, but
+    // the lines saying so are written for the first three flips each way and then not while the flips
+    // keep coming (being the radio's is no failure, so nothing is summed up as one), and the plugin is
+    // told of the first changes at once and then of none (no refresh per flip) until new hands have
+    // held for a minute.
+    [Fact]
+    public void LogVolume_AChainThatChangesHandsEveryRead_AllDay_WritesThreeLinesEachWay_AndIsReportedAFewTimes() {
+        Rig rig = NewRig(Status(2, 1000, 1000));
+        FlexReceiverController controller = rig.Build();
+        controller.SetTarget(0, 40);
+        using var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        loop.Tick();
+        int startup = rig.Logger.Messages.Count;
+
+        LongRun.Run(loop, rig.Clock, LongRun.Day, tick => {
+            if (tick % 2 == 0) {
+                rig.RadioTakes();
+            } else {
+                rig.RadioLetsGo();
+            }
+        });
+
+        IReadOnlyList<string> lines = LongRun.Since(rig.Logger, startup);
+        Assert.Equal(3, lines.Count(m => m.EndsWith("is now bound to the L-Wireless controller's master, which drives it; nothing more is sent over USB", StringComparison.Ordinal)));
+        Assert.Equal(3, lines.Count(m => m.EndsWith("is no longer bound to the L-Wireless controller's master; driven over USB", StringComparison.Ordinal)));
+        Assert.Equal(6, lines.Count);
+        FlexReceiverChange[] told = {
+            FlexReceiverChange.TakenByRadio, FlexReceiverChange.ReleasedByRadio, FlexReceiverChange.TakenByRadio, FlexReceiverChange.ReleasedByRadio,
+        };
+        Assert.Equal(told, rig.Changes);
+
+        // The flips stop with the radio holding the chain: once that has held for a minute the plugin
+        // is told.
+        rig.RadioTakes();
+        LongRun.Run(loop, rig.Clock, 59);
+        Assert.Equal(told, rig.Changes);
+        LongRun.Run(loop, rig.Clock, 2);
+        Assert.Equal(told.Append(FlexReceiverChange.TakenByRadio), rig.Changes);
+    }
+
+    // The said-once lines are said once for the process, not once for each controller a refresh
+    // builds: a receiver that does not echo the status command says so at its first build only.
+    [Fact]
+    public void TheStatusThatDoesNotEcho_IsSaidOnceForTheProcess_NotAtEveryBuild() {
+        Rig rig = NewRig(Status(Mac, new byte[] { 51, 51, 0, 0 }, 2, 0x00, 900, 910));
+
+        for (int build = 0; build < 4; build++) {
+            rig.Build();
+        }
+
+        Assert.Single(rig.Logger.Messages, m => m.Contains("not its echo", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void PollRpm_WhenTheWirelessControllerTakesTheChain_StopsWriting_AndReportsTheChange() {
         Rig rig = NewRig(Status(2, 1000, 1000));
@@ -1058,6 +1136,50 @@ public sealed class FlexReceiverControllerTests {
         Assert.True(rig.Transport.Writes.Count(w => w[0] == 0x13) >= LongRun.Day / 15); // the refresh re-sent all day
     }
 
+    // Bound to the wireless kit, or on the sync box's slot, is a state an owner lives in for weeks,
+    // not a failure. Built again and again in an hour on the process's budgets (the kit's check-ins at
+    // start, a wake, a manual refresh), the chain says so at its first three builds, then nothing: no
+    // line at a later build, none an hour all day, and none when the controller is closed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LogVolume_AChainLeftToTheRadioOrOnTheSyncBox_BuiltFiveTimesInAnHour_WritesNothingAfterTheThirdBuild_AllDayOrAtClose(bool radio) {
+        Rig rig = NewRig(radio ? Status(2, 1000, 1000) : SyncBoxStatus(0xF0, 900, 910));
+        if (radio) {
+            rig.RadioTakes();
+        }
+
+        var budgets = new LogBudgets();
+        string stateLine = radio
+            ? "F0:a1b2c3d4e5f6 is bound to the L-Wireless controller's master, which drives it; left to the radio, with no sensors of its own"
+            : "F0:a1b2c3d4e5f6 reports receiver slot 0xf0, the ARGB sync box's: *";
+        FlexReceiverController controller = rig.Build(budgets: budgets);
+        for (int build = 1; build < 3; build++) {
+            rig.Clock.Advance(TimeSpan.FromMinutes(5));
+            controller = rig.Build(budgets: budgets);
+        }
+
+        IReadOnlyList<string> builds = rig.Lines.Where(m => !m.StartsWith("Set F0", StringComparison.Ordinal)).ToList();
+        LongRun.AssertLines(new[] { stateLine, stateLine, stateLine }, builds);
+        int startup = rig.Logger.Messages.Count;
+
+        for (int build = 3; build < 5; build++) {
+            rig.Clock.Advance(TimeSpan.FromMinutes(5));
+            controller = rig.Build(budgets: budgets);
+        }
+
+        var loop = new ControllerLoop(0, controller, rig.Logger, 1000, rig.Clock);
+        controller.SetTarget(0, 50);
+        LongRun.Run(loop, rig.Clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(0, duty);
+            }
+        });
+        loop.Dispose();
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(rig.Logger, startup));
+    }
+
     // A day of status replies whose bytes change from read to read - never echoing, naming a different
     // address at every read, or naming none - writes each kind of refusal once, the first refused
     // reply's bytes once, and the recovery once.
@@ -1240,7 +1362,7 @@ public sealed class FlexReceiverControllerTests {
         controller.SetTarget(0, 50);
 
         clock.Advance(TimeSpan.FromSeconds(1));
-        Assert.Equal("a1b2c3d4e5f6 refused the speed write: reply 12 a1", Assert.Throws<IOException>(controller.ApplyPending).Message);
+        Assert.Equal("a1b2c3d4e5f6 refused the speed write", Assert.Throws<IOException>(controller.ApplyPending).Message);
         controller.PollRpm();
         clock.Advance(TimeSpan.FromSeconds(1));
         controller.ApplyPending();
@@ -1445,6 +1567,25 @@ public sealed class FlexReceiverControllerTests {
             firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
         }
         LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device write failure"), LongRun.Since(rig.Logger, startup));
+    }
+
+    // FanControl refreshing again and again builds the receiver again each time: its first speed is
+    // logged for its first three builds in an hour, and a fourth's goes out without a line.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedWithoutALine() {
+        Rig rig = NewRig(Status(2, 1, 1));
+        var budgets = new LogBudgets();
+        for (int build = 0; build < 4; build++) {
+            var built = new FlexReceiverController(0, rig.Transport, FlexReceiverFamily.TlFlex, rig.Clock, rig.Logger, rig.State, budgets);
+            built.SettleOwnership();
+            built.SetTarget(0, 40);
+            rig.Transport.Clear();
+            built.ApplyPending();
+            Assert.Contains(rig.Transport.Writes, w => w[0] == 0x13); // the speed went out
+            rig.Clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(3, rig.Lines.Count(m => m.StartsWith("Set F0:", StringComparison.Ordinal)));
     }
 
     // A receiver that comes back again within an hour of its last reconnect is identified and sent

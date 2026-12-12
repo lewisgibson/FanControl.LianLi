@@ -9,7 +9,7 @@ namespace FanControl.LianLi.Transport;
 
 /// <summary>
 /// Every bounded device call goes through here, keyed by the device it reaches, so that a device that
-/// stays wedged costs at most one stuck thread , not one per retry. A call the bound gave up on
+/// stays wedged costs at most one stuck thread, not one per retry. A call the bound gave up on
 /// is abandoned to its thread (see <see cref="BoundedDeviceCall"/>), and the cancels it sends usually
 /// unwind it within milliseconds - but a CreateFile or configuration manager call blocked inside the
 /// kernel may never return, and the reopen backoffs, the stand-in rebuilds and the host's retried
@@ -52,9 +52,48 @@ internal sealed class DeviceCallGate {
         _lock = stuck.Lock;
         _stuck = stuck.Devices;
         _claimed = stuck.Claimed;
+        _process = stuck;
     }
 
     private readonly HashSet<string> _claimed;
+
+    // The device state shared with the gates of later plugin objects: the lines said once per device
+    // and each device's reopen log.
+    private readonly StuckCalls _process;
+
+    // How many lines are said once and reopen logs kept, at most: far more than any machine's
+    // devices need, so a bug that made a new key per call costs memory only up to this.
+    internal const int MaximumKept = 256;
+
+    /// <summary>
+    /// Whether the line <paramref name="key"/> (it names its device) is to be written now: true the
+    /// first time the process asks for it, so a device opened again by every refresh says it once.
+    /// False for any new key once <see cref="MaximumKept"/> have been said.
+    /// </summary>
+    public bool NoteOnce(string key) {
+        lock (_lock) {
+            return _process.Notes.Count < MaximumKept && _process.Notes.Add(key);
+        }
+    }
+
+    /// <summary>
+    /// The reopen log of <paramref name="devicePath"/>, shared with every transport the process opens
+    /// on it, so the count of its reopens in the hour outlives the transport a refresh replaces.
+    /// </summary>
+    public ReopenSchedule.ReopenLog ReopenLogOf(string devicePath) {
+        lock (_lock) {
+            if (_process.Reopens.TryGetValue(devicePath, out ReopenSchedule.ReopenLog? reopens)) {
+                return reopens;
+            }
+
+            reopens = new ReopenSchedule.ReopenLog();
+            if (_process.Reopens.Count < MaximumKept) {
+                _process.Reopens[devicePath] = reopens;
+            }
+
+            return reopens;
+        }
+    }
 
     /// <summary>
     /// Claim <paramref name="device"/> for one owner: false when another in this process holds it.
@@ -89,7 +128,10 @@ internal sealed class DeviceCallGate {
     public static DeviceCallGate ForProcess(IDeviceCallRunner runner, IDeviceCallClock clock, ILog log)
         => new DeviceCallGate(runner, clock, log, StuckCalls.Process);
 
-    /// <summary>The calls given up on that have not returned, by device; one per process, or one per gate in a test.</summary>
+    /// <summary>
+    /// The calls given up on that have not returned, by device, and the rest of the device state that
+    /// has to outlive a plugin object; one per process, or one per gate in a test.
+    /// </summary>
     internal sealed class StuckCalls {
         /// <summary>This process's.</summary>
         public static StuckCalls Process { get; } = new StuckCalls();
@@ -100,6 +142,13 @@ internal sealed class DeviceCallGate {
 
         /// <summary>The device paths an owner has open.</summary>
         public HashSet<string> Claimed { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The lines said once for the process (<see cref="NoteOnce"/>).</summary>
+        public HashSet<string> Notes { get; } = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>Each device's reopen log (<see cref="ReopenLogOf"/>).</summary>
+        public Dictionary<string, ReopenSchedule.ReopenLog> Reopens { get; } =
+            new Dictionary<string, ReopenSchedule.ReopenLog>(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>The clock the gate times stuck calls on, which the transports' reopen schedules share.</summary>

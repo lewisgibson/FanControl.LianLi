@@ -86,6 +86,38 @@ public sealed class JsonValueTests {
         Assert.Throws<FormatException>(() => JsonValue.Parse(json));
     }
 
+    // A document of a few million bare zeros is a few megabytes of text, and was hundreds of
+    // megabytes once parsed (an 8 MiB one held 235 MB when Parse returned). The count of values is
+    // capped far above any real document, with the usual FormatException.
+    [Fact]
+    public void Parse_AtMostMaxValues_IsRead_AndOneMoreThrows() {
+        string atTheCap = "[" + string.Join(",", Enumerable.Repeat("0", JsonValue.MaxValues - 1)) + "]";
+        string overTheCap = "[" + string.Join(",", Enumerable.Repeat("0", JsonValue.MaxValues)) + "]";
+
+        Assert.Equal(JsonValue.MaxValues - 1, JsonValue.Parse(atTheCap).Elements.Count);
+        Assert.Contains("more than 50000 values", Assert.Throws<FormatException>(() => JsonValue.Parse(overTheCap)).Message);
+    }
+
+    [Fact]
+    public void Parse_AnEightMebibyteDocument_IsRefusedWithoutHoldingItsValues() {
+        string text = "[" + string.Concat(Enumerable.Repeat("0,", (4 * 1024 * 1024) - 1)) + "0]";
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.Throws<FormatException>(() => JsonValue.Parse(text));
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        Assert.True(allocated < 16L * 1024 * 1024, "parsing allocated " + allocated + " bytes");
+    }
+
+    // A \u escape that is not hex is refused in the parser's own words: on .NET 8 and later a failed
+    // int.Parse quotes its input, which could carry a line break into the log.
+    [Fact]
+    public void Parse_ANonHexUnicodeEscape_IsRefusedWithoutQuotingIt() {
+        FormatException refused = Assert.Throws<FormatException>(() => JsonValue.Parse("\"\\u\r\nZZ\""));
+
+        Assert.Equal("Invalid JSON at position 3: invalid \\u escape.", refused.Message);
+    }
+
     [Fact]
     public void Parse_DecodesEveryEscape() {
         JsonValue value = JsonValue.Parse("\"\\/ \\b \\f \\n \\r \\t \\u0041\"");

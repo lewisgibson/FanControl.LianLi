@@ -24,10 +24,17 @@ internal sealed class DeviceCatalog {
     internal const int UniVendorId = 0x0CF2;
     private const int CommandPacketVendorId = 0x0416;
 
+    // Uni product ids the plugin also names outside this table: the SL-Infinity and SL-Infinity N
+    // share a lighting encoder, the N is numbered after every other controller, and the Strimer Plus
+    // is lighting-only.
+    internal const int SlInfinityProductId = 0xA102;
+    internal const int SlInfinityNProductId = 0x5254;
+    internal const int StrimerPlusProductId = 0xA200;
+
     // 0x0416 product ids. The Galahad ships in two SKUs (performance / regular) on distinct pids.
-    private const int TlFanProductId = 0x7372;
-    private const int Galahad2PerformanceProductId = 0x7371;
-    private const int Galahad2RegularProductId = 0x7373;
+    internal const int TlFanProductId = 0x7372;
+    internal const int Galahad2PerformanceProductId = 0x7371;
+    internal const int Galahad2RegularProductId = 0x7373;
 
     // Galahad II Vision (0x7391/0x7395) and HydroShift LCD (0x7398/0x7399/0x739A) are AIOs that speak
     // the SAME 64-byte command packet as the Galahad II Trinity: handshake 0x81, SetPump 0x8A, SetFan
@@ -58,8 +65,8 @@ internal sealed class DeviceCatalog {
         {
             { 0xA100, sl },         // Uni SL
             { 0xA101, al },         // Uni AL
-            { 0xA102, slInfinity }, // Uni SL-Infinity
-            { 0x5254, slInfinity }, // Uni SL-Infinity N - L-Connect drives it as an SL-Infinity, firmware upgrade aside
+            { SlInfinityProductId, slInfinity }, // Uni SL-Infinity
+            { SlInfinityNProductId, slInfinity }, // Uni SL-Infinity N - L-Connect drives it as an SL-Infinity, firmware upgrade aside
             { 0xA103, slV2 },       // Uni SL v2
             { 0xA104, alV2 },       // Uni AL v2
             { 0xA105, slV2 },       // Uni SL v2 (alternate pid)
@@ -74,7 +81,7 @@ internal sealed class DeviceCatalog {
         CommandPacketProductIds = new[] { TlFanProductId }.Concat(Galahad2ProductIds).ToArray();
 
         // Lighting-only products (no fan protocol) the Lighting build still locates to drive RGB.
-        LightingProductIds = new[] { 0xA200 }; // Strimer Plus
+        LightingProductIds = new[] { StrimerPlusProductId };
 
         // The L-Wireless dongles: a transmitter and a receiver, each its own USB (WinUSB) device,
         // built together into one wireless controller.

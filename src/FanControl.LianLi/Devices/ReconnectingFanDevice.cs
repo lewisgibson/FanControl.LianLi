@@ -31,12 +31,19 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
     private readonly DoublingBackoff _backoff;
 
     private readonly object _lock = new object();
-    private readonly int[] _target;          // commanded duty %, -1 = unassigned, forwarded on build
+    private readonly int[] _target;          // commanded duty %, or ChannelWriteDecision.Unassigned, forwarded on build
     private Connection? _connection;         // null until the controller has been rebuilt
     private readonly Action<ThreadStart> _runInBackground;
     private Func<bool>? _reconnectReplay;
     private int _attempts;
-    private string? _lastFailure;            // the last rebuild failure logged, so a repeat of it is not
+    // The rebuild failures written, so each different one is written once however they take turns
+    // (an open that fails and a firmware reply whose bytes change), and whether they are written at
+    // all: decided at the first failure by _failureRuns, so a remembered controller stood in for by
+    // every refresh writes the failures of its first three stand-ins in an hour. Rebuilds run one at
+    // a time, each handing over to the next under _lock.
+    private readonly FailureTexts _failures = new FailureTexts();
+    private readonly RepeatWindow? _failureRuns;
+    private bool? _failuresLogged;
     private bool _building;
     private bool _disposed;
 
@@ -46,14 +53,16 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         IReadOnlyList<FanSpeedDescriptor> fanSpeeds,
         IReadOnlyList<TemperatureDescriptor> temperatures,
         Func<IFanDevice> build,
-        ILog log)
-        : this(index, channels, fanSpeeds, temperatures, build, log, StartThread, StopwatchDeviceCallClock.Instance) {
+        ILog log,
+        RepeatWindow? failureRuns = null)
+        : this(index, channels, fanSpeeds, temperatures, build, log, StartThread, StopwatchDeviceCallClock.Instance, failureRuns) {
     }
 
     /// <summary>
     /// As the public constructor, with the way a rebuild is run in the background and the clock the
     /// rebuilds are timed on supplied; a test runs it inline and moves the clock to see each attempt
-    /// deterministically.
+    /// deterministically. <paramref name="failureRuns"/> says whether this stand-in's failures are
+    /// written (the process's budget for the controller's stand-ins); null writes them.
     /// </summary>
     internal ReconnectingFanDevice(
         int index,
@@ -63,8 +72,10 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         Func<IFanDevice> build,
         ILog log,
         Action<ThreadStart> runInBackground,
-        IDeviceCallClock clock) {
+        IDeviceCallClock clock,
+        RepeatWindow? failureRuns = null) {
         _index = index;
+        _failureRuns = failureRuns;
         _runInBackground = runInBackground ?? throw new ArgumentNullException(nameof(runInBackground));
         _backoff = new DoublingBackoff(DoublingBackoff.DeviceFirstGapMilliseconds, DoublingBackoff.DeviceMaximumGapMilliseconds, clock);
         if (channels is null) {
@@ -98,7 +109,7 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
 
         _target = new int[_channels.Length];
         for (int ch = 0; ch < _target.Length; ch++) {
-            _target[ch] = -1;
+            _target[ch] = ChannelWriteDecision.Unassigned;
         }
     }
 
@@ -216,7 +227,7 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
     /// <summary>Release a channel; forwarded to the controller when it exists.</summary>
     public void ReleaseChannel(int channel) {
         lock (_lock) {
-            _target[channel] = -1;
+            _target[channel] = ChannelWriteDecision.Unassigned;
             _connection?.ReleaseChannel(channel);
         }
     }
@@ -284,10 +295,10 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         }
 #pragma warning disable CA1031 // resilience: a failed rebuild is logged and retried on the backoff; an exception escaping this thread would end FanControl's process
         catch (Exception ex) {
-            // Logged when it first fails and when the reason changes, not on every retry: the line
+            // Logged when it first fails and for each reason not yet seen, not on every retry: the line
             // that says the controller was rebuilt gives the number of attempts it took.
-            if (ex.Message != _lastFailure) {
-                _lastFailure = ex.Message;
+            _failuresLogged ??= _failureRuns?.IsLogged() ?? true;
+            if (_failuresLogged.Value && _failures.IsNew(ex.Message)) {
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture, "C{0} reconnect attempt {1} failed: {2}", _index, _attempts, ex.Message));
             }

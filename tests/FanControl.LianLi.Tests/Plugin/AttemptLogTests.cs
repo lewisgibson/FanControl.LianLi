@@ -48,6 +48,34 @@ public sealed class AttemptLogTests {
         Assert.Equal(1002, attempts.Succeeded());
     }
 
+    // A reason that carries a number changing on every retry writes a few lines in the run, not one
+    // per retry.
+    [Fact]
+    public void AReasonThatChangesOnEveryRetry_IsLoggedAFewTimesInTheRun_NotOncePerRetry() {
+        AttemptLog attempts = NewLog();
+
+        for (int i = 0; i < 100; i++) {
+            string reason = "refused with status " + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            attempts.Failed(reason, reason);
+        }
+
+        Assert.Equal(FanControl.LianLi.Devices.FailureTexts.MaximumWritten, _log.Messages.Count);
+    }
+
+    // With the process's budgets, the log a refresh builds again for the same step carries on the
+    // count of its runs in the hour: a fourth run on a new log is not logged in full.
+    [Fact]
+    public void WithTheProcesssBudgets_AFourthRunOnALogARefreshBuilt_IsNotLoggedInFull() {
+        var budgets = new FanControl.LianLi.Devices.LogBudgets();
+        for (int refresh = 0; refresh < 4; refresh++) {
+            var attempts = new AttemptLog("lighting for path", _log, _clock, budgets);
+            attempts.Failed("refused", "lighting refused");
+            _ = attempts.Succeeded();
+        }
+
+        Assert.Equal(3, _log.Messages.Count);
+    }
+
     [Fact]
     public void TwoReasonsTakingTurns_AreLoggedOnceEach() {
         AttemptLog attempts = NewLog();

@@ -51,6 +51,28 @@ public class DeviceCallGateTests {
         Assert.Throws<ArgumentNullException>(() => new DeviceCallGate(_calls, _clock, _log, null!));
     }
 
+    // Gates over the process's state - one per plugin object - share the lines said once and each
+    // device's reopen log; both are capped, so a key per call would cost memory only up to the cap.
+    [Fact]
+    public void GatesSharingTheirState_SayALineOnce_AndShareEachDevicesReopenLog_UpToTheCap() {
+        var shared = new DeviceCallGate.StuckCalls();
+        var before = new DeviceCallGate(_calls, _clock, _log, shared);
+        var after = new DeviceCallGate(new FakeDeviceCallRunner(), _clock, new FakeLogger(), shared);
+
+        Assert.True(before.NoteOnce("control pipe timeout refused a"));
+        Assert.False(after.NoteOnce("control pipe timeout refused a"));
+        Assert.Same(before.ReopenLogOf("a"), after.ReopenLogOf("A"));
+
+        for (int i = 1; i < DeviceCallGate.MaximumKept; i++) {
+            string key = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert.True(before.NoteOnce(key));
+            _ = before.ReopenLogOf(key);
+        }
+
+        Assert.False(before.NoteOnce("one more"));
+        Assert.NotSame(before.ReopenLogOf("one more"), before.ReopenLogOf("one more"));
+    }
+
     [Fact]
     public void TryRun_ACallThatCompletes_PassesStraightThrough_AndHoldsNothingBack() {
         bool ran = false;
@@ -240,9 +262,9 @@ public class DeviceCallGateTests {
             }
 
             Assert.IsType<IOException>(refusal);
-            Assert.True(SpinWait.SpinUntil(() => log.Messages.Count == 2, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => log.Messages.Count == 2, TestWait.Eventually));
             Assert.EndsWith("calls to " + Device + " resume (1 refused meanwhile)", log.Messages[1]);
-            Assert.True(gate.TryRun(Device, "reopen on " + Device, _ => { }, 1000, () => { }));
+            Assert.True(gate.TryRun(Device, "reopen on " + Device, _ => { }, TestWait.EventuallyMilliseconds, () => { }));
             return true;
         });
     }

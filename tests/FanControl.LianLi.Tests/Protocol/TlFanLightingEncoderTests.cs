@@ -10,13 +10,11 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// (port, fan-index) address bytes, the mode-modulo-1000 wire value, the up-to-four R,G,B colours
 /// with the count byte, and the direction byte. Every transfer is an output report.
 /// </summary>
-public sealed class TlFanLightingEncoderTests
-{
+public sealed class TlFanLightingEncoderTests {
     private static RgbColor Rgb(int r, int g, int b) => new RgbColor((byte)r, (byte)g, (byte)b);
 
     [Fact]
-    public void Encode_WritesOne0xA3FrameWithAddressModeColoursAndCount()
-    {
+    public void Encode_WritesOne0xA3FrameWithAddressModeColoursAndCount() {
         var fans = new[]
         {
             new TlFanLightingState(port: 1, fanIndex: 2, mode: 1003, speed: 5, direction: 4, brightness: 2,
@@ -45,8 +43,7 @@ public sealed class TlFanLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_CapsAtFourColoursAndReportsThatCount()
-    {
+    public void Encode_CapsAtFourColoursAndReportsThatCount() {
         var fans = new[]
         {
             new TlFanLightingState(0, 0, mode: 3, speed: 0, direction: 0, brightness: 0,
@@ -64,8 +61,7 @@ public sealed class TlFanLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_NoFans_ProducesNoTransfers()
-    {
+    public void Encode_NoFans_ProducesNoTransfers() {
         Assert.Empty(TlFanLightingEncoder.Encode(new List<TlFanLightingState>()));
     }
 

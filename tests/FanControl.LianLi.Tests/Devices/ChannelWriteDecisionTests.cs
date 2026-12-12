@@ -37,4 +37,23 @@ public class ChannelWriteDecisionTests {
     [Fact]
     public void AClockThatWentBack_MakesTheWriteDueAtOnce_RatherThanWaitingForIt()
         => Assert.True(ChannelWriteDecision.ShouldWrite(50, 50, Now, Now.AddMinutes(-10), Refresh));
+
+    [Fact]
+    public void TheSentinels_AreNegative_AndNoTargetEqualsTheQuietResend() {
+        Assert.Equal(-1, ChannelWriteDecision.Unassigned);
+        Assert.Equal(-2, ChannelWriteDecision.NotWritten);
+        Assert.False(ChannelWriteDecision.ShouldWrite(ChannelWriteDecision.Unassigned, ChannelWriteDecision.NotWritten, DateTime.MinValue, Now, Refresh));
+        Assert.True(ChannelWriteDecision.ShouldWrite(100, ChannelWriteDecision.ResendQuietly, Now, Now, Refresh));
+    }
+
+    // A reconnect forgets a channel's last write: one with a speed is re-sent at once, quietly when the
+    // reconnect was not logged, and one with none keeps its first speed logged.
+    [Theory]
+    [InlineData(true, 50, ChannelWriteDecision.NotWritten)]
+    [InlineData(true, ChannelWriteDecision.Unassigned, ChannelWriteDecision.NotWritten)]
+    [InlineData(false, 50, ChannelWriteDecision.ResendQuietly)]
+    [InlineData(false, 0, ChannelWriteDecision.ResendQuietly)]
+    [InlineData(false, ChannelWriteDecision.Unassigned, ChannelWriteDecision.NotWritten)]
+    public void LastWrittenAfterReconnect_ResendsASpeed_QuietlyOnlyWhenTheReconnectWasNotLogged(bool logged, int target, int expected)
+        => Assert.Equal(expected, ChannelWriteDecision.LastWrittenAfterReconnect(logged, target));
 }

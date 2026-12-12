@@ -20,6 +20,9 @@ internal sealed class FakePluginCopyClaim : IPluginCopyClaim {
 
     public bool Held => ReferenceEquals(_slot.Holder, this);
 
+    /// <summary>Whether the claim, when taking it fails, may be held by a copy of the plugin rather than another program.</summary>
+    public bool HolderMayBeACopy { get; set; } = true;
+
     public int Releases { get; private set; }
 
     public bool TryTake() {
@@ -30,6 +33,8 @@ internal sealed class FakePluginCopyClaim : IPluginCopyClaim {
         _slot.Holder = this;
         return true;
     }
+
+    public bool MayBeHeldByACopy() => HolderMayBeACopy;
 
     public void Release() {
         Releases++;

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Worker;
@@ -40,9 +41,11 @@ internal sealed class PluginRuntime {
     // two writers never share its temporary file.
     private readonly object _saveGate = new object();
 
-    // When a save was last tried, and whether the last save made while running (PersistIfDue)
-    // failed, so a file that cannot be written is logged once, not at every interval. Guarded by _saveGate.
-    private DateTime _lastSaveUtc = DateTime.MinValue;
+    // When a save was last tried, in UTC ticks, and whether the last save made while running
+    // (PersistIfDue) failed, so a file that cannot be written is logged once, not at every interval.
+    // Both are written under _saveGate; the time is also read outside it, by PersistIfDue checking
+    // whether a save is due before it tries the gate, so it is read and written whole (Interlocked).
+    private long _lastSaveTicks = DateTime.MinValue.Ticks;
     private bool _saveWhileRunningFailing;
     private readonly IClock _clock;
     private readonly IRememberedControllerStore _store;
@@ -73,6 +76,9 @@ internal sealed class PluginRuntime {
     private readonly Dictionary<string, int> _building = new Dictionary<string, int>(StringComparer.Ordinal);
     private bool _restored;
     private bool _restoring;
+
+    // Whether a save refused because the file has not been read yet has said so. Under _sync.
+    private bool _unsavedUnreadLogged;
 
     // The sensor ids the running instance's Load registered, each under the key of the controller
     // it was registered on, or null before that instance has loaded. Kept under the memory's lock
@@ -107,10 +113,50 @@ internal sealed class PluginRuntime {
     public WirelessProcessState WirelessState { get; } = new WirelessProcessState();
 
     /// <summary>
+    /// The lines of the last scan that was written, which the next scan is compared with (ScanLog);
+    /// none before the first.
+    /// </summary>
+    public IReadOnlyList<string> LastScan {
+        get {
+            lock (_sync) {
+                return _lastScan;
+            }
+        }
+
+        set {
+            if (value is null) {
+                throw new ArgumentNullException(nameof(value));
+            }
+
+            lock (_sync) {
+                _lastScan = value.ToArray();
+            }
+        }
+    }
+
+    // Under _sync.
+    private IReadOnlyList<string> _lastScan = Array.Empty<string>();
+
+    /// <summary>
+    /// The hourly log budgets every controller, loop and retried step takes, kept here so a refresh,
+    /// which builds them all again, does not give a device that keeps failing three fresh runs in full.
+    /// </summary>
+    public LogBudgets LogBudgets { get; } = new LogBudgets();
+
+    /// <summary>
     /// How often the worker's loops tick, when not the worker's own once a second; a test lengthens
     /// it to see that a wake alone brings a write forward.
     /// </summary>
     internal int? WorkerTickIntervalMilliseconds { get; set; }
+
+    /// <summary>
+    /// Whether the worker is built without starting its loops' threads, so only <see cref="Tick"/>
+    /// ticks the controllers; for a test that drives the plugin through a long run on a fake clock,
+    /// where a loop's own tick, landing whenever its thread is scheduled, would add lines the run
+    /// never made. Never set outside tests. Stopping such a worker releases every controller at once
+    /// (<see cref="ControllerLoop.Join"/>), as it does a loop that never started.
+    /// </summary>
+    internal bool TicksByHandOnly { get; set; }
 
     /// <summary>The one runtime of this process, shared by every plugin instance the host creates.</summary>
     public static PluginRuntime Process { get; } = new PluginRuntime(new SystemClock(), RememberedControllerFile.Machine);
@@ -139,12 +185,11 @@ internal sealed class PluginRuntime {
         }
 
         IReadOnlyList<StoredController>? read = _store.Load(log, out DateTime? savedUtc);
-        lock (_sync) {
-            _restoring = false;
-            _restored = read != null;
-        }
-
         if (read is null) {
+            lock (_sync) {
+                _restoring = false;
+            }
+
             return;
         }
 
@@ -154,6 +199,13 @@ internal sealed class PluginRuntime {
         int expired = 0;
         List<string> repaired;
         lock (_sync) {
+            // Saves go through from here, inside the lock that merges what was read: a save from
+            // another thread (a late build, a stand-in's adoption, a loop that outlived its stop)
+            // that came between the read and the merge would write the memory over the file
+            // without what the file held.
+            _restoring = false;
+            _restored = true;
+
             // A scan that ran before this read numbered its controllers without the file. Any build
             // it started that is still running carries those numbers, so a new epoch begins: what
             // such a build reports is not remembered (see NumberingEpoch).
@@ -361,8 +413,21 @@ internal sealed class PluginRuntime {
             keys = _workerKeys;
         }
 
-        lock (_saveGate) {
-            if (ClockSpan.Since(_clock.UtcNow, _lastSaveUtc) < SaveWhileRunningInterval) {
+        // FanControl's thread must not wait for another thread's save, a file write flushed to disk
+        // that a stalled disk can hold for seconds: whether one is due is checked before the gate,
+        // and a gate already taken is not waited for, since the save in flight is as new as this one
+        // would be and starts the interval again. Checked once more inside, for a save that landed
+        // between the two.
+        if (!IsSaveDue()) {
+            return;
+        }
+
+        if (!Monitor.TryEnter(_saveGate)) {
+            return;
+        }
+
+        try {
+            if (!IsSaveDue()) {
                 return;
             }
 
@@ -380,7 +445,14 @@ internal sealed class PluginRuntime {
             if (wasFailing && !_saveWhileRunningFailing) {
                 log.Write("remembered controllers saved again");
             }
+        } finally {
+            Monitor.Exit(_saveGate);
         }
+    }
+
+    private bool IsSaveDue() {
+        var lastSaveUtc = new DateTime(Interlocked.Read(ref _lastSaveTicks), DateTimeKind.Utc);
+        return ClockSpan.Since(_clock.UtcNow, lastSaveUtc) >= SaveWhileRunningInterval;
     }
 
     // Caller holds _saveGate. Every attempt counts as a save for PersistIfDue's interval, so a file
@@ -389,13 +461,19 @@ internal sealed class PluginRuntime {
 
     // Caller holds _saveGate. As Save, first marking the controllers under answering as seen now.
     private bool Save(ILog log, IReadOnlyCollection<string> answering) {
-        _lastSaveUtc = _clock.UtcNow;
+        DateTime savedUtc = _clock.UtcNow;
+        _ = Interlocked.Exchange(ref _lastSaveTicks, savedUtc.Ticks);
         var stored = new List<StoredController>();
         lock (_sync) {
             // A saved file not read yet would lose what it holds; it is read again, and only
-            // then replaced.
+            // then replaced. Said once while it stays unread, not at every save each scan, close
+            // and sensor report asks for (the read's own failure is logged at each scan).
             if (!_restored) {
-                log.Write("remembered controllers not saved: the saved ones have not been read yet");
+                if (!_unsavedUnreadLogged) {
+                    _unsavedUnreadLogged = true;
+                    log.Write("remembered controllers not saved: the saved ones have not been read yet");
+                }
+
                 return false;
             }
 
@@ -404,8 +482,8 @@ internal sealed class PluginRuntime {
             foreach (string key in answering) {
                 if (_remembered.TryGetValue(key, out RememberedController? remembered)
                     && _driven.TryGetValue(key, out IReadOnlyCollection<string>? driven)) {
-                    _remembered[key] = remembered.Seen(driven, _lastSaveUtc);
-                    _lastSeen[key] = _lastSaveUtc;
+                    _remembered[key] = remembered.Seen(driven, savedUtc);
+                    _lastSeen[key] = savedUtc;
                 }
             }
 
@@ -417,7 +495,7 @@ internal sealed class PluginRuntime {
         }
 
         stored.Sort((a, b) => a.Controller.Index.CompareTo(b.Controller.Index));
-        return _store.Save(stored, _lastSaveUtc, log);
+        return _store.Save(stored, savedUtc, log);
     }
 
     /// <summary>
@@ -435,8 +513,18 @@ internal sealed class PluginRuntime {
         worker?.Dispose();
     }
 
-    /// <summary>Stop the running worker only if <paramref name="owner"/> started it, and say whether it did.</summary>
-    public bool StopIfOwnedBy(object owner) {
+    /// <summary>
+    /// Stop the running worker only if <paramref name="owner"/> started it, and say whether it did.
+    /// When it did, <paramref name="whenStopped"/> runs once every one of the worker's loops has
+    /// stopped and closed its device (see <see cref="KeepAliveWorker.Stop"/>): before this returns when
+    /// they stop within the worker's bounded wait, on the worker's own thread later when one is still
+    /// inside a device call. When it did not, nothing of the owner's runs and it is not called.
+    /// </summary>
+    public bool StopIfOwnedBy(object owner, Action whenStopped) {
+        if (whenStopped is null) {
+            throw new ArgumentNullException(nameof(whenStopped));
+        }
+
         KeepAliveWorker? worker = null;
         bool owned;
         lock (_sync) {
@@ -448,7 +536,7 @@ internal sealed class PluginRuntime {
             }
         }
 
-        worker?.Dispose();
+        worker?.Stop(whenStopped);
         return owned;
     }
 
@@ -479,7 +567,7 @@ internal sealed class PluginRuntime {
         }
 
         // The loops time their failure lines by the plugin's clock, as the controllers time theirs.
-        var worker = new KeepAliveWorker(controllers, log, WorkerTickIntervalMilliseconds ?? KeepAliveWorker.DefaultTickIntervalMs, _clock);
+        var worker = new KeepAliveWorker(controllers, log, WorkerTickIntervalMilliseconds ?? KeepAliveWorker.DefaultTickIntervalMs, _clock, LogBudgets);
         KeepAliveWorker? previous;
         lock (_sync) {
             previous = _worker;
@@ -495,7 +583,9 @@ internal sealed class PluginRuntime {
         }
 
         previous?.Dispose();
-        worker.Start();
+        if (!TicksByHandOnly) {
+            worker.Start();
+        }
     }
 
     /// <summary>
@@ -543,8 +633,8 @@ internal sealed class PluginRuntime {
     /// <summary>
     /// Run one tick of every controller of the running worker on the calling thread, as
     /// <see cref="KeepAliveWorker.Tick"/> does; for a test that drives the plugin through a long run on
-    /// a fake clock, with <see cref="WorkerTickIntervalMilliseconds"/> long enough that the loops' own
-    /// ticks do not interleave. Each loop's tick is serialised with its own, so the two never overlap.
+    /// a fake clock, with <see cref="TicksByHandOnly"/> set so the loops have no ticks of their own.
+    /// Each loop's tick is serialised with its own, so the two never overlap.
     /// </summary>
     internal void Tick() {
         KeepAliveWorker? worker;
@@ -1060,8 +1150,8 @@ internal sealed class PluginRuntime {
     }
 
     // The log a save made while running is given once one has failed and been logged: the same
-    // failure is not written again every hour (operational-awareness.md, "Log Volume"), and its end
-    // is logged by PersistIfDue.
+    // failure is not written again every quarter of an hour (operational-awareness.md, "Log
+    // Volume"), and its end is logged by PersistIfDue.
     private sealed class DiscardedLog : ILog {
         public static readonly DiscardedLog Instance = new DiscardedLog();
 

@@ -179,6 +179,27 @@ public sealed class LegacyUniHubControllerTests : IDisposable {
         Assert.Empty(_delay.Waits);
     }
 
+    // FanControl refreshing again and again builds the hub again each time: its channels' first
+    // speeds and hand-overs are logged for its first three builds in an hour, and a fourth's go out
+    // without a line.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedsWithoutALine() {
+        var budgets = new LogBudgets();
+        for (int build = 0; build < 4; build++) {
+            var built = new LegacyUniHubController(0, _transport, _clock, _delay, _log, budgets);
+            built.SetTarget(0, 50);
+            built.ApplyPending();
+            _clock.Advance(LegacyUniHubController.EngageGrace);
+            int sent = _transport.VendorWrites.Count;
+            built.ApplyPending();
+            Assert.True(_transport.VendorWrites.Count > sent, "the build's speeds went out");
+            _clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(3, _log.Messages.Count(m => m == "Set U0:0 = 50% (1350 rpm target)"));
+        Assert.Equal(3, _log.Messages.Count(m => m == "U0:1 has no speed from FanControl; handed to the motherboard header"));
+    }
+
     // FanControl sets the controls of its first pass after Load one after another, each waking the
     // worker: the hub writes nothing until the pass is in, so a channel whose Set comes a moment
     // after the first is never handed to the header and taken back.

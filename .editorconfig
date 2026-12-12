@@ -69,3 +69,9 @@ dotnet_diagnostic.CA1812.severity = none
 # arrays; the leak/perf rules that matter for the shipped plugin are noise here.
 dotnet_diagnostic.CA2000.severity = none
 dotnet_diagnostic.CA1861.severity = none
+
+# The released v1.1.34 lighting encoders, kept verbatim as the oracle the current ones are
+# compared against (ReleasedLightingEncoderTests), keep the brace style they shipped in. They
+# compile only under ENABLE_LIGHTING, so the standard format pass never sees them, and the
+# Lighting and ARGB passes in build.ps1 and the Lint workflow leave them out with --exclude
+# rather than reformat the oracle.

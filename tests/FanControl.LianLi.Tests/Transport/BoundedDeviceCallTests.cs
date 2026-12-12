@@ -19,7 +19,7 @@ public class BoundedDeviceCallTests {
     // either way. It sets 'running' first thing in the call; a thread that found the slot claimed
     // instead closes the handle it opened itself, which the caller does only after onTimeout.
     private static bool CallIsRunning(ManualResetEventSlim running, FakeThreadCanceller threads) {
-        _ = SpinWait.SpinUntil(() => running.IsSet || threads.Closed.Count > 0, TimeSpan.FromSeconds(5));
+        _ = SpinWait.SpinUntil(() => running.IsSet || threads.Closed.Count > 0, TestWait.Eventually);
         return running.IsSet;
     }
 
@@ -27,7 +27,7 @@ public class BoundedDeviceCallTests {
     public void TryRun_CompletesInTime_ReturnsTrue_AndDoesNotCancel() {
         bool cancelled = false;
 
-        bool completed = BoundedDeviceCall.TryRun(_ => { }, 1000, () => cancelled = true, NoLateFailure, Ignored);
+        bool completed = BoundedDeviceCall.TryRun(_ => { }, TestWait.EventuallyMilliseconds, () => cancelled = true, NoLateFailure, Ignored);
 
         Assert.True(completed);
         Assert.False(cancelled);
@@ -38,7 +38,7 @@ public class BoundedDeviceCallTests {
         var thrown = new InvalidOperationException("boom");
 
         InvalidOperationException caught = Assert.Throws<InvalidOperationException>(
-            () => BoundedDeviceCall.TryRun(_ => throw thrown, 1000, () => { }, NoLateFailure, Ignored));
+            () => BoundedDeviceCall.TryRun(_ => throw thrown, TestWait.EventuallyMilliseconds, () => { }, NoLateFailure, Ignored));
 
         Assert.Same(thrown, caught);
     }
@@ -63,7 +63,7 @@ public class BoundedDeviceCallTests {
 
             Assert.False(completed);
             Assert.True(cancelled);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             return running.IsSet;
         });
     }
@@ -92,7 +92,7 @@ public class BoundedDeviceCallTests {
                 threads);
 
             Assert.False(completed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             if (!underWay) {
                 return false;
             }
@@ -106,7 +106,7 @@ public class BoundedDeviceCallTests {
     public void TryRun_Completes_WithATokenThatWasNeverCancelled() {
         CancellationToken seen = default;
 
-        Assert.True(BoundedDeviceCall.TryRun(token => seen = token, 1000, () => { }, NoLateFailure, Ignored));
+        Assert.True(BoundedDeviceCall.TryRun(token => seen = token, TestWait.EventuallyMilliseconds, () => { }, NoLateFailure, Ignored));
 
         Assert.True(seen.CanBeCanceled);
         Assert.False(seen.IsCancellationRequested);
@@ -136,7 +136,7 @@ public class BoundedDeviceCallTests {
                 new FakeThreadCanceller());
 
             Assert.False(completed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             Assert.Equal(0, Volatile.Read(ref reports));
             return running.IsSet;
         });
@@ -162,7 +162,7 @@ public class BoundedDeviceCallTests {
 
             Assert.False(completed);
             release.Set();
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             if (!running.IsSet) {
                 return false;
             }
@@ -196,7 +196,7 @@ public class BoundedDeviceCallTests {
                     underWay = CallIsRunning(running, threads);
                     release.Set();
                     if (underWay) {
-                        Assert.True(callThread!.Join(5000));
+                        Assert.True(callThread!.Join(TestWait.Eventually));
                     }
                 },
                 NoLateFailure,
@@ -204,7 +204,7 @@ public class BoundedDeviceCallTests {
                 threads);
 
             Assert.False(completed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             return underWay;
         });
     }
@@ -234,7 +234,7 @@ public class BoundedDeviceCallTests {
     public void TryRun_Completes_ClosesTheThreadHandle_WithoutCancelling() {
         var threads = new FakeThreadCanceller();
 
-        Assert.True(BoundedDeviceCall.TryRun(_ => { }, 1000, () => { }, NoLateFailure, Ignored, threads));
+        Assert.True(BoundedDeviceCall.TryRun(_ => { }, TestWait.EventuallyMilliseconds, () => { }, NoLateFailure, Ignored, threads));
 
         IntPtr handle = Assert.Single(threads.OpenedHandles);
         Assert.Equal(new[] { handle }, threads.Closed);
@@ -246,7 +246,7 @@ public class BoundedDeviceCallTests {
         var threads = new FakeThreadCanceller();
 
         Assert.Throws<InvalidOperationException>(
-            () => BoundedDeviceCall.TryRun(_ => throw new InvalidOperationException(), 1000, () => { }, NoLateFailure, Ignored, threads));
+            () => BoundedDeviceCall.TryRun(_ => throw new InvalidOperationException(), TestWait.EventuallyMilliseconds, () => { }, NoLateFailure, Ignored, threads));
 
         Assert.Equal(threads.OpenedHandles, threads.Closed);
     }
@@ -269,7 +269,7 @@ public class BoundedDeviceCallTests {
                 threads);
 
             Assert.False(completed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             if (!running.IsSet) {
                 return false;
             }
@@ -302,7 +302,7 @@ public class BoundedDeviceCallTests {
         Assert.False(returned.IsSet);
 
         gate.Set();
-        Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+        Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
         Assert.Equal(new[] { Assert.Single(threads.OpenedHandles) }, threads.Closed);
         Assert.Empty(threads.Cancelled);
         Assert.Equal(0, Volatile.Read(ref calls));
@@ -318,7 +318,7 @@ public class BoundedDeviceCallTests {
         Assert.False(BoundedDeviceCall.TryRun(_ => calls++, 50, () => { }, NoLateFailure, returned.Set, threads));
         gate.Set();
 
-        Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+        Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
         Assert.Equal(0, Volatile.Read(ref calls));
         Assert.Empty(threads.Closed);
     }
@@ -344,7 +344,7 @@ public class BoundedDeviceCallTests {
             Assert.True(cancelled);
             Assert.Empty(threads.Cancelled);
             Assert.Empty(threads.Closed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             return running.IsSet;
         });
     }
@@ -373,7 +373,7 @@ public class BoundedDeviceCallTests {
             Assert.False(completed);
             Assert.Null(late);
             release.Set();
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             if (!running.IsSet) {
                 return false;
             }
@@ -407,7 +407,7 @@ public class BoundedDeviceCallTests {
                     underWay = CallIsRunning(running, threads);
                     release.Set();
                     if (underWay) {
-                        Assert.True(callThread!.Join(5000));
+                        Assert.True(callThread!.Join(TestWait.Eventually));
                     }
                 },
                 failure => reports.Add((failure, Environment.CurrentManagedThreadId)),
@@ -415,7 +415,7 @@ public class BoundedDeviceCallTests {
                 threads);
 
             Assert.False(completed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             if (!underWay) {
                 return false;
             }
@@ -446,7 +446,7 @@ public class BoundedDeviceCallTests {
                     underWay = CallIsRunning(running, threads);
                     release.Set();
                     if (underWay) {
-                        Assert.True(callThread!.Join(5000));
+                        Assert.True(callThread!.Join(TestWait.Eventually));
                     }
                 },
                 NoLateFailure,
@@ -455,7 +455,7 @@ public class BoundedDeviceCallTests {
 
             Assert.False(completed);
             if (!underWay) {
-                Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+                Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
                 return false;
             }
 
@@ -488,16 +488,16 @@ public class BoundedDeviceCallTests {
             // Either the call is now held on the gate, or the thread found the deadline had passed
             // and reported it returned without it; only the first is the case here.
             Assert.False(completed);
-            Assert.True(SpinWait.SpinUntil(() => running.IsSet || returned.IsSet, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => running.IsSet || returned.IsSet, TestWait.Eventually));
             if (!running.IsSet) {
                 return false;
             }
 
             Assert.False(returned.IsSet);
             release.Set();
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             Assert.Equal(callThread!.ManagedThreadId, returnedOn);
-            Assert.True(callThread.Join(5000));
+            Assert.True(callThread.Join(TestWait.Eventually));
             Assert.Equal(0, reports);
             return true;
         });
@@ -507,7 +507,7 @@ public class BoundedDeviceCallTests {
     public void TryRun_CompletesInTime_ReportsItReturned_BeforeReturning() {
         int returns = 0;
 
-        Assert.True(BoundedDeviceCall.TryRun(_ => { }, 1000, () => { }, NoLateFailure, () => returns++, new FakeThreadCanceller()));
+        Assert.True(BoundedDeviceCall.TryRun(_ => { }, TestWait.EventuallyMilliseconds, () => { }, NoLateFailure, () => returns++, new FakeThreadCanceller()));
 
         Assert.Equal(1, returns);
     }
@@ -517,7 +517,7 @@ public class BoundedDeviceCallTests {
         int returns = 0;
 
         Assert.Throws<InvalidOperationException>(() => BoundedDeviceCall.TryRun(
-            _ => throw new InvalidOperationException(), 1000, () => { }, NoLateFailure, () => returns++, new FakeThreadCanceller()));
+            _ => throw new InvalidOperationException(), TestWait.EventuallyMilliseconds, () => { }, NoLateFailure, () => returns++, new FakeThreadCanceller()));
 
         Assert.Equal(1, returns);
     }

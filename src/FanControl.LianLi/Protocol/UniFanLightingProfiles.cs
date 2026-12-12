@@ -10,8 +10,7 @@ namespace FanControl.LianLi.Protocol;
 /// merge sequence, extracted from L-Connect. The default fan quantity is 3 per group for every
 /// family, matching L-Connect's own controller default when no saved value is present.
 /// </summary>
-internal static class UniFanLightingProfiles
-{
+internal static class UniFanLightingProfiles {
     // Every Uni fan family has four fan-speed groups and defaults each to three fans when the
     // saved quantity is absent or out of range (L-Connect's controller default).
     private const int QuantityGroups = 4;
@@ -312,10 +311,8 @@ internal static class UniFanLightingProfiles
     /// encoder of its own, and any other id is not a Uni fan family, so it throws
     /// <see cref="System.ArgumentOutOfRangeException"/> rather than drive one with another family's bytes.
     /// </summary>
-    public static UniFanLightingProfile ForProduct(int productId)
-    {
-        switch (productId)
-        {
+    public static UniFanLightingProfile ForProduct(int productId) {
+        switch (productId) {
             case 0xA100: // Uni SL
             case 0xA106: // Uni SL, Redragon OEM variant
                 return Sl;
@@ -334,10 +331,8 @@ internal static class UniFanLightingProfiles
 
     // SL: Breathing (1) and StaticColor (26) fill 4 fans x 16 LEDs, one saved colour per fan;
     // every other mode uses the 16-slot fan-group palette (4 fans x 4 slots).
-    private static RgbColor[] ExpandSl(int mode, IReadOnlyList<RgbColor> colors)
-    {
-        if (mode == 1 || mode == 26)
-        {
+    private static RgbColor[] ExpandSl(int mode, IReadOnlyList<RgbColor> colors) {
+        if (mode == 1 || mode == 26) {
             return UniFanLightingEncoder.ExpandPerFan(fanCount: 4, ledsPerFan: 16, colors);
         }
 
@@ -347,10 +342,8 @@ internal static class UniFanLightingProfiles
     // AL: inner (32) and outer (48) rings fill one colour per fan; the colourful outer modes use
     // the outer-corner model (4 corners x 3 LEDs per fan); every other mode uses the 16-slot
     // fan-group palette.
-    private static RgbColor[] ExpandAl(int mode, IReadOnlyList<RgbColor> colors)
-    {
-        switch (mode)
-        {
+    private static RgbColor[] ExpandAl(int mode, IReadOnlyList<RgbColor> colors) {
+        switch (mode) {
             case 36: // Breathing_Inner
             case 62: // StaticColor_Inner
                 return UniFanLightingEncoder.ExpandPerFan(fanCount: 4, ledsPerFan: 8, colors);
@@ -367,10 +360,8 @@ internal static class UniFanLightingProfiles
 
     // SL v2: Breathing (1) and StaticColor (26) fill 6 fans x 16 LEDs, one saved colour per fan;
     // every other mode uses the 24-slot fan-group palette (6 fans x 4 slots).
-    private static RgbColor[] ExpandSlV2(int mode, IReadOnlyList<RgbColor> colors)
-    {
-        if (mode == 1 || mode == 26)
-        {
+    private static RgbColor[] ExpandSlV2(int mode, IReadOnlyList<RgbColor> colors) {
+        if (mode == 1 || mode == 26) {
             return UniFanLightingEncoder.ExpandPerFan(fanCount: 6, ledsPerFan: 16, colors);
         }
 
@@ -380,10 +371,8 @@ internal static class UniFanLightingProfiles
     // AL v2: the Meteor modes cycle-fill the 6 fans x 6 fan-group palette; inner (48) and outer
     // (72) rings fill one colour per fan; the colourful outer modes use the outer-corner model;
     // every other mode uses the 36-slot fan-group palette with black past the supplied colours.
-    private static RgbColor[] ExpandAlV2(int mode, IReadOnlyList<RgbColor> colors)
-    {
-        switch (mode)
-        {
+    private static RgbColor[] ExpandAlV2(int mode, IReadOnlyList<RgbColor> colors) {
+        switch (mode) {
             case 12: // Meteor
             case 47: // Meteor_Inner
             case 80: // Meteor_Outer

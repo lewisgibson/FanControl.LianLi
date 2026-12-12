@@ -14,6 +14,27 @@ public sealed class RepeatWindowTests {
         => Assert.Throws<ArgumentNullException>(() => new RepeatWindow(null!));
 
     [Fact]
+    public void Constructor_RejectsACountThatLogsNothing() {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RepeatWindow(_clock, 0));
+        Assert.Throws<ArgumentNullException>(() => new RepeatWindow(null!, 1));
+    }
+
+    // A line final for its run that can come again at the next (a wireless device's look given up on)
+    // is logged once an hour.
+    [Fact]
+    public void OneAnHour_LogsTheFirst_ThenNothingUntilAnHourHasPassed() {
+        var window = new RepeatWindow(_clock, 1);
+
+        Assert.True(window.IsLogged());
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(window.IsLogged());
+        _clock.Advance(TimeSpan.FromMinutes(59));
+        Assert.False(window.IsLogged()); // an hour after the first, but a minute after the last
+        _clock.Advance(RepeatWindow.Window);
+        Assert.True(window.IsLogged());
+    }
+
+    [Fact]
     public void TheFirstThreeInAnHour_AreLogged_AndTheFourthIsNot() {
         var window = new RepeatWindow(_clock);
 

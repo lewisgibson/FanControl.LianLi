@@ -53,7 +53,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // two and a half seconds of waiting in all, well inside the host's deadline for the whole of
     // Initialize. MasterDevice.Run reads the list at that pace (once more than 500 ms have passed).
     // L-Connect itself does not wait - Run keeps going - so the wait is the plugin's, there so
-    // the host's first load has the devices that are already there , not one refresh each.
+    // the host's first load has the devices that are already there, not one refresh each.
     private static readonly TimeSpan StartupInterval = TimeSpan.FromMilliseconds(500);
     private const int StartupMasterQueries = 3;
     private const int StartupListReads = 4;
@@ -158,6 +158,16 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private readonly RepeatWindow _reconnects;
     private readonly RepeatWindow _transmitterLosses;
 
+    // The hourly budgets of this controller's lines: the process's, so a refresh does not start
+    // them afresh, or its own. Each device's looks, screens and comings and goings have their own,
+    // by address and line, held here rather than by the device, which is made again when it returns.
+    private readonly LogBudgets _budgets;
+    private readonly string _owner;
+
+    // Whether the first duties of this build's controls go unlogged: a build past the third of this
+    // controller in an hour, which only a FanControl refreshing again and again makes. Under _lock.
+    private readonly bool _firstSpeedsQuiet;
+
     // When the lines of looks, screens and saves sent again stopped being written, for an hour: the
     // last reconnect or transmitter loss the log did not take (see WriteLookLine); long ago while there
     // has been none.
@@ -179,21 +189,25 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         IClock clock,
         IDelay delay,
         ILog log,
-        WirelessProcessState processState) {
+        WirelessProcessState processState,
+        LogBudgets? budgets = null) {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _processState = processState ?? throw new ArgumentNullException(nameof(processState));
         _channel = processState.Last ?? WirelessProtocol.DefaultChannel;
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _delay = delay ?? throw new ArgumentNullException(nameof(delay));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _dongles = new WirelessDonglePair(transmitter, receiver, index, log);
+        _budgets = budgets ?? new LogBudgets();
+        _owner = "W" + index.ToString(CultureInfo.InvariantCulture);
+        _faults = new FaultLog(index, log, _clock, _budgets);
+        _dongles = new WirelessDonglePair(transmitter, receiver, index, _faults.Runs);
         _index = index;
-        _table = new WirelessDeviceTable(index, log);
+        _table = new WirelessDeviceTable(index, log, IsDeviceLineLogged);
         _saves = processState.SaveSchedule(clock.UtcNow);
-        _faults = new FaultLog(index, log, _clock);
         _reconnectReplay = new ReconnectReplay(_clock);
-        _reconnects = new RepeatWindow(_clock);
-        _transmitterLosses = new RepeatWindow(_clock);
+        _reconnects = _budgets.Window(_owner + " reconnects", _clock);
+        _transmitterLosses = _budgets.Window(_owner + " transmitter losses", _clock);
+        _firstSpeedsQuiet = !_budgets.Window(_owner + " builds", _clock).IsLogged();
         _countedTransmitterGeneration = _dongles.TransmitterGeneration;
 
         Discover();
@@ -551,7 +565,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private void StartLookOver(WirelessDevice device, WirelessDeviceCommand command, string look, int lifetime) {
         command.Reset();
         device.ColouredScreens = 0;
-        WriteLookLine(string.Format(
+        WriteLookLine(device.MacText, "started over " + look, string.Format(
             CultureInfo.InvariantCulture,
             "W{0}:{1} {2} begun before the transmitter was lost (now lifetime {3}); started over, to be sent again once the transmitter carries it",
             _index,
@@ -585,7 +599,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
     // One list read applied to the table and the sensors. Whether a sensor was added or a device
     // that retained its sensors is driven again; the list read's own success is left in _listRead
-    // for the startup wait. Construction calls this , not PollRpm, so what it finds is part of
+    // for the startup wait. Construction calls this, not PollRpm, so what it finds is part of
     // the first load and raises no TopologyChanged.
     private bool Refresh() {
         byte[]? master = _masterMac;
@@ -606,6 +620,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         WirelessDeviceList? list = ReadList(master);
         _listRead = list != null;
         _table.Apply(list, master, _masterClock);
+        EndRunsOfDroppedDevices();
         // Only a device this pair drives and has heard ends the wait: an entry from L-Connect's locked
         // list stays unheard until it answers, and a device of another master never registers here.
         if (_table.Devices.Any(device => IsDriven(device, master))) {
@@ -1077,6 +1092,8 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             && !WirelessSpeedSyncDecision.NeedsSync(device.Kind, device.Record.FanCount, device.Record.Pwm, device.TargetPwm, device.DrivenSlots)) {
             device.ResendLogged = false;
             device.Resends = 0;
+            _faults.Runs.Recovered(SpeedTakenKey(device), string.Format(
+                CultureInfo.InvariantCulture, "W{0}:{1} reports the speed it is sent again", _index, device.MacText));
             return;
         }
 
@@ -1085,10 +1102,11 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         if (device.LastSentTarget != null && SameBytes(device.LastSentTarget, device.TargetPwm)) {
             // A device reports a new speed a list read or two after it hears it, so a resend or two
             // after every change is normal and not logged: only one it has still not taken after
-            // ResendsBeforeLog more seconds, once per run.
+            // ResendsBeforeLog more seconds, once per run, and a device that keeps drifting off its
+            // speed and back writes its first three runs in an hour, then is summed up (RunLog).
             if (++device.Resends >= ResendsBeforeLog && !device.ResendLogged) {
                 device.ResendLogged = true;
-                _log.Write(string.Format(
+                _faults.Runs.Failed(SpeedTakenKey(device), "speed not taken", string.Format(
                     CultureInfo.InvariantCulture,
                     "W{0}:{1} reports pwm {2} against {3}; resending each second until it matches",
                     _index,
@@ -1230,7 +1248,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
         command.Done = true;
         _processState.MarkScreenSwitched(device.MacText, command.TransmitterLifetime);
-        WriteLookLine(string.Format(
+        WriteLookLine(device.MacText, "screen switch", string.Format(
             CultureInfo.InvariantCulture,
             outcome == CommandOutcome.Acknowledged
                 ? "W{0}:{1} switched its screen to its wireless theme"
@@ -1268,7 +1286,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         switch (StepOf(command, command.Rounds > 0 && device.Record.LightingFollowsMotherboard)) {
             case RoundStep.Confirmed:
                 command.Done = true;
-                WriteLookLine(string.Format(
+                WriteLookLine(device.MacText, "follows header", string.Format(
                     CultureInfo.InvariantCulture,
                     "W{0}:{1} handed its lighting to the motherboard's ARGB header, as L-Connect's sync switch for it says; it reports following the header",
                     _index,
@@ -1401,7 +1419,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
         command.Done = true;
         _processState.MarkScreensColoured(device.MacText, command.TransmitterLifetime);
-        WriteLookLine(string.Format(
+        WriteLookLine(device.MacText, "screen colours", string.Format(
             CultureInfo.InvariantCulture,
             "W{0}:{1} sent its {2} screen(s) the colours of their wireless themes",
             _index,
@@ -1457,7 +1475,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             case RoundStep.Confirmed:
                 command.Done = true;
                 if (command.Rounds > 0) {
-                    WriteLookLine(string.Format(
+                    WriteLookLine(device.MacText, "screens again", string.Format(
                         CultureInfo.InvariantCulture,
                         "W{0}:{1} screens all show their wireless themes again (switches 0x{2:X}); asked every device to save",
                         _index,
@@ -1486,7 +1504,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             device.Mac, master, device.TargetReceiverType, Channel, CountedBefore(device), sequence, target));
         if (outcome == CommandOutcome.Sent) {
             if (command.Rounds == 1 && command.Sends == 1) {
-                WriteLookLine(string.Format(
+                WriteLookLine(device.MacText, "switching screens", string.Format(
                     CultureInfo.InvariantCulture,
                     "W{0}:{1} switching its screens onto their wireless themes (switches 0x{2:X} against 0x{3:X})",
                     _index,
@@ -1603,7 +1621,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
             if (device.Record.IsRunningEffect(effect.EffectIndex)) {
                 if (device.ChangingEffect) {
-                    WriteLookLine(string.Format(CultureInfo.InvariantCulture, "W{0}:{1} took its saved lighting effect", _index, device.MacText));
+                    WriteLookLine(device.MacText, "took effect", string.Format(CultureInfo.InvariantCulture, "W{0}:{1} took its saved lighting effect", _index, device.MacText));
                 }
 
                 device.ChangingEffect = false;
@@ -1617,13 +1635,20 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
                 && ClockSpan.Since(now, device.FirstUntakenStreamUtc) >= GiveUpLightingAfter) {
                 device.ChangingEffect = false;
                 device.EffectAbandoned = true;
-                _log.Write(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "W{0}:{1} did not take its saved lighting effect in {2} stream(s) tried over {3} s; lighting replay stopped for it, its fans are driven as usual",
-                    _index,
-                    device.MacText,
-                    device.UntakenStreams,
-                    GiveUpLightingAfter.TotalSeconds));
+
+                // Final for this return of the device, but one on a weak link that is dropped and
+                // heard again gives it up again at each return, about once a minute: written once an
+                // hour for its address, in the process's budgets, whatever else is quiet.
+                if (_budgets.Window("lighting given up " + device.MacText, _clock, 1).IsLogged()) {
+                    _log.Write(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "W{0}:{1} did not take its saved lighting effect in {2} stream(s) tried over {3} s; lighting replay stopped for it, its fans are driven as usual",
+                        _index,
+                        device.MacText,
+                        device.UntakenStreams,
+                        GiveUpLightingAfter.TotalSeconds));
+                }
+
                 continue;
             }
 
@@ -1653,7 +1678,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         _saves.EffectStreamed(_clock.UtcNow);
         if (!device.EffectStreamLogged) {
             device.EffectStreamLogged = true;
-            WriteLookLine(string.Format(
+            WriteLookLine(device.MacText, "streaming effect", string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}:{1} streaming its saved lighting effect {2} ({3} chunks) until it reports running it",
                 _index,
@@ -1693,7 +1718,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             Broadcast(WirelessProtocol.EncodeSaveConfigurationPayload(master));
             _saves.Saved(_clock.UtcNow);
             if (logged) {
-                WriteLookLine(string.Format(CultureInfo.InvariantCulture, "W{0}: asked every device to save its configuration", _index));
+                WriteLookLine("pair", "save", string.Format(CultureInfo.InvariantCulture, "W{0}: asked every device to save its configuration", _index));
             }
         });
     }
@@ -1719,12 +1744,31 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // from it, so a pair that keeps coming back writes them for its first three reconnects in an hour
     // and the loop and the fault log sum up the rest. A clock stepped back ends the hour, as it ends
     // the RepeatWindow's. The lines that say a look was given up on are not among them: they are the
-    // only trace a device left as it is leaves, and are written with _log.Write whatever the hour says.
-    private void WriteLookLine(string line) {
-        if (ClockSpan.Since(_clock.UtcNow, _looksQuietSinceUtc) >= RepeatWindow.Window) {
+    // only trace a device left as it is leaves, and are written whatever the hour says, once an hour
+    // for each device's address (SyncEffects).
+    // Each device's own looks are also kept to three an hour of each line (subject: its address, or
+    // "pair" for one about every device), so a single device on a weak link that keeps being dropped
+    // and heard again, or keeps losing its effect, does not write them every time it is owed one.
+    private void WriteLookLine(string subject, string what, string line) {
+        if (ClockSpan.Since(_clock.UtcNow, _looksQuietSinceUtc) >= RepeatWindow.Window && IsDeviceLineLogged(subject, what)) {
             _log.Write(line);
         }
     }
+
+    // Whether a line about one device (or the pair), of one kind, is among the first three of its
+    // kind for that device in an hour.
+    private bool IsDeviceLineLogged(string subject, string what)
+        => _budgets.Window(_owner + " " + subject + " " + what, _clock).IsLogged();
+
+    private static string SpeedTakenKey(WirelessDevice device) => device.MacText + "/speed-taken";
+
+    // A device's runs are keyed "<address>/<work>". One the table has dropped does no more work, so
+    // nothing would end a run it left open, which would then be summed up as still failing every
+    // hour until the device came back; it ends where the device leaves the table.
+    private void EndRunsOfDroppedDevices() => _faults.Runs.EndRuns(key => {
+        int slash = key.IndexOf('/');
+        return slash > 0 && _table.Find(key.Substring(0, slash)) is null;
+    });
 
     private void QuietLooks() => _looksQuietSinceUtc = _clock.UtcNow;
 
@@ -1967,8 +2011,9 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // Caller holds _lock. A fan of a device that is not heard - dropped from the table, or lost on
     // it - reads nothing, as its coolant sensor does, so FanControl sees neither a frozen speed nor
     // a stopped fan, which with a Start % set it would try to start by raising the command of a fan
-    // that may well be running. A heard fan that is stopped reads 0. A decoded RPM is twelve bits (the record's flag nibbles are masked off), so no
-    // reading a record can carry is beyond what a fan could produce.
+    // that may well be running. A heard fan that is stopped reads 0. A decoded RPM is twelve bits
+    // (the record's flag nibbles are masked off), so no reading a record can carry is beyond what
+    // a fan could produce.
     private void PublishReadings() {
         foreach (Reading reading in _readings) {
             WirelessDevice? device = _table.Find(reading.Device);
@@ -1988,10 +2033,16 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     // Caller holds _lock, and writes messages once it is released. Logged when a control is first
     // driven and when it is released, not on each change of its duty (a curve moves it hundreds of
     // times a day) or every second it is resent.
+    // A build past the third of this controller in an hour does not log its controls' first duties.
     private void LogDutyChange(WirelessDevice device, Control control, int duty, List<string> messages) {
         bool wasDriven = control.LoggedDuty >= 0;
+        bool first = control.LoggedDuty == Control.NeverDriven;
+        if (first && duty < 0) {
+            return;
+        }
+
         control.LoggedDuty = duty;
-        if (wasDriven == duty >= 0) {
+        if (wasDriven == duty >= 0 || (first && _firstSpeedsQuiet)) {
             return;
         }
 
@@ -2019,7 +2070,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             device.FollowsMotherboard = _configuration.FindMotherboardArgbSync(device.MacText);
             device.Effect = _configuration.FindEffect(device.MacText);
             if (device.FollowsMotherboard) {
-                _log.Write(string.Format(
+                WriteLookLine(device.MacText, "sync switch", string.Format(
                     CultureInfo.InvariantCulture,
                     "W{0}:{1} lighting is left to the motherboard's ARGB header (L-Connect's sync switch for it is on); its saved effect is still streamed to its flash, as L-Connect streams it",
                     _index,
@@ -2194,9 +2245,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
         public string Name { get; }
 
+        // LoggedDuty before the control's first duty: told apart from -1, a duty released.
+        public const int NeverDriven = -2;
+
         public int Duty { get; set; } = -1;
 
-        public int LoggedDuty { get; set; } = -1;
+        public int LoggedDuty { get; set; } = NeverDriven;
     }
 
     // One fan's RPM, or a water block's pump's.
@@ -2256,17 +2310,22 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         public float? Value { get; set; }
     }
 
-    // A failure is logged when it starts or its message changes, and its end once, so a dongle that
-    // fails every second writes two lines, not one a second; one that fails and recovers again and
+    // A failure is logged when it starts and for each message not yet seen in its run (a faulted
+    // transport's "reopen pending" and "reopen failed" take turns), and its end once, so a dongle that
+    // fails every second writes a few lines, not one a second; one that fails and recovers again and
     // again is summed up once an hour after its first three runs in an hour (RunLog).
     private sealed class FaultLog {
         private readonly int _index;
         private readonly RunLog _runs;
 
-        public FaultLog(int index, ILog log, IClock clock) {
+        public FaultLog(int index, ILog log, IClock clock, LogBudgets budgets) {
             _index = index;
-            _runs = new RunLog("W" + index.ToString(CultureInfo.InvariantCulture), log, clock);
+            _runs = new RunLog("W" + index.ToString(CultureInfo.InvariantCulture), log, clock, budgets);
         }
+
+        // The runs themselves, for the dongle pair's resets and a device's speed it does not take,
+        // which write lines of their own under the same rule.
+        public RunLog Runs => _runs;
 
         public void Failed(string key, string message)
             => _runs.Failed(key, message, string.Format(CultureInfo.InvariantCulture, "W{0} {1} failed: {2}", _index, key, message));

@@ -64,6 +64,23 @@ public class PluginCopyGuardTests {
     public void Process_IsOneGuardForTheWholeCopy()
         => Assert.Same(PluginCopyGuard.Process, PluginCopyGuard.Process);
 
+    // An instance holding the claim with another copy loaded must register a sensor, so FanControl
+    // closes it and the claim is given up; alone, or not the holder, or once it has let the claim go,
+    // it need not.
+    [Fact]
+    public void DrivesBesideAnotherCopy_OnlyForTheHolder_WhileAnotherCopyIsLoaded() {
+        Assert.True(Activate());
+        Assert.False(_guard.DrivesBesideAnotherCopy(_owner)); // alone
+
+        _ = Other(OldPath, Older, hasGuard: true, Earlier);
+        Assert.True(Activate());
+        Assert.True(_guard.DrivesBesideAnotherCopy(_owner));
+        Assert.False(_guard.DrivesBesideAnotherCopy(new object()));
+
+        _guard.Release(_owner);
+        Assert.False(_guard.DrivesBesideAnotherCopy(_owner));
+    }
+
     [Fact]
     public void Alone_TakesTheClaimAndLogsNothing() {
         Assert.True(Activate());
@@ -86,6 +103,44 @@ public class PluginCopyGuardTests {
         Assert.True(Activate());
         Assert.Equal(2, _log.Messages.Count);
         Assert.Contains("now drives the fans", _log.Messages[1], StringComparison.Ordinal);
+    }
+
+    // The claim's name has no prefix, so any process can create it before the plugin starts and
+    // hold it. With no other copy loaded and none in the process ever having tried to take it, the
+    // holder is not a copy of the plugin: the only copy drives (and says so once) rather than leave
+    // the fans undriven until FanControl restarts, sending the user after a second DLL that is not there.
+    [Fact]
+    public void Alone_WithTheClaimHeldByAnotherProgram_DrivesAndSaysSoOnce_ThenTakesTheClaimOnceItIsFree() {
+        _claim.HeldElsewhere = true;
+        _claim.HolderMayBeACopy = false;
+
+        Assert.True(Activate());
+        Assert.True(Activate());
+        Assert.False(_claim.Held);
+        Assert.False(_guard.DrivesBesideAnotherCopy(_owner));
+        string driving = Assert.Single(_log.Messages);
+        Assert.Contains("drives the fans: the name it claims to keep a second copy idle is held by another program, not a copy of the plugin", driving, StringComparison.Ordinal);
+        Assert.Contains(OwnPath, driving, StringComparison.Ordinal);
+
+        _claim.HeldElsewhere = false;
+        Assert.True(Activate());
+        Assert.True(_claim.Held);
+        Assert.Equal(2, _log.Messages.Count);
+        Assert.Contains("now drives the fans", _log.Messages[1], StringComparison.Ordinal);
+
+        _guard.Release(_owner);
+        Assert.False(_claim.Held);
+    }
+
+    // A loaded copy may be one from before the claim was marked, so beside one the held claim is
+    // still that copy's, as before.
+    [Fact]
+    public void BesideAnotherCopy_AClaimNoCopyHasMarked_StillLeavesThisOneIdle() {
+        Other(Path.Combine(Plugins, "LianLi", "FanControl.LianLi.dll"), Newer, hasGuard: true, Earlier);
+        _claim.HeldElsewhere = true;
+        _claim.HolderMayBeACopy = false;
+
+        Assert.False(Activate());
     }
 
     [Fact]

@@ -18,7 +18,7 @@ namespace FanControl.LianLi.Transport;
 /// </summary>
 internal sealed class BoundedDeviceCallRunner : IDeviceCallRunner {
     // A repeat of a late failure already written is summed up at most this often.
-    internal const long SummaryIntervalMilliseconds = 3_600_000;
+    internal const long SummaryIntervalMilliseconds = LogVolume.HourMilliseconds;
 
     // The most distinct failure texts written for one operation. A failure whose text carries a count
     // or a time would otherwise be new every retry, written every time and kept for good; past this,

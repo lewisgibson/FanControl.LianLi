@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
@@ -10,7 +9,8 @@ namespace FanControl.LianLi.Plugin;
 /// The log of one step the plugin retries until it goes through - a device's saved look, the ARGB
 /// handover - which the reconnect replay tries again every fifteen seconds for as long as the device
 /// refuses it, and again after every reconnect. A run of failures is logged when it starts and again
-/// only for a reason not yet seen in the run, so two reasons that take turns are logged once each,
+/// only for a reason not yet seen in the run (up to <see cref="FailureTexts.MaximumWritten"/> of them),
+/// so two reasons that take turns are logged once each, and one carrying a changing number a few times,
 /// and the success that ends it says how many attempts failed. Never one line per retry. Runs follow
 /// the rule a controller's own failures follow (operational-awareness.md, "Log Volume"): the first
 /// <see cref="RepeatWindow.LoggedPerHour"/> runs in any hour are logged in full, and from the next
@@ -22,14 +22,14 @@ namespace FanControl.LianLi.Plugin;
 /// </summary>
 internal sealed class AttemptLog {
     // How often what is summed up is written.
-    private static readonly TimeSpan SummaryInterval = TimeSpan.FromHours(1);
+    private static readonly TimeSpan SummaryInterval = LogVolume.Hour;
 
     private readonly object _gate = new object();
     private readonly string _subject;
     private readonly ILog _log;
     private readonly IClock _clock;
     private readonly RepeatWindow _runs;
-    private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.Ordinal);
+    private readonly FailureTexts _seen = new FailureTexts();
 
     // The run of failures going on: how many attempts have failed in it, and whether it is logged
     // in full rather than summed up. Under _gate.
@@ -43,12 +43,14 @@ internal sealed class AttemptLog {
     private int _summedRecoveries;
     private string _lastReason = string.Empty;
 
-    // subject: what the summary is about, as the step's own lines name it ("lighting for <path>").
-    public AttemptLog(string subject, ILog log, IClock clock) {
+    // subject: what the summary is about, as the step's own lines name it ("lighting for <path>"),
+    // and what the count of its runs in the hour is kept under in budgets: the process's, so it
+    // outlives the build a refresh replaces, or null for a count of its own.
+    public AttemptLog(string subject, ILog log, IClock clock, LogBudgets? budgets = null) {
         _subject = subject ?? throw new ArgumentNullException(nameof(subject));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
-        _runs = new RepeatWindow(clock);
+        _runs = LogBudgets.WindowOf(budgets, "attempts " + subject, clock);
     }
 
     /// <summary>
@@ -76,7 +78,7 @@ internal sealed class AttemptLog {
                 return;
             }
 
-            if (_seen.Add(reason)) {
+            if (_seen.IsNew(reason)) {
                 _log.Write(line);
             }
         }

@@ -141,7 +141,7 @@ internal sealed class HidTransport : IDeviceTransport {
         _delay = delay;
         _setFeature = hid.SetFeature;
         _getInputReport = hid.GetInputReport;
-        _schedule = new ReopenSchedule(device.DevicePath, calls.Clock, log);
+        _schedule = new ReopenSchedule(device.DevicePath, calls.Clock, log, calls.ReopenLogOf(device.DevicePath));
 
         int featureReportLength = device.Capabilities.FeatureReportLength;
         _featureReportLength = featureReportLength > 0 ? featureReportLength : DefaultFeatureReportLength;

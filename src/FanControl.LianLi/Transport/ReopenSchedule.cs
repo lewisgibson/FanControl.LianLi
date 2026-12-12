@@ -13,22 +13,24 @@ namespace FanControl.LianLi.Transport;
 /// have been in the <see cref="RepeatWindowMilliseconds"/> before it, so a device that keeps failing
 /// again soon after each reopen writes its first three reopen lines, not one per reopen, and the next
 /// one logged says how many went unlogged in between (the controller's loop sums such a run up once an
-/// hour). Worker-thread only, like the handles it guards, apart from <see cref="IsFaulted"/>, which is
-/// read across threads.
+/// hour). What is logged is counted in a <see cref="ReopenLog"/> the process keeps per device
+/// (<see cref="DeviceCallGate.ReopenLogOf"/>), so a refresh, which opens every transport again, does not
+/// start the count afresh. Worker-thread only, like the handles it guards, apart from
+/// <see cref="IsFaulted"/> and <see cref="Generation"/>, which are read across threads.
 /// </summary>
 internal sealed class ReopenSchedule {
     /// <summary>
     /// How many reopens in any <see cref="RepeatWindowMilliseconds"/> are logged: the same count as the
-    /// controller's own lines (Devices.RepeatWindow.LoggedPerHour), so a device's first three failures
-    /// in an hour are logged in full, reopen included.
+    /// controller's own lines (<see cref="LogVolume.RunsLoggedPerHour"/>), so a device's first three
+    /// failures in an hour are logged in full, reopen included.
     /// </summary>
-    public const int LoggedPerHour = 3;
+    public const int LoggedPerHour = LogVolume.RunsLoggedPerHour;
 
     /// <summary>
     /// The span over which <see cref="LoggedPerHour"/> is counted: an hour, the interval at which the
     /// controller's loop sums up a device that keeps failing.
     /// </summary>
-    public const long RepeatWindowMilliseconds = 60L * 60 * 1000;
+    public const long RepeatWindowMilliseconds = LogVolume.HourMilliseconds;
 
     private readonly string _devicePath;
     private readonly IDeviceCallClock _clock;
@@ -36,23 +38,24 @@ internal sealed class ReopenSchedule {
     private readonly DoublingBackoff _backoff;
 
     private volatile bool _faulted;
-    private int _generation;
+
+    // Written only by the worker thread (Fault), but read by others too: a stand-in's rebuild thread
+    // raising its adoption asks a FLEX receiver which sensors it drives, which reads it. Volatile, as
+    // the fault flag is, so that reader sees the worker's latest fault.
+    private volatile int _generation;
 
     // Transfers refused or retried since the handle faulted, for the reopen line.
     private int _faultedTransfers;
 
-    // When the last reopens happened, up to LoggedPerHour of them, oldest at _oldestReopen once all
-    // are filled, and how many have gone unlogged since the last line.
-    private readonly long[] _recentReopens = new long[LoggedPerHour];
-    private int _reopens;
-    private int _oldestReopen;
-    private int _unloggedReopens;
+    private readonly ReopenLog _reopenLog;
 
-    public ReopenSchedule(string devicePath, IDeviceCallClock clock, ILog log) {
+    // reopens: the device's, from the process's gate, or null for one of its own.
+    public ReopenSchedule(string devicePath, IDeviceCallClock clock, ILog log, ReopenLog? reopens = null) {
         _devicePath = devicePath ?? throw new ArgumentNullException(nameof(devicePath));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _backoff = new DoublingBackoff(DoublingBackoff.DeviceFirstGapMilliseconds, DoublingBackoff.DeviceMaximumGapMilliseconds, clock);
+        _reopenLog = reopens ?? new ReopenLog();
     }
 
     /// <summary>Whether the handle no longer reaches the device and waits for a reopen.</summary>
@@ -89,27 +92,56 @@ internal sealed class ReopenSchedule {
         _faulted = false;
         _backoff.Reset();
 
-        long now = _clock.NowMilliseconds;
-        bool repeat = false;
-        if (_reopens < LoggedPerHour) {
-            _recentReopens[_reopens++] = now;
-        } else {
-            repeat = now - _recentReopens[_oldestReopen] < RepeatWindowMilliseconds;
-            _recentReopens[_oldestReopen] = now;
-            _oldestReopen = (_oldestReopen + 1) % LoggedPerHour;
-        }
-
-        if (repeat) {
-            _unloggedReopens++;
-        } else {
-            string unlogged = _unloggedReopens > 0
-                ? string.Format(CultureInfo.InvariantCulture, "; {0} reopen(s) since the last one logged", _unloggedReopens)
+        int unlogged = _reopenLog.Record(_clock.NowMilliseconds);
+        if (unlogged >= 0) {
+            string since = unlogged > 0
+                ? string.Format(CultureInfo.InvariantCulture, "; {0} reopen(s) since the last one logged", unlogged)
                 : string.Empty;
             _log.Write(string.Format(
-                CultureInfo.InvariantCulture, "  reopened {0} after {1} faulted transfer(s){2}", _devicePath, _faultedTransfers, unlogged));
-            _unloggedReopens = 0;
+                CultureInfo.InvariantCulture, "  reopened {0} after {1} faulted transfer(s){2}", _devicePath, _faultedTransfers, since));
         }
 
         _faultedTransfers = 0;
+    }
+
+    /// <summary>
+    /// When one device's last reopens happened, up to <see cref="LoggedPerHour"/> of them, and how many
+    /// have gone unlogged since the last line. Shared by the transports a process opens on the device,
+    /// one after another, so it is locked.
+    /// </summary>
+    internal sealed class ReopenLog {
+        private readonly object _gate = new object();
+
+        // Oldest at _oldest once all are filled.
+        private readonly long[] _recent = new long[LoggedPerHour];
+        private int _count;
+        private int _oldest;
+        private int _unlogged;
+
+        /// <summary>
+        /// Record a reopen at <paramref name="nowMilliseconds"/>: -1 when it is not to be logged, or
+        /// how many went unlogged since the last one that was.
+        /// </summary>
+        public int Record(long nowMilliseconds) {
+            lock (_gate) {
+                bool repeat = false;
+                if (_count < LoggedPerHour) {
+                    _recent[_count++] = nowMilliseconds;
+                } else {
+                    repeat = nowMilliseconds - _recent[_oldest] < RepeatWindowMilliseconds;
+                    _recent[_oldest] = nowMilliseconds;
+                    _oldest = (_oldest + 1) % LoggedPerHour;
+                }
+
+                if (repeat) {
+                    _unlogged++;
+                    return -1;
+                }
+
+                int unlogged = _unlogged;
+                _unlogged = 0;
+                return unlogged;
+            }
+        }
     }
 }

@@ -5,7 +5,7 @@ namespace FanControl.LianLi.Devices;
 /// <summary>
 /// One physical controllable device the worker drives: a fan/pump controller with a
 /// fixed set of channels. The FanControl-thread methods (<see cref="SetTarget"/>,
-/// <see cref="ReleaseChannel"/>, <see cref="GetRpm"/>) only mutates in-memory state;
+/// <see cref="ReleaseChannel"/>, <see cref="GetRpm"/>) only mutate in-memory state;
 /// every USB transfer happens on the worker-thread methods (<see cref="ApplyPending"/>,
 /// <see cref="PollRpm"/>). This is the interface the worker and the plugin's sensor wiring
 /// depend on, so a device family (the Uni 0x0CF2 controllers, the 0x0416 command-packet

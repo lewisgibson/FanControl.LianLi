@@ -17,8 +17,7 @@ namespace FanControl.LianLi.Protocol;
 /// motherboard" switch is on, when both its lights name the motherboard as the source and the
 /// saved colours ride along unused, exactly as L-Connect writes them.
 /// </summary>
-internal static class Galahad2LightingEncoder
-{
+internal static class Galahad2LightingEncoder {
     // Command bytes and payload sizes (LConnectCore.Products.Galahad2Trinity; the Galahad2Vision
     // and HydroShiftLCD packets carry the same bytes at the same offsets).
     private const byte SetFanLightCommand = 0x85;
@@ -44,27 +43,22 @@ internal static class Galahad2LightingEncoder
     /// <paramref name="motherboardArgbSync"/>. At least one pump setting is required.
     /// </summary>
     public static IReadOnlyList<LightingTransfer> Encode(
-        Galahad2FanLightingState fan, IReadOnlyList<Galahad2PumpLightingState> pumps, bool motherboardArgbSync = false)
-    {
-        if (fan is null)
-        {
+        Galahad2FanLightingState fan, IReadOnlyList<Galahad2PumpLightingState> pumps, bool motherboardArgbSync = false) {
+        if (fan is null) {
             throw new ArgumentNullException(nameof(fan));
         }
 
-        if (pumps is null)
-        {
+        if (pumps is null) {
             throw new ArgumentNullException(nameof(pumps));
         }
 
-        if (pumps.Count == 0)
-        {
+        if (pumps.Count == 0) {
             throw new ArgumentException("A Trinity look carries at least one pump light.", nameof(pumps));
         }
 
         byte source = motherboardArgbSync ? SourceMotherboard : SourceMcu;
         var transfers = new List<LightingTransfer>(1 + pumps.Count) { EncodeFan(fan, source) };
-        foreach (Galahad2PumpLightingState pump in pumps)
-        {
+        foreach (Galahad2PumpLightingState pump in pumps) {
             transfers.Add(EncodePump(pump ?? throw new ArgumentException("A pump light is missing.", nameof(pumps)), source));
         }
 
@@ -76,21 +70,17 @@ internal static class Galahad2LightingEncoder
     /// halves that were saved: either may be null, not both. A dynamic screen look is the caller's
     /// to withhold (see <see cref="Galahad2ScreenLightingState.IsDynamicMode"/>).
     /// </summary>
-    public static IReadOnlyList<LightingTransfer> EncodeVision(Galahad2FanLightingState? fan, Galahad2ScreenLightingState? screen)
-    {
-        if (fan is null && screen is null)
-        {
+    public static IReadOnlyList<LightingTransfer> EncodeVision(Galahad2FanLightingState? fan, Galahad2ScreenLightingState? screen) {
+        if (fan is null && screen is null) {
             throw new ArgumentException("A Vision look needs its fan light or its screen ring.", nameof(fan));
         }
 
         var transfers = new List<LightingTransfer>(2);
-        if (fan != null)
-        {
+        if (fan != null) {
             transfers.Add(EncodeFan(fan, SourceMcu));
         }
 
-        if (screen != null)
-        {
+        if (screen != null) {
             transfers.Add(EncodeScreen(screen));
         }
 
@@ -101,18 +91,15 @@ internal static class Galahad2LightingEncoder
     /// Encode a HydroShift LCD's fan light (0x85), the one lighting packet L-Connect sends it: its
     /// radiator fans are its only LEDs.
     /// </summary>
-    public static IReadOnlyList<LightingTransfer> EncodeHydroShiftLcd(Galahad2FanLightingState fan)
-    {
-        if (fan is null)
-        {
+    public static IReadOnlyList<LightingTransfer> EncodeHydroShiftLcd(Galahad2FanLightingState fan) {
+        if (fan is null) {
             throw new ArgumentNullException(nameof(fan));
         }
 
         return new List<LightingTransfer>(1) { EncodeFan(fan, SourceMcu) };
     }
 
-    private static LightingTransfer EncodeFan(Galahad2FanLightingState fan, byte source)
-    {
+    private static LightingTransfer EncodeFan(Galahad2FanLightingState fan, byte source) {
         byte[] payload = new byte[FanPayloadLength];
         payload[0] = (byte)fan.Mode; // fan mode is the direct enum value (no modulo)
         payload[1] = (byte)fan.Brightness;
@@ -126,8 +113,7 @@ internal static class Galahad2LightingEncoder
         return new LightingTransfer(isFeature: false, CommandPacket.Build(SetFanLightCommand, payload));
     }
 
-    private static LightingTransfer EncodePump(Galahad2PumpLightingState pump, byte source)
-    {
+    private static LightingTransfer EncodePump(Galahad2PumpLightingState pump, byte source) {
         byte[] payload = new byte[PumpPayloadLength];
         payload[0] = (byte)pump.Scope;
         payload[1] = (byte)(pump.Mode % 1000); // pump mode strips the scope band the scope byte carries
@@ -140,8 +126,7 @@ internal static class Galahad2LightingEncoder
         return new LightingTransfer(isFeature: false, CommandPacket.Build(SetPumpLightCommand, payload));
     }
 
-    private static LightingTransfer EncodeScreen(Galahad2ScreenLightingState screen)
-    {
+    private static LightingTransfer EncodeScreen(Galahad2ScreenLightingState screen) {
         byte[] payload = new byte[PumpPayloadLength];
         payload[0] = ScreenScopeInner;
         payload[1] = (byte)screen.Mode; // the ring mode is the direct enum value (no modulo)
@@ -156,11 +141,9 @@ internal static class Galahad2LightingEncoder
 
     private static byte ScaleSlider(int slider) => slider == ScreenSliderUnset ? (byte)0 : (byte)(slider / ScreenSliderStep);
 
-    private static void WriteColors(byte[] payload, int offset, IReadOnlyList<RgbColor> colors)
-    {
+    private static void WriteColors(byte[] payload, int offset, IReadOnlyList<RgbColor> colors) {
         int count = colors.Count < MaxColors ? colors.Count : MaxColors;
-        for (int i = 0; i < count; i++)
-        {
+        for (int i = 0; i < count; i++) {
             int at = offset + (i * 3);
             payload[at] = colors[i].R;
             payload[at + 1] = colors[i].G;

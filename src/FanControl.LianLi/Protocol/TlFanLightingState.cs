@@ -11,11 +11,9 @@ namespace FanControl.LianLi.Protocol;
 /// and <see cref="Brightness"/> are the raw L-Connect enum values; the encoder translates the mode
 /// to its wire byte and writes the colours in R,G,B order.
 /// </summary>
-internal sealed class TlFanLightingState
-{
+internal sealed class TlFanLightingState {
     /// <summary>Create the saved lighting state for one TL fan.</summary>
-    public TlFanLightingState(int port, int fanIndex, int mode, int speed, int direction, int brightness, IReadOnlyList<RgbColor> colors)
-    {
+    public TlFanLightingState(int port, int fanIndex, int mode, int speed, int direction, int brightness, IReadOnlyList<RgbColor> colors) {
         Port = port;
         FanIndex = fanIndex;
         Mode = mode;

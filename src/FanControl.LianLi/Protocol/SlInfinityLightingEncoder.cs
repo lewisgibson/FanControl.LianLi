@@ -26,8 +26,7 @@ namespace FanControl.LianLi.Protocol;
 /// motherboard's ARGB header. The saved mode integer, colours, and brightness are each translated
 /// to the controller's wire encoding before they are written.
 /// </remarks>
-internal static class SlInfinityLightingEncoder
-{
+internal static class SlInfinityLightingEncoder {
     // Every Uni report starts with report id 0xE0 (224). Feature reports are a fixed 7 bytes
     // and the colour output report a fixed 353 bytes (header + per-LED data, zero-padded).
     private const byte ReportId = 0xE0;
@@ -193,24 +192,20 @@ internal static class SlInfinityLightingEncoder
         IReadOnlyList<LightingPortState> ports,
         IReadOnlyList<int>? quantity,
         bool motherboardArgbSync = false,
-        IReadOnlyList<int>? mergeOrder = null)
-    {
-        if (ports is null)
-        {
+        IReadOnlyList<int>? mergeOrder = null) {
+        if (ports is null) {
             throw new ArgumentNullException(nameof(ports));
         }
 
         var transfers = new List<LightingTransfer>();
 
         IReadOnlyList<int> fanQuantity = NormalizeQuantity(quantity);
-        for (int group = 0; group < 4; group++)
-        {
+        for (int group = 0; group < 4; group++) {
             transfers.Add(Feature(EncodeQuantity(group, fanQuantity[group])));
         }
 
         byte[] mergeOrderReport = UniFanLightingEncoder.EncodeMergeOrderReport(MergeOrderRegister, mergeOrder);
-        if (motherboardArgbSync)
-        {
+        if (motherboardArgbSync) {
             transfers.Add(Feature(mergeOrderReport));
             transfers.Add(Feature(EncodeArgbSync()));
             return transfers;
@@ -218,21 +213,18 @@ internal static class SlInfinityLightingEncoder
 
         // Only port 0 decides merge mode, as L-Connect's isMergeMode reads only port 0's saved mode.
         LightingPortState? merged = ports.FirstOrDefault(p => p.Port == 0 && MergeModes.Contains(p.Mode));
-        if (merged != null)
-        {
+        if (merged != null) {
             // The default look on every port and its frame first, as L-Connect's cold start writes
             // them (setFanQuantity's setAllLightingConfig, before setMergeOrder); then the merge
             // order; then ports 7..1, whose saved looks are stale in merge mode, are blanked rather
             // than replayed, port 0 is written last, and nothing latches a frame after it.
-            for (int port = PortCount - 1; port >= 0; port--)
-            {
+            for (int port = PortCount - 1; port >= 0; port--) {
                 AppendPort(transfers, DefaultLookPort(port));
             }
 
             transfers.Add(Feature(EncodeFrame()));
             transfers.Add(Feature(mergeOrderReport));
-            for (int port = PortCount - 1; port >= 1; port--)
-            {
+            for (int port = PortCount - 1; port >= 1; port--) {
                 transfers.Add(Feature(EncodeEffectSetting(port, BlankWireMode, speed: 0, direction: 0, BrightnessOff)));
             }
 
@@ -240,8 +232,7 @@ internal static class SlInfinityLightingEncoder
             return transfers;
         }
 
-        foreach (LightingPortState port in ports.OrderByDescending(p => p.Port))
-        {
+        foreach (LightingPortState port in ports.OrderByDescending(p => p.Port)) {
             AppendPort(transfers, port);
         }
 
@@ -255,12 +246,10 @@ internal static class SlInfinityLightingEncoder
     private static LightingPortState DefaultLookPort(int port) => new LightingPortState(
         port, (port & 1) == 0 ? DefaultLookInnerMode : DefaultLookOuterMode, speed: 0, direction: 0, brightness: 0, DefaultLookColors);
 
-    private static void AppendPort(List<LightingTransfer> transfers, LightingPortState port)
-    {
+    private static void AppendPort(List<LightingTransfer> transfers, LightingPortState port) {
         // Only a port whose saved mode is in the lookup is applied; an unrecognised mode leaves
         // that port untouched while the others still apply.
-        if (!ModeToWire.TryGetValue(port.Mode, out byte wireMode))
-        {
+        if (!ModeToWire.TryGetValue(port.Mode, out byte wireMode)) {
             return;
         }
 
@@ -270,17 +259,14 @@ internal static class SlInfinityLightingEncoder
             port.Port, wireMode, port.Speed, port.Direction, NormalizeBrightness(port.Brightness))));
     }
 
-    private static RgbColor[] ExpandColors(int mode, IReadOnlyList<RgbColor> colors)
-    {
+    private static RgbColor[] ExpandColors(int mode, IReadOnlyList<RgbColor> colors) {
         // The dedicated inner/outer static+breathing modes fill the whole ring (one colour per
         // fan); every other mode uses the 16-slot fan-group palette.
-        if (InnerExpansionModes.Contains(mode))
-        {
+        if (InnerExpansionModes.Contains(mode)) {
             return ExpandPerFan(colors, ledsPerFan: 8);   // inner ring: 4 fans x 8 = 32
         }
 
-        if (OuterExpansionModes.Contains(mode))
-        {
+        if (OuterExpansionModes.Contains(mode)) {
             return ExpandPerFan(colors, ledsPerFan: 12);  // outer ring: 4 fans x 12 = 48
         }
 
@@ -288,14 +274,11 @@ internal static class SlInfinityLightingEncoder
     }
 
     // Fan i takes colours[i] across all its LEDs; fans past the supplied colours go black.
-    private static RgbColor[] ExpandPerFan(IReadOnlyList<RgbColor> colors, int ledsPerFan)
-    {
+    private static RgbColor[] ExpandPerFan(IReadOnlyList<RgbColor> colors, int ledsPerFan) {
         var leds = new RgbColor[4 * ledsPerFan];
-        for (int fan = 0; fan < 4; fan++)
-        {
+        for (int fan = 0; fan < 4; fan++) {
             RgbColor color = fan < colors.Count ? colors[fan] : default;
-            for (int led = 0; led < ledsPerFan; led++)
-            {
+            for (int led = 0; led < ledsPerFan; led++) {
                 leds[(fan * ledsPerFan) + led] = color;
             }
         }
@@ -304,13 +287,10 @@ internal static class SlInfinityLightingEncoder
     }
 
     // Every fan shows the same 4-slot palette; slot j takes colours[j], black past the end.
-    private static RgbColor[] ExpandFanGroup(IReadOnlyList<RgbColor> colors)
-    {
+    private static RgbColor[] ExpandFanGroup(IReadOnlyList<RgbColor> colors) {
         var leds = new RgbColor[16];
-        for (int fan = 0; fan < 4; fan++)
-        {
-            for (int slot = 0; slot < 4; slot++)
-            {
+        for (int fan = 0; fan < 4; fan++) {
+            for (int slot = 0; slot < 4; slot++) {
                 leds[(fan * 4) + slot] = slot < colors.Count ? colors[slot] : default;
             }
         }
@@ -318,22 +298,17 @@ internal static class SlInfinityLightingEncoder
         return leds;
     }
 
-    private static byte NormalizeBrightness(int brightness)
-    {
+    private static byte NormalizeBrightness(int brightness) {
         return brightness == BrightnessLowest ? BrightnessOff : (byte)brightness;
     }
 
-    private static IReadOnlyList<int> NormalizeQuantity(IReadOnlyList<int>? quantity)
-    {
-        if (quantity is null || quantity.Count != 4)
-        {
+    private static IReadOnlyList<int> NormalizeQuantity(IReadOnlyList<int>? quantity) {
+        if (quantity is null || quantity.Count != 4) {
             return DefaultQuantity;
         }
 
-        foreach (int value in quantity)
-        {
-            if (value < 0 || value > 4)
-            {
+        foreach (int value in quantity) {
+            if (value < 0 || value > 4) {
                 return DefaultQuantity;
             }
         }
@@ -343,14 +318,12 @@ internal static class SlInfinityLightingEncoder
 
     // Colour output report: {E0, 0x30|port} then each LED as R, B, G (the wire order swaps green
     // and blue). Built by index because the LED count varies; the rest of the 353 bytes stays zero.
-    private static byte[] EncodeColorSetting(int port, RgbColor[] leds)
-    {
+    private static byte[] EncodeColorSetting(int port, RgbColor[] leds) {
         var report = new byte[ColorReportLength];
         report[0] = ReportId;
         report[1] = (byte)(0x30 | (port & 0x0F));
         int offset = 2;
-        foreach (RgbColor led in leds)
-        {
+        foreach (RgbColor led in leds) {
             report[offset] = led.R;
             report[offset + 1] = led.B;
             report[offset + 2] = led.G;

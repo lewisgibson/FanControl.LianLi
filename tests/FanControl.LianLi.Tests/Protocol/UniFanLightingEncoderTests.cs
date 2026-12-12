@@ -15,8 +15,7 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// ARGB-sync hand-over is asserted once for every family against the fan protocol's own report,
 /// and each family's merge sequence and (on the v2 families) merge-order report, every byte of them.
 /// </summary>
-public sealed class UniFanLightingEncoderTests
-{
+public sealed class UniFanLightingEncoderTests {
     [Theory]
     [InlineData(0xA100, "Sl")]
     [InlineData(0xA106, "Sl")]
@@ -24,10 +23,8 @@ public sealed class UniFanLightingEncoderTests
     [InlineData(0xA103, "SlV2")]
     [InlineData(0xA105, "SlV2")]
     [InlineData(0xA104, "AlV2")]
-    public void ForProduct_GivesEachUniFanProductItsFamilysProfile(int productId, string family)
-    {
-        UniFanLightingProfile expected = family switch
-        {
+    public void ForProduct_GivesEachUniFanProductItsFamilysProfile(int productId, string family) {
+        UniFanLightingProfile expected = family switch {
             "Sl" => UniFanLightingProfiles.Sl,
             "Al" => UniFanLightingProfiles.Al,
             "SlV2" => UniFanLightingProfiles.SlV2,
@@ -49,14 +46,12 @@ public sealed class UniFanLightingEncoderTests
     [InlineData("Al", 0x40, 65, 5)]
     [InlineData("SlV2", 0x60, 97, 6)]
     [InlineData("AlV2", 0x60, 97, 6)]
-    public void MotherboardArgbSync_WritesQuantityThenTheFamilysSyncRegisterAndNoLook(string family, byte quantityRegister, byte syncRegister, int count)
-    {
+    public void MotherboardArgbSync_WritesQuantityThenTheFamilysSyncRegisterAndNoLook(string family, byte quantityRegister, byte syncRegister, int count) {
         // L-Connect's Init and resume with the controller's "sync to motherboard" switch on: the
         // fan quantity (and on the v2 families the merge order), then the family's ARGB-sync
         // register written 1, and no look or frame. The sync report is identical to the one the
         // ARGB build sends through the fan protocol.
-        (UniFanLightingProfile profile, IFanProtocol protocol) = family switch
-        {
+        (UniFanLightingProfile profile, IFanProtocol protocol) = family switch {
             "Sl" => (UniFanLightingProfiles.Sl, (IFanProtocol)new SlProtocol()),
             "Al" => (UniFanLightingProfiles.Al, new AlProtocol()),
             "SlV2" => (UniFanLightingProfiles.SlV2, new SlV2Protocol()),
@@ -75,8 +70,7 @@ public sealed class UniFanLightingEncoderTests
     // ---- SL (0xA100 / Redragon 0xA106): 4 ports, forward order, register 0x32 packed, frame 1 ----
 
     [Fact]
-    public void Sl_StaticColor_EmitsPackedQuantityFullExpansionEffectThenFrame()
-    {
+    public void Sl_StaticColor_EmitsPackedQuantityFullExpansionEffectThenFrame() {
         // StaticColor (mode 26 -> wire 1) fills 4 fans x 16 LEDs, one saved colour per fan.
         var ports = new[]
         {
@@ -99,8 +93,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Sl_FanGroupMode_AppliesPortsLowToHigh()
-    {
+    public void Sl_FanGroupMode_AppliesPortsLowToHigh() {
         // ColorCycle (mode 3 -> wire 35) uses the 16-slot fan-group palette (4 fans x 4 slots).
         var low = Port(port: 0, mode: 3, speed: 1, direction: 0, brightness: 0, Rgb(0, 215, 255), Rgb(0, 8, 255));
         var high = Port(port: 1, mode: 3, speed: 255, direction: 1, brightness: 0, Rgb(0, 215, 255), Rgb(0, 8, 255));
@@ -116,8 +109,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Sl_LowestBrightness_IsSentAsOff()
-    {
+    public void Sl_LowestBrightness_IsSentAsOff() {
         var ports = new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 4, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.Sl, ports, new[] { 4, 4, 4, 4 });
@@ -126,8 +118,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Sl_UnknownMode_SkipsPortButKeepsQuantityAndFrame()
-    {
+    public void Sl_UnknownMode_SkipsPortButKeepsQuantityAndFrame() {
         var ports = new[] { Port(port: 0, mode: 9999, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.Sl, ports, new[] { 4, 4, 4, 4 });
@@ -137,8 +128,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Sl_NullQuantity_DefaultsToThreePerGroup()
-    {
+    public void Sl_NullQuantity_DefaultsToThreePerGroup() {
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(
             UniFanLightingProfiles.Sl,
             new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 0, Rgb(1, 0, 0)) },
@@ -151,8 +141,7 @@ public sealed class UniFanLightingEncoderTests
     // ---- AL (0xA101): 8 ports, reverse order, register 0x40 separate bytes, frame 1 ----
 
     [Fact]
-    public void Al_InnerMode_EmitsSeparateQuantityPerFanExpansionEffectThenFrame()
-    {
+    public void Al_InnerMode_EmitsSeparateQuantityPerFanExpansionEffectThenFrame() {
         // Breathing_Inner (mode 36 -> wire 2) fills 4 fans x 8 LEDs, one saved colour per fan.
         var ports = new[]
         {
@@ -175,8 +164,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Al_OuterCornerMode_ExpandsFourCornersOfThreeLeds()
-    {
+    public void Al_OuterCornerMode_ExpandsFourCornersOfThreeLeds() {
         // BreathingColorful_Outer (mode 71 -> wire 2) fills 4 fans x 12 LEDs as 4 corners x 3.
         var ports = new[]
         {
@@ -190,8 +178,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Al_FanGroupMode_AppliesPortsHighToLow()
-    {
+    public void Al_FanGroupMode_AppliesPortsHighToLow() {
         // Contest (mode 5 -> wire 51) uses the 16-slot fan-group palette; AL applies ports 7->0.
         var low = Port(port: 0, mode: 5, speed: 0, direction: 0, brightness: 0, Rgb(9, 9, 9));
         var high = Port(port: 3, mode: 5, speed: 0, direction: 0, brightness: 0, Rgb(9, 9, 9));
@@ -206,8 +193,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Al_LowestBrightness_IsSentAsOff()
-    {
+    public void Al_LowestBrightness_IsSentAsOff() {
         var ports = new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 4, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.Al, ports, new[] { 4, 4, 4, 4 });
@@ -216,8 +202,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Al_UnknownMode_SkipsPortButKeepsQuantityAndFrame()
-    {
+    public void Al_UnknownMode_SkipsPortButKeepsQuantityAndFrame() {
         var ports = new[] { Port(port: 0, mode: 9999, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.Al, ports, new[] { 4, 4, 4, 4 });
@@ -229,8 +214,7 @@ public sealed class UniFanLightingEncoderTests
     // ---- SL v2 (0xA103 / 0xA105): 4 ports, forward order, register 0x60 packed, frame 4 ----
 
     [Fact]
-    public void SlV2_StaticColor_EmitsPackedQuantityFullExpansionEffectThenFrameFour()
-    {
+    public void SlV2_StaticColor_EmitsPackedQuantityFullExpansionEffectThenFrameFour() {
         // StaticColor (mode 26 -> wire 1) fills 6 fans x 16 LEDs, one saved colour per fan.
         var ports = new[]
         {
@@ -257,8 +241,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void SlV2_FanGroupMode_AppliesPortsLowToHigh()
-    {
+    public void SlV2_FanGroupMode_AppliesPortsLowToHigh() {
         // ColorCycle (mode 3 -> wire 35) uses the 24-slot fan-group palette (6 fans x 4 slots).
         var low = Port(port: 0, mode: 3, speed: 0, direction: 0, brightness: 0, Rgb(1, 2, 3), Rgb(4, 5, 6));
         var high = Port(port: 2, mode: 3, speed: 0, direction: 0, brightness: 0, Rgb(1, 2, 3), Rgb(4, 5, 6));
@@ -274,8 +257,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void SlV2_LowestBrightness_IsSentAsOff()
-    {
+    public void SlV2_LowestBrightness_IsSentAsOff() {
         var ports = new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 4, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.SlV2, ports, new[] { 3, 3, 3, 3 });
@@ -284,8 +266,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void SlV2_QuantityOutOfSixRange_FallsBackToDefaultThree()
-    {
+    public void SlV2_QuantityOutOfSixRange_FallsBackToDefaultThree() {
         // 7 exceeds SL v2's max of 6, so the whole quantity falls back to the default {3,3,3,3}.
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(
             UniFanLightingProfiles.SlV2,
@@ -297,8 +278,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void SlV2_UnknownMode_SkipsPortButKeepsQuantityAndFrame()
-    {
+    public void SlV2_UnknownMode_SkipsPortButKeepsQuantityAndFrame() {
         var ports = new[] { Port(port: 0, mode: 9999, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.SlV2, ports, new[] { 3, 3, 3, 3 });
@@ -311,8 +291,7 @@ public sealed class UniFanLightingEncoderTests
     // ---- AL v2 (0xA104): 8 ports, reverse order, register 0x60 separate bytes, frame 1 ----
 
     [Fact]
-    public void AlV2_InnerMode_EmitsSeparateQuantityPerFanExpansionEffectThenFrame()
-    {
+    public void AlV2_InnerMode_EmitsSeparateQuantityPerFanExpansionEffectThenFrame() {
         // StaticColor_Inner (mode 62 -> wire 1) fills 6 fans x 8 LEDs, one saved colour per fan.
         var colors = new[] { Rgb(1, 1, 1), Rgb(2, 2, 2), Rgb(3, 3, 3), Rgb(4, 4, 4), Rgb(5, 5, 5), Rgb(6, 6, 6) };
         var ports = new[] { Port(port: 0, mode: 62, speed: 0, direction: 0, brightness: 0, colors) };
@@ -337,8 +316,7 @@ public sealed class UniFanLightingEncoderTests
     [Theory]
     [InlineData(70, 2)] // Breathing_Outer
     [InlineData(92, 1)] // StaticColor_Outer
-    public void AlAndAlV2_OuterRingModes_FillTwelveLedsPerFan(int mode, int wire)
-    {
+    public void AlAndAlV2_OuterRingModes_FillTwelveLedsPerFan(int mode, int wire) {
         var colors = new[] { Rgb(1, 1, 1), Rgb(2, 2, 2), Rgb(3, 3, 3), Rgb(4, 4, 4), Rgb(5, 5, 5), Rgb(6, 6, 6) };
         var ports = new[] { Port(port: 0, mode: mode, speed: 0, direction: 0, brightness: 0, colors) };
 
@@ -352,8 +330,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void AlV2_MeteorMode_CycleFillsFanGroupPalette()
-    {
+    public void AlV2_MeteorMode_CycleFillsFanGroupPalette() {
         // Meteor (mode 12 -> wire 25) cycle-fills the 6 fans x 6 slots: slot j = colours[j % count].
         var palette = new[] { Rgb(1, 0, 0), Rgb(0, 2, 0), Rgb(0, 0, 3), Rgb(4, 4, 0) };
         var ports = new[] { Port(port: 0, mode: 12, speed: 0, direction: 0, brightness: 0, palette) };
@@ -365,8 +342,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void AlV2_OuterCornerMode_ExpandsFourCornersOfThreeLeds()
-    {
+    public void AlV2_OuterCornerMode_ExpandsFourCornersOfThreeLeds() {
         // StaticColorful_Outer (mode 93 -> wire 1) fills 6 fans x 12 LEDs as 4 corners x 3.
         var ports = new[]
         {
@@ -380,8 +356,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void AlV2_FanGroupMode_AppliesPortsHighToLow()
-    {
+    public void AlV2_FanGroupMode_AppliesPortsHighToLow() {
         // ColorCycle (mode 3 -> wire 46) uses the 36-slot fan-group palette; AL v2 applies 7->0.
         var low = Port(port: 0, mode: 3, speed: 0, direction: 0, brightness: 0, Rgb(9, 8, 7));
         var high = Port(port: 5, mode: 3, speed: 0, direction: 0, brightness: 0, Rgb(9, 8, 7));
@@ -395,8 +370,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void AlV2_LowestBrightness_IsSentAsOff()
-    {
+    public void AlV2_LowestBrightness_IsSentAsOff() {
         var ports = new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 4, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> transfers = UniFanLightingEncoder.Encode(UniFanLightingProfiles.AlV2, ports, new[] { 3, 3, 3, 3 });
@@ -405,8 +379,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void AlV2_ReflectOuterAndUnknownMode_AreSkipped()
-    {
+    public void AlV2_ReflectOuterAndUnknownMode_AreSkipped() {
         // Reflect_Outer (86) is absent from AL v2's lookup, so its port is skipped like any
         // unrecognised mode - only the quantity reports and the frame latch remain.
         var ports = new[] { Port(port: 0, mode: 86, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
@@ -423,8 +396,7 @@ public sealed class UniFanLightingEncoderTests
     [Theory]
     [InlineData(104, 36)] // Meteor_Merge
     [InlineData(107, 28)] // Runway_Merge
-    public void Sl_MergeEffectOnPortZero_WritesTheLookThenStartMergeThenPortZeroAgain(int mode, byte wire)
-    {
+    public void Sl_MergeEffectOnPortZero_WritesTheLookThenStartMergeThenPortZeroAgain(int mode, byte wire) {
         // SLFanController: setFanQuantity applies every port and latches the frame, then
         // setMergeLighting sends SLFanDevice.StartMerge {E0,10,33,0,1,2,3,8} and port 0 once more,
         // with no frame after it. The other saved ports are still written first, as L-Connect does.
@@ -450,8 +422,7 @@ public sealed class UniFanLightingEncoderTests
     [Theory]
     [InlineData(100, 51)] // Contest_Merge
     [InlineData(108, 50)] // Scan_Merge
-    public void Al_MergeEffectOnPortZero_WritesTheLookThenMergeOnThenPortZeroAgain(int mode, byte wire)
-    {
+    public void Al_MergeEffectOnPortZero_WritesTheLookThenMergeOnThenPortZeroAgain(int mode, byte wire) {
         // ALFanController: the look and frame from setFanQuantity, then setMergeLighting sends
         // ALFanDevice.SendMergeCommand(true) {E0,10,43,1} and port 0 again, no frame after.
         var ports = new[] { Port(port: 0, mode: mode, speed: 0, direction: 0, brightness: 0, Rgb(1, 2, 3)) };
@@ -471,8 +442,7 @@ public sealed class UniFanLightingEncoderTests
     [InlineData(107, 43)] // Runway_Merge
     [InlineData(111, 46)] // StackMulti_Merge
     [InlineData(113, 44)] // Tide_Merge
-    public void SlV2_MergeEffectOnPortZero_WritesTheLookThenPortZeroAgain(int mode, byte wire)
-    {
+    public void SlV2_MergeEffectOnPortZero_WritesTheLookThenPortZeroAgain(int mode, byte wire) {
         // SLV2FanController.setMergeLighting is port 0 alone: no merge command (the merge is in
         // the effect byte) and no blanking, after the look and frame from setFanQuantity and the
         // merge order (ResumeSuspend: setFanQuantity, setMergeOrder, setMergeLighting).
@@ -498,8 +468,7 @@ public sealed class UniFanLightingEncoderTests
     [InlineData(112, 74)] // TailChasing_Merge
     [InlineData(113, 72)] // Tide_Merge
     [InlineData(114, 73)] // Wave_Merge
-    public void AlV2_MergeEffectOnPortZero_WritesTheLookThenPortZeroThenBlanksPortsOneToSeven(int mode, byte wire)
-    {
+    public void AlV2_MergeEffectOnPortZero_WritesTheLookThenPortZeroThenBlanksPortsOneToSeven(int mode, byte wire) {
         // ALV2FanController.setMergeLighting: port 0 first, then ports 1..7 ascending get the empty
         // config - Rainbow (wire 43) at speed 0, direction 0, brightness Off (8), and no colour
         // report because the empty colour list sends none - after the look and frame.
@@ -517,15 +486,13 @@ public sealed class UniFanLightingEncoderTests
         AssertTransfer(transfers[9], feature: true, MergeOrder(0, 1, 2, 3));
         AssertTransfer(transfers[10], feature: false, ColorReport(0, FanGroupLeds(fanCount: 6, slots: 6, cycleFill: false, Rgb(1, 2, 3))));
         AssertTransfer(transfers[11], feature: true, Feature(0xE0, 0x10, wire, 2, 1, 1));
-        for (int port = 1; port <= 7; port++)
-        {
+        for (int port = 1; port <= 7; port++) {
             AssertTransfer(transfers[11 + port], feature: true, Feature(0xE0, (byte)(0x10 | port), 43, 0, 0, 8));
         }
     }
 
     [Fact]
-    public void MergeEffectOnAnotherPort_IsNotMergeMode()
-    {
+    public void MergeEffectOnAnotherPort_IsNotMergeMode() {
         // Only port 0 decides merge mode (every family's isMergeMode reads port 0's saved mode).
         var ports = new[]
         {
@@ -540,8 +507,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void MergeOrder_WritesTheSavedOrderOnTheFamiliesThatHaveOne()
-    {
+    public void MergeOrder_WritesTheSavedOrderOnTheFamiliesThatHaveOne() {
         var ports = new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> slV2 = UniFanLightingEncoder.Encode(UniFanLightingProfiles.SlV2, ports, null, mergeOrder: new[] { 3, 2, 1, 0 });
@@ -563,8 +529,7 @@ public sealed class UniFanLightingEncoderTests
     [InlineData(new[] { 0, 1, 2, 5 })]  // a group index past L-Connect's bound of 4
     [InlineData(new[] { 0, -1, 2, 3 })] // a negative index
     [InlineData(new[] { 0, 1, 2 })]     // the wrong number of groups
-    public void MergeOrder_ThatFailsLConnectsValidation_FallsBackToItsDefault(int[] mergeOrder)
-    {
+    public void MergeOrder_ThatFailsLConnectsValidation_FallsBackToItsDefault(int[] mergeOrder) {
         // SLV2FanController.setMergeOrder returns early on such an order, leaving the default it
         // wrote at Init (0, 1, 2, 3) in place.
         var ports = new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
@@ -575,8 +540,7 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void MergeCommand_IsACopy_SoTheProfileCannotBeChangedThroughATransfer()
-    {
+    public void MergeCommand_IsACopy_SoTheProfileCannotBeChangedThroughATransfer() {
         var ports = new[] { Port(port: 0, mode: 107, speed: 0, direction: 0, brightness: 0, Rgb(1, 1, 1)) };
 
         IReadOnlyList<LightingTransfer> first = UniFanLightingEncoder.Encode(UniFanLightingProfiles.Sl, ports, null);
@@ -594,15 +558,13 @@ public sealed class UniFanLightingEncoderTests
 
     private static RgbColor Rgb(byte r, byte g, byte b) => new RgbColor(r, g, b);
 
-    private static byte[] Feature(params byte[] head)
-    {
+    private static byte[] Feature(params byte[] head) {
         var report = new byte[7];
         System.Array.Copy(head, report, head.Length);
         return report;
     }
 
-    private static byte[] ColorReport(int port, byte[] leds)
-    {
+    private static byte[] ColorReport(int port, byte[] leds) {
         var report = new byte[353];
         report[0] = 0xE0;
         report[1] = (byte)(0x30 | port);
@@ -612,14 +574,11 @@ public sealed class UniFanLightingEncoderTests
 
     // The per-fan ring as wire bytes: fan i shows colours[i] across all its LEDs (black past the
     // end), emitted R, B, G.
-    private static byte[] PerFanLeds(int fanCount, int ledsPerFan, params RgbColor[] perFan)
-    {
+    private static byte[] PerFanLeds(int fanCount, int ledsPerFan, params RgbColor[] perFan) {
         var bytes = new List<byte>();
-        for (int fan = 0; fan < fanCount; fan++)
-        {
+        for (int fan = 0; fan < fanCount; fan++) {
             RgbColor c = fan < perFan.Length ? perFan[fan] : default;
-            for (int led = 0; led < ledsPerFan; led++)
-            {
+            for (int led = 0; led < ledsPerFan; led++) {
                 bytes.Add(c.R);
                 bytes.Add(c.B);
                 bytes.Add(c.G);
@@ -631,20 +590,14 @@ public sealed class UniFanLightingEncoderTests
 
     // The fan-group palette as wire bytes: each fan shows the same slots, slot j = palette[j]
     // (black past the end, or palette[j % count] when cycle-filled), emitted R, B, G.
-    private static byte[] FanGroupLeds(int fanCount, int slots, bool cycleFill, params RgbColor[] palette)
-    {
+    private static byte[] FanGroupLeds(int fanCount, int slots, bool cycleFill, params RgbColor[] palette) {
         var bytes = new List<byte>();
-        for (int fan = 0; fan < fanCount; fan++)
-        {
-            for (int slot = 0; slot < slots; slot++)
-            {
+        for (int fan = 0; fan < fanCount; fan++) {
+            for (int slot = 0; slot < slots; slot++) {
                 RgbColor c;
-                if (cycleFill)
-                {
+                if (cycleFill) {
                     c = palette.Length > 0 ? palette[slot % palette.Length] : default;
-                }
-                else
-                {
+                } else {
                     c = slot < palette.Length ? palette[slot] : default;
                 }
 
@@ -659,16 +612,12 @@ public sealed class UniFanLightingEncoderTests
 
     // The outer-corner ring as wire bytes: each fan's 12 LEDs split into 4 corners of 3, corner j
     // = corners[j] (black past the end), emitted R, B, G.
-    private static byte[] OuterCornerLeds(int fanCount, params RgbColor[] corners)
-    {
+    private static byte[] OuterCornerLeds(int fanCount, params RgbColor[] corners) {
         var bytes = new List<byte>();
-        for (int fan = 0; fan < fanCount; fan++)
-        {
-            for (int corner = 0; corner < 4; corner++)
-            {
+        for (int fan = 0; fan < fanCount; fan++) {
+            for (int corner = 0; corner < 4; corner++) {
                 RgbColor c = corner < corners.Length ? corners[corner] : default;
-                for (int led = 0; led < 3; led++)
-                {
+                for (int led = 0; led < 3; led++) {
                     bytes.Add(c.R);
                     bytes.Add(c.B);
                     bytes.Add(c.G);
@@ -679,22 +628,19 @@ public sealed class UniFanLightingEncoderTests
         return bytes.ToArray();
     }
 
-    private static void AssertTransfer(LightingTransfer transfer, bool feature, byte[] report)
-    {
+    private static void AssertTransfer(LightingTransfer transfer, bool feature, byte[] report) {
         Assert.Equal(feature, transfer.IsFeature);
         Assert.Equal(report, transfer.Report);
     }
 
     [Fact]
-    public void Encode_NullArguments_Throw()
-    {
+    public void Encode_NullArguments_Throw() {
         Assert.Throws<System.ArgumentNullException>(() => UniFanLightingEncoder.Encode(null!, new List<LightingPortState>(), null));
         Assert.Throws<System.ArgumentNullException>(() => UniFanLightingEncoder.Encode(UniFanLightingProfiles.Sl, null!, null));
     }
 
     [Fact]
-    public void Profile_RejectsAnInconsistentDefinition()
-    {
+    public void Profile_RejectsAnInconsistentDefinition() {
         var modes = new Dictionary<int, byte>();
         System.Func<int, IReadOnlyList<RgbColor>, RgbColor[]> expand = (_, colors) => System.Array.Empty<RgbColor>();
         int[] noMerge = System.Array.Empty<int>();
@@ -719,10 +665,8 @@ public sealed class UniFanLightingEncoderTests
     }
 
     [Fact]
-    public void Profiles_ListOnlyMergeModesTheirFamilyCanWrite()
-    {
-        foreach (UniFanLightingProfile profile in new[] { UniFanLightingProfiles.Sl, UniFanLightingProfiles.Al, UniFanLightingProfiles.SlV2, UniFanLightingProfiles.AlV2 })
-        {
+    public void Profiles_ListOnlyMergeModesTheirFamilyCanWrite() {
+        foreach (UniFanLightingProfile profile in new[] { UniFanLightingProfiles.Sl, UniFanLightingProfiles.Al, UniFanLightingProfiles.SlV2, UniFanLightingProfiles.AlV2 }) {
             Assert.All(profile.MergeModes, mode => Assert.True(profile.ModeToWire.ContainsKey(mode)));
             Assert.All(profile.ModeToWire.Keys, mode => Assert.Equal(mode >= 100, profile.MergeModes.Contains(mode)));
         }
@@ -733,8 +677,7 @@ public sealed class UniFanLightingEncoderTests
         => Assert.All(UniFanLightingEncoder.ExpandFanGroup(2, 3, new List<RgbColor>(), cycleFill: true), c => Assert.Equal(default, c));
 
     [Fact]
-    public void ExpandOuterCorner_PastTheSuppliedColours_IsBlack()
-    {
+    public void ExpandOuterCorner_PastTheSuppliedColours_IsBlack() {
         RgbColor[] leds = UniFanLightingEncoder.ExpandOuterCorner(1, new[] { Rgb(9, 9, 9) });
 
         Assert.Equal(Rgb(9, 9, 9), leds[0]);
@@ -766,10 +709,8 @@ public sealed class UniFanLightingEncoderTests
     [InlineData("AlV2", 2, "group:6:6")]
     [InlineData("Sl", 2, "group:4:4")]
     [InlineData("SlV2", 2, "group:6:4")]
-    public void Profiles_ExpandEachSpecialModeTheWayItsFamilyDoes(string family, int mode, string expansion)
-    {
-        UniFanLightingProfile profile = family switch
-        {
+    public void Profiles_ExpandEachSpecialModeTheWayItsFamilyDoes(string family, int mode, string expansion) {
+        UniFanLightingProfile profile = family switch {
             "Sl" => UniFanLightingProfiles.Sl,
             "SlV2" => UniFanLightingProfiles.SlV2,
             "Al" => UniFanLightingProfiles.Al,
@@ -779,8 +720,7 @@ public sealed class UniFanLightingEncoderTests
         string[] parts = expansion.Split(':');
         int fans = int.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture);
         int size = int.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture);
-        RgbColor[] expected = parts[0] switch
-        {
+        RgbColor[] expected = parts[0] switch {
             "perfan" => UniFanLightingEncoder.ExpandPerFan(fans, size, colors),
             "cycle" => UniFanLightingEncoder.ExpandFanGroup(fans, size, colors, cycleFill: true),
             "corner" => UniFanLightingEncoder.ExpandOuterCorner(fans, colors),

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
-using System.Threading;
+using System.IO.Compression;
+using System.Text;
 using FanControl.LianLi.Devices;
 
 namespace FanControl.LianLi.Tests.Fakes;
@@ -21,16 +22,13 @@ internal sealed class LConnectDirectory : IDisposable {
 
     public LConnectLocations Locations { get; }
 
-    // A file a test left open is a leak the test should fail on, so a delete that still fails once
-    // an antivirus scan or the indexer has had a moment to let go is thrown.
-    public void Dispose() {
-        for (int attempt = 1; ; attempt++) {
-            try {
-                Directory.Delete(Locations.DataDirectory, recursive: true);
-                return;
-            } catch (IOException) when (attempt < 5) {
-                Thread.Sleep(100);
-            }
-        }
+    // One of L-Connect's settings documents as it saves them: gzip-compressed JSON in <name>.0.
+    public static void WriteGzip(string folder, string name, string json) {
+        using FileStream file = File.Create(Path.Combine(folder, name + ".0"));
+        using var gzip = new GZipStream(file, CompressionMode.Compress);
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        gzip.Write(bytes, 0, bytes.Length);
     }
+
+    public void Dispose() => TempDirectory.Delete(Locations.DataDirectory);
 }

@@ -36,7 +36,7 @@ namespace FanControl.LianLi.Transport;
 /// and the reopen backoffs keep retrying such a device for the life of the process. So the bound
 /// reports when an abandoned call is finally done with, and <see cref="DeviceCallGate"/> uses that to
 /// start nothing more on a device while an earlier call to it is still out: at most one stuck thread
-/// per device, , not one per retry.
+/// per device, not one per retry.
 /// </summary>
 internal static class BoundedDeviceCall {
     // Marks the thread-handle slot as claimed by the caller (see TryRun). Never a valid handle.

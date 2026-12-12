@@ -49,7 +49,7 @@ internal sealed class LegacyUniHubController : IFanDevice {
     // What _lastWritten holds for a channel handed to the motherboard header, and for one written
     // nothing since setup (or since the hub was last reopened).
     private const int HandedOver = -1;
-    private const int NotWritten = -2;
+    private const int NotWritten = ChannelWriteDecision.NotWritten;
 
     private readonly int _index;
     private readonly IDeviceTransport _transport;
@@ -59,11 +59,10 @@ internal sealed class LegacyUniHubController : IFanDevice {
 
     private readonly object _lock = new object();
     private long _polls;                                                              // polls made so far, the age of a reading (PolledReading); guarded by _lock
-    private readonly int[] _target = new int[LegacyUniHubProtocol.ChannelCount];       // commanded duty %, -1 = unassigned
+    private readonly int[] _target = new int[LegacyUniHubProtocol.ChannelCount];       // commanded duty %, or ChannelWriteDecision.Unassigned
     private readonly int[] _lastWritten = new int[LegacyUniHubProtocol.ChannelCount];  // last duty written, HandedOver, or NotWritten since setup
     private readonly DateTime[] _lastWriteUtc = new DateTime[LegacyUniHubProtocol.ChannelCount];
-    private readonly PolledReading[] _rpm = new PolledReading[LegacyUniHubProtocol.ChannelCount];
-    private readonly bool[] _rpmImplausible = new bool[LegacyUniHubProtocol.ChannelCount];
+    private readonly RpmReading[] _rpm = new RpmReading[LegacyUniHubProtocol.ChannelCount];
 
     // Fixed by ProbePopulation before Describe is read; every channel is shown until then.
     private readonly bool[] _populated = { true, true, true, true };
@@ -81,38 +80,43 @@ internal sealed class LegacyUniHubController : IFanDevice {
     private bool _speedSeen;
     private DateTime _speedSeenUtc;
 
-    // Channels to send again without a line, after a reconnect that was itself not logged (see
-    // RepeatWindow); each is cleared by the channel's next write. Worker-thread only.
+    // Channels to send again without a line, after a reconnect or build that was itself not logged
+    // (see RepeatWindow); each is cleared by the channel's next write. Worker-thread only.
     private readonly bool[] _resendQuietly = new bool[LegacyUniHubProtocol.ChannelCount];
-    private readonly RepeatWindow _reconnects;
 
     // Each channel's runs of implausible readings, which a hub that keeps coming back can start on
     // every reconnect: the first three in an hour in full, then summed up (RunLog). Worker-thread only.
     private readonly RunLog _runs;
 
-    // The transport generation the hub was last set up under; see HydroShiftCurveController.
-    private int _setUpGeneration;
-    private readonly ReconnectReplay _reconnectReplay;
+    // When the hub came back, and the reconnects logged (see ReconnectSetup).
+    private readonly ReconnectSetup _reconnect;
 
-    public LegacyUniHubController(int index, IDeviceTransport transport, IClock clock, IDelay delay, ILog log) {
+    public LegacyUniHubController(int index, IDeviceTransport transport, IClock clock, IDelay delay, ILog log, LogBudgets? budgets = null) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _delay = delay ?? throw new ArgumentNullException(nameof(delay));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _setUpGeneration = _transport.Generation;
-        _reconnectReplay = new ReconnectReplay(_clock);
-        _reconnects = new RepeatWindow(_clock);
-        _runs = new RunLog("U" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
+        string owner = "U" + index.ToString(CultureInfo.InvariantCulture);
+        _reconnect = new ReconnectSetup(_transport, _clock, LogBudgets.WindowOf(budgets, owner + " reconnects", _clock));
+        _runs = new RunLog(owner, _log, _clock, budgets);
+
+        // A build past the third of this hub in an hour, which only a FanControl refreshing again
+        // and again makes, sends its first speeds without a line, as an unlogged reconnect does.
+        bool buildLogged = LogBudgets.WindowOf(budgets, owner + " builds", _clock).IsLogged();
         for (int channel = 0; channel < LegacyUniHubProtocol.ChannelCount; channel++) {
-            _target[channel] = -1;
+            _target[channel] = ChannelWriteDecision.Unassigned;
             _lastWritten[channel] = NotWritten;
+            _resendQuietly[channel] = !buildLogged;
             _lastWriteUtc[channel] = DateTime.MinValue;
+            _rpm[channel] = new RpmReading(string.Format(CultureInfo.InvariantCulture, "U{0}:{1}", index, channel));
         }
     }
 
+    /// <inheritdoc />
     public int ChannelCount => LegacyUniHubProtocol.ChannelCount;
 
+    /// <inheritdoc />
     public bool IsChannelPopulated(int channel) => _populated[channel];
 
     /// <summary>
@@ -128,7 +132,7 @@ internal sealed class LegacyUniHubController : IFanDevice {
     }
 
     /// <inheritdoc />
-    public void ReplayOnReconnect(Func<bool> replay) => _reconnectReplay.Register(replay);
+    public void ReplayOnReconnect(Func<bool> replay) => _reconnect.Register(replay);
 
     // ---------- setup (composition root, before the worker starts) ----------
 
@@ -208,20 +212,22 @@ internal sealed class LegacyUniHubController : IFanDevice {
     /// tries it and the keepalive interval retries it until it reports itself done. For a handover
     /// the hub refused at setup.
     /// </summary>
-    public void OweReplay() => _reconnectReplay.Owe(_transport.Generation);
+    public void OweReplay() => _reconnect.OweNow();
 #endif
 
     // ---------- FanControl-thread methods (no I/O) ----------
 
+    /// <inheritdoc />
     public void SetTarget(int channel, int duty) {
         lock (_lock) {
             _target[channel] = duty;
         }
     }
 
+    /// <inheritdoc />
     public void ReleaseChannel(int channel) {
         lock (_lock) {
-            _target[channel] = -1;
+            _target[channel] = ChannelWriteDecision.Unassigned;
         }
     }
 
@@ -376,7 +382,7 @@ internal sealed class LegacyUniHubController : IFanDevice {
             int? rpm = LegacyUniHubProtocol.DecodeRpm(ReadRpm(channel));
             (string? Failure, string Line)? transition;
             lock (_lock) {
-                transition = UpdateRpm(channel, rpm);
+                transition = _rpm[channel].Take(rpm, _polls);
             }
 
             if (transition.HasValue) {
@@ -385,14 +391,16 @@ internal sealed class LegacyUniHubController : IFanDevice {
         }
     }
 
+    /// <inheritdoc />
     public void ForgetReadings() {
         lock (_lock) {
             for (int channel = 0; channel < LegacyUniHubProtocol.ChannelCount; channel++) {
-                _rpm[channel] = default;
+                _rpm[channel].Forget();
             }
         }
     }
 
+    /// <inheritdoc />
     public void Dispose() {
         _runs.Flush();
         _transport.Dispose();
@@ -413,19 +421,12 @@ internal sealed class LegacyUniHubController : IFanDevice {
     // work and forget what every channel was last sent, so this tick sends each again - a speed or
     // the header - and the mode with them.
     private void ReplaySetupIfReconnected() {
-        if (_transport.IsFaulted) {
+        if (_reconnect.Pending() is not int generation) {
             return;
         }
 
-        int generation = _transport.Generation;
-        if (generation == _setUpGeneration) {
-            _reconnectReplay.Apply();
-            return;
-        }
-
-        _reconnectReplay.Owe(generation);
-        _reconnectReplay.Apply();
-        bool logged = _reconnects.IsLogged();
+        _reconnect.Replay(generation);
+        bool logged = _reconnect.Complete(generation);
         lock (_lock) {
             for (int channel = 0; channel < LegacyUniHubProtocol.ChannelCount; channel++) {
                 _lastWritten[channel] = NotWritten;
@@ -433,38 +434,9 @@ internal sealed class LegacyUniHubController : IFanDevice {
             }
         }
 
-        _setUpGeneration = generation;
         if (logged) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture, "U{0} reconnected: speeds re-sent (transport generation {1})", _index, generation));
         }
-    }
-
-    // Caller holds _lock. Cache a plausible reading; keep the last good value on a garbage one and
-    // return the onset (with what failed) or recovery (with none) for the channel's runs (_runs), or null.
-    private (string? Failure, string Line)? UpdateRpm(int channel, int? rpm) {
-        if (rpm.HasValue && ChannelReadDecision.IsPlausible(rpm.Value)) {
-            _rpm[channel] = new PolledReading(rpm.Value, _polls);
-            if (!_rpmImplausible[channel]) {
-                return null;
-            }
-
-            _rpmImplausible[channel] = false;
-            return (null, string.Format(CultureInfo.InvariantCulture, "U{0}:{1} rpm recovered ({2})", _index, channel, rpm.Value));
-        }
-
-        if (_rpmImplausible[channel]) {
-            return null;
-        }
-
-        _rpmImplausible[channel] = true;
-        string reading = rpm.HasValue ? rpm.Value.ToString(CultureInfo.InvariantCulture) : "(short reply)";
-        return ("implausible rpm " + reading, string.Format(
-            CultureInfo.InvariantCulture,
-            "U{0}:{1} implausible rpm {2} ignored, keeping {3}",
-            _index,
-            channel,
-            reading,
-            ChannelReadDecision.Describe(_rpm[channel].Last)));
     }
 }

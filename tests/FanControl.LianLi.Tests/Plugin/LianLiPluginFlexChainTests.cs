@@ -45,14 +45,9 @@ public sealed class LianLiPluginFlexChainTests {
     private static LocatedDevice Receiver() => new LocatedDevice(0x0416, 0x8041, ReceiverPath, null);
 
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator, PluginRuntime runtime, FakeLogger? logger = null, IClock? clock = null)
-        => new LianLiPlugin(enumerator, new DeviceCatalog(), clock ?? new FakeClock(), new FakeDelay(), logger ?? new FakeLogger(), LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
+        => PluginFixture.NewPlugin(enumerator, runtime, logger, clock);
 
-    private static FakeSensorsContainer Load(LianLiPlugin plugin) {
-        plugin.Initialize();
-        var container = new FakeSensorsContainer();
-        plugin.Load(container);
-        return container;
-    }
+    private static FakeSensorsContainer Load(LianLiPlugin plugin) => PluginFixture.Load(plugin);
 
     // A scan that finds the chain on USB alone, registered and remembered under its receiver. With
     // the pair remembered too, this scan stands in for it and starts rebuilding it in the
@@ -68,7 +63,7 @@ public sealed class LianLiPluginFlexChainTests {
         FakeSensorsContainer sensors = Load(plugin);
         Assert.Equal(ControlId, Assert.Single(sensors.ControlSensors).Id);
         plugin.Close();
-        Assert.True(SpinWait.SpinUntil(() => !runtime.IsBuilding(TransmitterPath), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => !runtime.IsBuilding(TransmitterPath), TestWait.Eventually));
     }
 
     // A scan that finds the dongles alone, hearing what listReply says; as above, a stand-in's
@@ -84,7 +79,7 @@ public sealed class LianLiPluginFlexChainTests {
         using LianLiPlugin plugin = NewPlugin(enumerator, runtime);
         _ = Load(plugin);
         plugin.Close();
-        Assert.True(SpinWait.SpinUntil(() => !runtime.IsBuilding(FlexPath), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => !runtime.IsBuilding(FlexPath), TestWait.Eventually));
     }
 
     // The transmitter's packets carrying a speed for the chain (the first chunk of SyncPwm's
@@ -188,15 +183,15 @@ public sealed class LianLiPluginFlexChainTests {
 
         Volatile.Write(ref heard, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall(TransmitterPath)?.Ids.Contains(ControlId) == true, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall(TransmitterPath)?.Ids.Contains(ControlId) == true, TestWait.Eventually));
         Assert.True(runtime.WirelessState.IsBoundToMaster(ChainText));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         Assert.Empty(runtime.Recall(FlexPath)!.Ids);
 
         // The pair sends the chain the 60% the stand-in's control was given.
         FakeDeviceTransport transmitter = enumerator.TransportFor(TransmitterPath);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => SpeedsSentToChain(transmitter).Length > 0, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => SpeedsSentToChain(transmitter).Length > 0, TestWait.Eventually));
         WirelessDeviceRecord record = WirelessProtocol.DecodeRecord(Record().ToBytes(), 0);
         byte pwm = WirelessProtocol.FanPwm(60, WirelessProtocol.GroupDutyFloor(record), WirelessProtocol.GroupIdleDuty(record));
         Assert.Equal(new[] { pwm, pwm, pwm, pwm }, SpeedsSentToChain(transmitter)[0].Skip(21).Take(4));
@@ -232,13 +227,13 @@ public sealed class LianLiPluginFlexChainTests {
         FakeDeviceTransport transmitter = enumerator.TransportFor(TransmitterPath);
         int reads = flex.InterruptReadCount;
         flex.BlockReadsUntil = held;
-        Assert.True(SpinWait.SpinUntil(() => flex.InterruptReadCount > reads, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => flex.InterruptReadCount > reads, TestWait.Eventually));
         // The wireless controller lets its dongles go and only then forgets what it drove, so the
         // forgetting is what is waited for; the dongles are closed by then.
         bool wirelessClosedFirst = false;
         bool forgottenFirst = false;
         var release = new Thread(() => {
-            forgottenFirst = SpinWait.SpinUntil(() => !runtime.WirelessState.IsBoundToMaster(ChainText), TimeSpan.FromSeconds(5));
+            forgottenFirst = SpinWait.SpinUntil(() => !runtime.WirelessState.IsBoundToMaster(ChainText), TestWait.Eventually);
             wirelessClosedFirst = transmitter.IsDisposed;
             held.Set();
         });
@@ -281,7 +276,7 @@ public sealed class LianLiPluginFlexChainTests {
         FakeDeviceTransport flex = enumerator.TransportFor(FlexPath);
         flex.ReplyFor = UsbReplies(UsbStatus(three));
         int reads = flex.InterruptReadCount;
-        Assert.True(SpinWait.SpinUntil(() => flex.InterruptReadCount >= reads + 3, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => flex.InterruptReadCount >= reads + 3, TestWait.Eventually));
         Assert.Equal(3, runtime.Recall(FlexPath)!.FanSpeeds.Count);
         Assert.False(runtime.TryTakeRefresh(plugin, out _));
         plugin.Close();
@@ -325,10 +320,10 @@ public sealed class LianLiPluginFlexChainTests {
         // A request is logged after it is made, so the line is what is waited for; the request
         // itself is then there to take.
         slowMaster.Set();
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"), TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"), TestWait.Eventually));
         Assert.True(runtime.TryTakeRefresh(plugin, out _));
         Assert.Equal(TransmitterPath, runtime.OwnerOf(ControlId));
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("  fake/flex finished opening after the scan; its stand-in took it"), TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("  fake/flex finished opening after the scan; its stand-in took it"), TestWait.Eventually));
         Assert.Contains(logger.Messages, m => m.Contains("F1:a00000000001 is bound to the L-Wireless controller's master, which drives it; left to the radio"));
         plugin.Close();
         Assert.DoesNotContain(enumerator.TransportFor(FlexPath).Writes, w => w[0] == 0x13);
@@ -372,9 +367,9 @@ public sealed class LianLiPluginFlexChainTests {
         // closes its controller before it asks for the refresh, so its transports being disposed
         // says nothing about the request yet.
         slowMaster.Set();
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"), TimeSpan.FromSeconds(10)));
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("  fake/flex finished opening after this plugin instance closed; whose its chain is, is left to the next one"), TimeSpan.FromSeconds(10)));
-        Assert.True(SpinWait.SpinUntil(() => enumerator.TransportFor(FlexPath).IsDisposed, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"), TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("  fake/flex finished opening after this plugin instance closed; whose its chain is, is left to the next one"), TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => enumerator.TransportFor(FlexPath).IsDisposed, TestWait.Eventually));
         Assert.True(enumerator.TransportFor(TransmitterPath).IsDisposed);
         Assert.Equal(TransmitterPath, runtime.OwnerOf(ControlId));
         Assert.DoesNotContain(logger.Messages, m => m.Contains("its stand-in took it"));
@@ -407,7 +402,7 @@ public sealed class LianLiPluginFlexChainTests {
         // now hears the chain bound, or the worker's first did, read at once.
         Volatile.Write(ref heard, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == TransmitterPath, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == TransmitterPath, TestWait.Eventually));
         var sensors = new FakeSensorsContainer();
         plugin.Load(sensors);
 
@@ -442,8 +437,8 @@ public sealed class LianLiPluginFlexChainTests {
         // which writes the duty from its next tick; Close waits for the worker, not for that
         // thread, so its line is waited for as well.
         Volatile.Write(ref usbGone, 0);
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Any(m => m.Contains("rebuilt after") && m.Contains("1 of 1 remembered channel(s) matched")), TimeSpan.FromSeconds(10)));
-        Assert.True(SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains(FlexPath) && enumerator.TransportFor(FlexPath).SnapshotTransfers().Any(t => t.Value[0] == 0x13), TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Any(m => m.Contains("rebuilt after") && m.Contains("1 of 1 remembered channel(s) matched")), TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains(FlexPath) && enumerator.TransportFor(FlexPath).SnapshotTransfers().Any(t => t.Value[0] == 0x13), TestWait.Eventually));
         plugin.Close();
 
         Assert.Equal(new byte[] { 0x13, 153, 153, 0 }, enumerator.TransportFor(FlexPath).Writes.First(w => w[0] == 0x13).Take(4));
@@ -461,11 +456,11 @@ public sealed class LianLiPluginFlexChainTests {
         FakeSensorsContainer sensors = Load(plugin);
         Assert.Single(sensors.ControlSensors).Set(40);
         FakeDeviceTransport flex = enumerator.TransportFor(FlexPath);
-        Assert.True(SpinWait.SpinUntil(() => flex.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => flex.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TestWait.Eventually));
 
         flex.ReplyFor = UsbReplies(UsbStatus(Record(new byte[6], new byte[] { 0xA0, 0, 0, 0, 0, 2 })));
         flex.Generation = 1;
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         int writes = flex.SnapshotTransfers().Length;
         Thread.Sleep(200);
         plugin.Close();
@@ -505,8 +500,8 @@ public sealed class LianLiPluginFlexChainTests {
 
         Volatile.Write(ref released, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => flex.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => flex.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         plugin.Close();
 
         Assert.Equal(new byte[] { 0x13, 153, 153, 0 }, flex.Writes.First(w => w[0] == 0x13).Take(4));
@@ -549,7 +544,7 @@ public sealed class LianLiPluginFlexChainTests {
 
         Volatile.Write(ref returned, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == TransmitterPath, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == TransmitterPath, TestWait.Eventually));
         var sensors = new FakeSensorsContainer();
         plugin.Load(sensors);
 
@@ -593,7 +588,7 @@ public sealed class LianLiPluginFlexChainTests {
             if (key == TransmitterPath) {
                 Volatile.Write(ref heard, 1);
                 clock.Advance(TimeSpan.FromSeconds(2));
-                Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == TransmitterPath, TimeSpan.FromSeconds(5)));
+                Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == TransmitterPath, TestWait.Eventually));
             }
         };
 
@@ -631,7 +626,7 @@ public sealed class LianLiPluginFlexChainTests {
         var callback = new Thread(() => plugin.OnSensorsReported(radioPlan, 1, reporting, "a wireless device checked in"));
         callback.Start();
         try {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.True(entered.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
             var sensors = new FakeSensorsContainer();
             plugin.Load(sensors);
             Assert.Equal(ControlId, Assert.Single(sensors.ControlSensors).Id);
@@ -664,7 +659,7 @@ public sealed class LianLiPluginFlexChainTests {
         public int ChannelCount {
             get {
                 _entered.Set();
-                Assert.True(_resume.Wait(TimeSpan.FromSeconds(5)));
+                Assert.True(_resume.Wait(TestWait.Eventually));
                 return _inner.ChannelCount;
             }
         }
@@ -727,8 +722,8 @@ public sealed class LianLiPluginFlexChainTests {
 
         Volatile.Write(ref returned, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.WirelessState.IsBoundToMaster(ChainText), TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.WirelessState.IsBoundToMaster(ChainText), TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         plugin.Close();
 
         Assert.Equal(TransmitterPath, runtime.OwnerOf(ControlId));
@@ -770,18 +765,18 @@ public sealed class LianLiPluginFlexChainTests {
         // The radio lets go; no controller drives the chain, nothing is asked for.
         Volatile.Write(ref released, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => !runtime.WirelessState.IsBoundToMaster(ChainText), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => !runtime.WirelessState.IsBoundToMaster(ChainText), TestWait.Eventually));
         Thread.Sleep(200);
         Assert.False(runtime.TryTakeRefresh(plugin, out _));
         Assert.Equal(TransmitterPath, runtime.OwnerOf(ControlId));
 
         // The receiver's USB is back: its stand-in rebuilds it and it takes the chain.
         Volatile.Write(ref usbGone, 0);
-        Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == FlexPath, TimeSpan.FromSeconds(10)));
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is driven over USB"), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(ControlId) == FlexPath, TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is driven over USB"), TestWait.Eventually));
         Assert.True(runtime.TryTakeRefresh(plugin, out _));
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains(FlexPath) && enumerator.TransportFor(FlexPath).SnapshotTransfers().Any(t => t.Value[0] == 0x13), TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains(FlexPath) && enumerator.TransportFor(FlexPath).SnapshotTransfers().Any(t => t.Value[0] == 0x13), TestWait.Eventually));
         plugin.Close();
 
         Assert.Equal(new byte[] { 0x13, 153, 153, 0 }, enumerator.TransportFor(FlexPath).Writes.First(w => w[0] == 0x13).Take(4));

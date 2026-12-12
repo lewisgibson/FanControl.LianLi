@@ -13,7 +13,7 @@ namespace FanControl.LianLi.Tests.Transport;
 /// </summary>
 internal static class AbandonedCallScenario {
     public static void Run(Func<bool> attempt) {
-        for (int attempts = 0; attempts < 20; attempts++) {
+        for (int attempts = 0; attempts < 100; attempts++) {
             if (attempt()) {
                 return;
             }

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using FanControl.LianLi.Plugin;
+using FanControl.LianLi.Tests.Fakes;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Plugin;
@@ -15,7 +16,7 @@ public sealed class PluginFileSystemTests : IDisposable {
     }
 
     public void Dispose() {
-        Directory.Delete(_directory, recursive: true);
+        TempDirectory.Delete(_directory);
     }
 
     [Fact]

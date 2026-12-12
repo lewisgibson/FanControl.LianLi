@@ -27,10 +27,10 @@ public class LianLiPluginTests {
 #endif
 
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator)
-        => new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), new FakeLogger(), LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+        => PluginFixture.NewPlugin(enumerator);
 
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator, FakeLogger logger)
-        => new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+        => PluginFixture.NewPlugin(enumerator, logger: logger);
 
     private static LocatedDevice Sli(int index)
         => new LocatedDevice(0x0CF2, 0xA102, "fake/" + index, null);
@@ -87,7 +87,7 @@ public class LianLiPluginTests {
         var container = new FakeSensorsContainer();
         plugin.Load(container);
         IPluginSensor fan = container.FanSensors.Single(sensor => sensor.Id == "LianLi/0/ch0/fan");
-        Assert.True(SpinWait.SpinUntil(() => { fan.Update(); return fan.Value > 0; }, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => { fan.Update(); return fan.Value > 0; }, TestWait.Eventually));
         plugin.Close();
         return fan.Value == 1000f ? "aaa" : "zzz";
     }
@@ -246,16 +246,16 @@ public class LianLiPluginTests {
     [Fact]
     public void PublicConstructor_ComposesWithHostLogger() {
         // Exercises the production composition root (real enumerator/clock/loggers)
-        // without enumerating hardware, since Initialize is not called.
+        // without enumerating hardware, since Initialize is not called. Its log and the process's
+        // remembered controllers are in the test run's folder (TestDataFolder), never the machine's.
         var host = new FakePluginLogger();
         using var plugin = new LianLiPlugin(host);
         Assert.Equal(ExpectedName, plugin.Name);
 
         // FanControl's log is told only where the plugin's own log is.
-        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count > 0, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count > 0, TestWait.Eventually));
         string line = Assert.Single(host.Messages);
-        Assert.StartsWith("Lian Li plugin log: ", line, StringComparison.Ordinal);
-        Assert.EndsWith("plugin.log", line, StringComparison.Ordinal);
+        Assert.Equal("Lian Li plugin log: " + Path.Combine(TestDataFolder.Path, "plugin.log"), line);
     }
 
     [Fact]
@@ -282,7 +282,7 @@ public class LianLiPluginTests {
     public void InitializeThenLoad_SkipsChannelsWithNoFanAttached() {
         // The controller's startup probe reads a spinning fan on ch0 and ch2 only; the two empty
         // channels are not shown, so a controller with two fans registers two controls and two
-        // rpm sensors , not four. FanControl greys out (and later re-links) any saved binding
+        // rpm sensors, not four. FanControl greys out (and later re-links) any saved binding
         // to a hidden channel instead of rejecting the whole config, so hiding an empty slot never
         // orphans the user's other curves.
         var rpm = new byte[65];
@@ -575,7 +575,7 @@ public class LianLiPluginTests {
             plugin.Initialize();
             plugin.Load(new FakeSensorsContainer());
 
-            Assert.True(SpinWait.SpinUntil(() => second.OpenedPaths.Contains(SecondPath), TimeSpan.FromSeconds(10)));
+            Assert.True(SpinWait.SpinUntil(() => second.OpenedPaths.Contains(SecondPath), TestWait.Eventually));
             Assert.Contains(UniHubPath, second.OpenedPaths);
             Assert.DoesNotContain(SecondInstanceId, second.OpenedPaths);
             Assert.Equal(new[] { UniHubPath, SecondPath }, runtime.Remembered().Select(entry => entry.Key).OrderBy(key => key, StringComparer.Ordinal));
@@ -636,7 +636,7 @@ public class LianLiPluginTests {
             var container = new FakeSensorsContainer();
             plugin.Load(container);
 
-            Assert.True(SpinWait.SpinUntil(() => second.OpenedPaths.Contains(UniHubPath), TimeSpan.FromSeconds(10)));
+            Assert.True(SpinWait.SpinUntil(() => second.OpenedPaths.Contains(UniHubPath), TestWait.Eventually));
             Assert.DoesNotContain(InstanceId, second.OpenedPaths);
             Assert.Equal(new[] { UniHubPath }, runtime.Remembered().Select(entry => entry.Key));
             Assert.Equal(new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch2/ctl" }, container.ControlSensors.Select(sensor => sensor.Id));
@@ -697,9 +697,7 @@ public class LianLiPluginTests {
             Assert.DoesNotContain(logger.Messages, m => m.Contains(HidHubPath + " not found by this scan", StringComparison.Ordinal));
             Assert.Equal(new[] { UniHubPath, SliPath }, enumerator.OpenedPaths.OrderBy(path => path, StringComparer.Ordinal));
         } finally {
-            if (Directory.Exists(directory)) {
-                Directory.Delete(directory, recursive: true);
-            }
+            TempDirectory.Delete(directory);
         }
     }
 
@@ -729,7 +727,7 @@ public class LianLiPluginTests {
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
         var clock = new FakeClock();
-        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { TicksByHandOnly = true };
         using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
         plugin.Initialize();
         var container = new FakeSensorsContainer();
@@ -765,7 +763,7 @@ public class LianLiPluginTests {
     // A plugin whose worker never ticks on its own, so the test drives every tick on the fake clock.
     private static (LianLiPlugin Plugin, PluginRuntime Runtime, FakeClock Clock) NewDrivenPlugin(FakeEnumerator enumerator, FakeLogger logger) {
         var clock = new FakeClock();
-        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { WorkerTickIntervalMilliseconds = int.MaxValue };
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { TicksByHandOnly = true };
         var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
         return (plugin, runtime, clock);
     }
@@ -832,6 +830,7 @@ public class LianLiPluginTests {
             plugin.Load(container);
             IPluginControlSensor control = container.ControlSensors[0];
             control.Set(50);
+
             runtime.Tick();
             clock.Advance(LegacyUniHubController.EngageGrace);
             runtime.Tick();
@@ -897,7 +896,7 @@ public class LianLiPluginTests {
 
         control.Set(50);
         FakeDeviceTransport transport = enumerator.Opened[0];
-        Assert.True(SpinWait.SpinUntil(() => transport.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => transport.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TestWait.Eventually));
         plugin.Close();
         Assert.Equal(new byte[] { 0x13, 128, 128, 0 }, transport.Writes.First(w => w[0] == 0x13).Take(4));
         Assert.Contains(logger.Messages, m => m.Contains("kind=FlexReceiver address=a1b2c3d4e5f6 fans=2 path=fake/flex"));
@@ -934,8 +933,8 @@ public class LianLiPluginTests {
         var release = new Thread(() => {
             // The master is held: the receiver has been asked its status by now, but has not
             // decided whose its chain is.
-            masterHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/wireless/tx") && enumerator.TransportFor("fake/wireless/tx").InterruptReadCount >= 1, TimeSpan.FromSeconds(5));
-            identifiedWhileHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/flex") && enumerator.TransportFor("fake/flex").InterruptReadCount >= 1, TimeSpan.FromSeconds(5));
+            masterHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/wireless/tx") && enumerator.TransportFor("fake/wireless/tx").InterruptReadCount >= 1, TestWait.Eventually);
+            identifiedWhileHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/flex") && enumerator.TransportFor("fake/flex").InterruptReadCount >= 1, TestWait.Eventually);
             Thread.Sleep(100);
             settledWhileHeld = logger.Messages.Any(m => m.Contains("left to the radio"));
             slowMaster.Set();
@@ -1169,7 +1168,7 @@ public class LianLiPluginTests {
 
         // What the stand-in then does with that registration - rebuilding on the backoff, matching
         // the channels back up - is ReconnectingFanDeviceTests' business, and is asserted there
-        // against a clock the test drives , not the live keepalive loop.
+        // against a clock the test drives, not the live keepalive loop.
     }
 
     [Fact]

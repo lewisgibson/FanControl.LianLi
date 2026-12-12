@@ -20,28 +20,46 @@ namespace FanControl.LianLi.Devices;
 /// <c>iReadErr</c> apart, and each count restarts on a success of its own kind and after its
 /// reset. Reopening a faulted handle is the transport's own job; this only adds the reset. A pair
 /// that stays silent is reset every five reads for as long as it is gone, so only each dongle's
-/// first reset of a run is logged, and the answer that ends the run says how many each took.
+/// first reset of a run is logged, and the answer that ends the run says how many each took. Those
+/// runs are kept in the controller's <see cref="RunLog"/>, so a pair that keeps dropping off the bus
+/// and coming back writes its first three runs in an hour in full and the controller sums up the rest
+/// (operational-awareness.md, "Log Volume").
 /// </summary>
 internal sealed class WirelessDonglePair : IDisposable {
     // WinUsb.RfSend: iSendErr >= 5 resets the dongle and starts the count again; RfRead does the
     // same with iReadErr.
     private const int FailuresBeforeReset = 5;
 
+    // A run's failure is fixed text, so only its first reset is written (each dongle has a RunLog key
+    // for its resets for failed writes, and one for its resets for reading nothing).
+    private const string ResetFailure = "reset";
+
     private readonly Dongle _transmitter;
     private readonly Dongle _receiver;
     private readonly int _index;
-    private readonly ILog _log;
+    private readonly RunLog _runs;
     private bool _disposed;
 
     // WinUsb.iReadErr: static in L-Connect, so one count across both dongles.
     private int _emptyReads;
 
-    /// <summary>Own both dongles of controller <paramref name="index"/>; <see cref="Dispose"/> releases both.</summary>
-    public WirelessDonglePair(IDeviceTransport transmitter, IDeviceTransport receiver, int index, ILog log) {
+    /// <summary>
+    /// Own both dongles of controller <paramref name="index"/>, with run budgets of its own on the
+    /// system clock; <see cref="Dispose"/> releases both.
+    /// </summary>
+    public WirelessDonglePair(IDeviceTransport transmitter, IDeviceTransport receiver, int index, ILog log)
+        : this(transmitter, receiver, index, new RunLog("W" + index.ToString(CultureInfo.InvariantCulture), log ?? throw new ArgumentNullException(nameof(log)), new SystemClock())) {
+    }
+
+    /// <summary>
+    /// Own both dongles of controller <paramref name="index"/>, logging the runs of resets in
+    /// <paramref name="runs"/>, the controller's; <see cref="Dispose"/> releases both.
+    /// </summary>
+    public WirelessDonglePair(IDeviceTransport transmitter, IDeviceTransport receiver, int index, RunLog runs) {
         _transmitter = new Dongle(transmitter ?? throw new ArgumentNullException(nameof(transmitter)), "transmitter");
         _receiver = new Dongle(receiver ?? throw new ArgumentNullException(nameof(receiver)), "receiver");
         _index = index;
-        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _runs = runs ?? throw new ArgumentNullException(nameof(runs));
     }
 
     /// <summary>How many times the transmitter's transport has lost its handle.</summary>
@@ -86,14 +104,15 @@ internal sealed class WirelessDonglePair : IDisposable {
         } catch {
             if (++dongle.WriteFailures >= FailuresBeforeReset) {
                 dongle.WriteFailures = 0;
-                Reset(dongle, partner, "failed " + FailuresBeforeReset + " writes in a row", ++dongle.WriteResets == 1);
+                dongle.WriteResets++;
+                Reset(dongle, partner, "failed " + FailuresBeforeReset + " writes in a row", dongle.WritesKey);
             }
 
             throw;
         }
 
         if (dongle.WriteResets > 0) {
-            _log.Write(string.Format(
+            _runs.Recovered(dongle.WritesKey, string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: {1} takes writes again after {2} reset(s)",
                 _index,
@@ -123,13 +142,19 @@ internal sealed class WirelessDonglePair : IDisposable {
 
         _emptyReads = 0;
         if (_transmitter.ReadResets + _receiver.ReadResets > 0) {
-            _log.Write(string.Format(
+            // One line ends both dongles' runs: written by the first whose run was logged in full.
+            string? line = string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: {1} answered again after {2} reset(s) of the transmitter and {3} of the receiver for reading nothing",
                 _index,
                 dongle.Name,
                 _transmitter.ReadResets,
-                _receiver.ReadResets));
+                _receiver.ReadResets);
+            if (_runs.EndRun(_transmitter.ReadsKey, line)) {
+                line = null;
+            }
+
+            _ = _runs.EndRun(_receiver.ReadsKey, line);
             _transmitter.ReadResets = 0;
             _receiver.ReadResets = 0;
         }
@@ -140,22 +165,20 @@ internal sealed class WirelessDonglePair : IDisposable {
     private void CountEmptyRead(Dongle dongle, Dongle partner) {
         if (++_emptyReads >= FailuresBeforeReset) {
             _emptyReads = 0;
-            Reset(dongle, partner, "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles", ++dongle.ReadResets == 1);
+            dongle.ReadResets++;
+            Reset(dongle, partner, "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles", dongle.ReadsKey);
         }
     }
 
     // The reset goes out as an ordinary write to the partner, so it is itself counted against the
     // partner, as L-Connect's reset is an RfSend. Its own failure is logged, not thrown: the
     // caller is already failing with the write that triggered it, or reading nothing, and that is
-    // the error to report. Only the first reset of a run is logged, either way.
-    private void Reset(Dongle failing, Dongle through, string why, bool firstOfRun) {
+    // the error to report. Only the first reset of a run is logged, either way: the run's failure is
+    // fixed text, so its RunLog key writes it once (and not at all past the third run in an hour).
+    private void Reset(Dongle failing, Dongle through, string why, string key) {
         try {
             Write(through, failing, WirelessProtocol.EncodeDongleReset());
-            if (!firstOfRun) {
-                return;
-            }
-
-            _log.Write(string.Format(
+            _runs.Failed(key, ResetFailure, string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: {1} {2}; reset it through the {3}",
                 _index,
@@ -165,11 +188,7 @@ internal sealed class WirelessDonglePair : IDisposable {
         }
 #pragma warning disable CA1031 // resilience: the reset is tried once and logged; the failure that triggered it is what the caller reports
         catch (Exception ex) {
-            if (!firstOfRun) {
-                return;
-            }
-
-            _log.Write(string.Format(
+            _runs.Failed(key, ResetFailure, string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: {1} {2}; resetting it through the {3} failed too: {4}",
                 _index,
@@ -186,11 +205,18 @@ internal sealed class WirelessDonglePair : IDisposable {
         public Dongle(IDeviceTransport transport, string name) {
             Transport = transport;
             Name = name;
+            WritesKey = name + " writes";
+            ReadsKey = name + " reads";
         }
 
         public IDeviceTransport Transport { get; }
 
         public string Name { get; }
+
+        // The RunLog keys of this dongle's runs of resets for failed writes and for reading nothing.
+        public string WritesKey { get; }
+
+        public string ReadsKey { get; }
 
         public int WriteFailures { get; set; }
 

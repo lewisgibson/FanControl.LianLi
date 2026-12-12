@@ -26,8 +26,16 @@ internal sealed class FakeRememberedControllerStore : IRememberedControllerStore
         }
 
         savedUtc = SavedUtc;
-        return Stored.ToArray();
+        StoredController[] read = Stored.ToArray();
+        AfterRead?.Invoke();
+        return read;
     }
+
+    /// <summary>
+    /// Run inside a load that reads the store, once it has read and before it returns: between the
+    /// runtime's read of the file and its merge of what it read.
+    /// </summary>
+    public Action? AfterRead { get; set; }
 
     /// <summary>Run inside each save, e.g. to hold it while another thread tries to save.</summary>
     public Action? DuringSave { get; set; }

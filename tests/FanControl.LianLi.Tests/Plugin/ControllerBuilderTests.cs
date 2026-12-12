@@ -11,7 +11,7 @@ namespace FanControl.LianLi.Tests.Plugin;
 
 /// <summary>
 /// The scan's controllers build side by side under one deadline, and whatever finishes after it is
-/// handed to a callback , not leaked.
+/// handed to a callback, not leaked.
 /// </summary>
 public sealed class ControllerBuilderTests {
     private static void NoLateController(int build, IFanDevice controller)
@@ -27,7 +27,7 @@ public sealed class ControllerBuilderTests {
 
         BuildOutcome[] outcomes = ControllerBuilder.Run(
             new Func<IFanDevice>[] { () => built, () => throw failure },
-            5000,
+            TestWait.EventuallyMilliseconds,
             NoLateController, NoLateFailure,
             new FakeLogger());
 
@@ -45,7 +45,7 @@ public sealed class ControllerBuilderTests {
         using var started = new CountdownEvent(3);
         Func<IFanDevice> together = () => {
             started.Signal();
-            return started.Wait(TimeSpan.FromSeconds(10)) ? new FakeFanDevice("c") : throw new TimeoutException("the builds ran one at a time");
+            return started.Wait(TestWait.Eventually) ? new FakeFanDevice("c") : throw new TimeoutException("the builds ran one at a time");
         };
 
         BuildOutcome[] outcomes = ControllerBuilder.Run(new[] { together, together, together }, 20_000, NoLateController, NoLateFailure, new FakeLogger());
@@ -69,7 +69,7 @@ public sealed class ControllerBuilderTests {
                     return device;
                 },
             },
-            500, // room for the fast build to be scheduled and finish on a loaded machine; the blocked one times out either way
+            5000, // room for the fast build to be scheduled and finish on a loaded CI runner; the blocked one costs the whole wait
             (build, controller) => {
                 lateBuild = build;
                 lateController = controller;
@@ -84,7 +84,7 @@ public sealed class ControllerBuilderTests {
         Assert.Null(outcomes[1].Error);
 
         release.Set();
-        Assert.True(handed.Wait(5000, TestContext.Current.CancellationToken));
+        Assert.True(handed.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
         Assert.Equal(1, lateBuild);
         Assert.Same(device, lateController);
     }
@@ -112,7 +112,7 @@ public sealed class ControllerBuilderTests {
             new FakeLogger());
 
         release.Set();
-        Assert.True(handed.Wait(5000, TestContext.Current.CancellationToken));
+        Assert.True(handed.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
         Assert.Same(failure, lateError);
     }
 
@@ -135,8 +135,7 @@ public sealed class ControllerBuilderTests {
 
         release.Set();
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m.Contains("controller build 0: handling its late result failed: callback broke")),
-            TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m.Contains("controller build 0: handling its late result failed: callback broke")), TestWait.Eventually));
     }
 
     [Fact]

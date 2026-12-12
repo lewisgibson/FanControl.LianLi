@@ -15,8 +15,10 @@ namespace FanControl.LianLi.Devices;
 /// claims otherwise is either corrupt or hostile, and either way is not worth expanding.
 /// </summary>
 internal static class LConnectFile {
-    // Generous next to any real L-Connect document and small enough that a zip bomb cannot hurt.
-    private const int MaxDecompressedBytes = 8 * 1024 * 1024;
+    // Generous next to any real L-Connect document (the largest setting on a real install is 292
+    // bytes) and small enough that a zip bomb cannot hurt: L-Connect's folder is writable by every
+    // local account, and 8 MiB of JSON, from a 36 KB file, makes a reader allocate over 400 MB.
+    internal const int MaxDecompressedBytes = 1024 * 1024;
 
     // A plain document is read whole, so an oversized or damaged one could exhaust memory, which no
     // settings guard can catch. The largest real one is a wireless effect, at most 55,880 bytes of
@@ -32,7 +34,7 @@ internal static class LConnectFile {
             throw new ArgumentNullException(nameof(path));
         }
 
-        using FileStream file = File.OpenRead(path);
+        using FileStream file = OpenDiskFile(path);
         using var gzip = new GZipStream(file, CompressionMode.Decompress);
         using var buffer = new MemoryStream();
 
@@ -63,7 +65,7 @@ internal static class LConnectFile {
             throw new ArgumentNullException(nameof(path));
         }
 
-        using FileStream file = File.OpenRead(path);
+        using FileStream file = OpenDiskFile(path);
         if (file.Length > MaxPlainTextBytes) {
             throw new InvalidDataException(string.Format(
                 CultureInfo.InvariantCulture,
@@ -75,6 +77,21 @@ internal static class LConnectFile {
 
         using var reader = new StreamReader(file, Encoding.UTF8);
         return reader.ReadToEnd();
+    }
+
+    // Opened for reading, and refused with an IOException unless it is a file on a disk. A name in
+    // L-Connect's folder can be made to resolve to a named pipe or a device, which .NET 8 and later
+    // open without complaint; a read from a pipe then waits for as long as its server likes. Only a
+    // disk file can seek, so the check refuses anything else before a byte is read.
+    private static FileStream OpenDiskFile(string path) {
+        FileStream file = File.OpenRead(path);
+        if (!file.CanSeek) {
+            file.Dispose();
+            throw new IOException(string.Format(
+                CultureInfo.InvariantCulture, "L-Connect file {0} is not a file on a disk.", Path.GetFileName(path)));
+        }
+
+        return file;
     }
 
     /// <summary>

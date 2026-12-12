@@ -43,6 +43,10 @@ internal sealed class WirelessDeviceTable {
     // RefreshList unbinds a newly heard device once twelve are bound, counting it.
     private const int MaximumBound = 12;
 
+    // The subject the refusal line's budget is kept under: one for the whole table, not one per
+    // address, since each refused address is a new one.
+    private const string RefusedSubject = "any device";
+
     // RefreshList acts on a receiver slot conflict once ConflictCnt is past 4.
     private const int ConflictsTolerated = 4;
 
@@ -63,10 +67,25 @@ internal sealed class WirelessDeviceTable {
     private readonly int _index;
     private readonly ILog _log;
 
-    /// <summary>An empty table for controller <paramref name="index"/>.</summary>
-    public WirelessDeviceTable(int index, ILog log) {
+    // Whether a line about a device's comings and goings is written: given the device's address and
+    // which line, true for its first three of that line in an hour, so a device on a weak link that is
+    // dropped and heard again all day writes them a few times an hour, not every time.
+    private readonly Func<string, string, bool> _isLogged;
+
+    /// <summary>An empty table for controller <paramref name="index"/>, writing every line.</summary>
+    public WirelessDeviceTable(int index, ILog log)
+        : this(index, log, (address, line) => true) {
+    }
+
+    /// <summary>
+    /// An empty table for controller <paramref name="index"/>, writing a device's lost, dropped,
+    /// heard-again and bound lines when <paramref name="isLogged"/>, given its address and the line,
+    /// says so (the controller's hourly budget for them).
+    /// </summary>
+    public WirelessDeviceTable(int index, ILog log, Func<string, string, bool> isLogged) {
         _index = index;
         _log = log ?? throw new ArgumentNullException(nameof(log));
+        _isLogged = isLogged ?? throw new ArgumentNullException(nameof(isLogged));
     }
 
     /// <summary>Every device on the table, in first-heard order.</summary>
@@ -224,7 +243,7 @@ internal sealed class WirelessDeviceTable {
 
                 device = new WirelessDevice(record);
                 _devices.Add(device);
-                if (_droppedWhileBound.Remove(record.MacText)) {
+                if (_droppedWhileBound.Remove(record.MacText) && _isLogged(device.MacText, "heard again")) {
                     // Back after being dropped: a fresh entry, tried as any device first heard is;
                     // only the log tells it from a new one.
                     _log.Write(string.Format(CultureInfo.InvariantCulture, "W{0}:{1} heard again", _index, device.MacText));
@@ -290,10 +309,16 @@ internal sealed class WirelessDeviceTable {
 
         // A refused device is looked at again on every read that carries it: a bound device can be
         // dropped (its countdown runs even while bound), and then there is room for it. The refusal
-        // is logged once, not on every read.
+        // is logged once, not on every read, and only within one budget for every address: the
+        // radio protocol is not authenticated, so a receiver or a neighbour reporting a stream of
+        // new addresses naming this master would otherwise write a line for each.
         if (bound >= MaximumBound) {
             if (!device.IsRefused) {
                 device.IsRefused = true;
+                if (!_isLogged(RefusedSubject, "refused")) {
+                    return;
+                }
+
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "W{0}:{1} names this master but {2} devices already do; L-Connect would unbind it, so it is not driven",
@@ -310,6 +335,10 @@ internal sealed class WirelessDeviceTable {
             : first ? string.Empty : " (first heard unbound; L-Connect would unbind it, the plugin drives it)";
         device.IsRefused = false;
         device.TakeAsBound();
+        if (!_isLogged(device.MacText, "bound")) {
+            return;
+        }
+
         _log.Write(string.Format(
             CultureInfo.InvariantCulture,
             "W{0}:{1} bound to this master{2}: type {3}, {4} fan(s), receiver slot {5}, channel {6}",
@@ -381,7 +410,7 @@ internal sealed class WirelessDeviceTable {
                 if (device.IsLost) {
                     device.IsLost = false;
                     device.ReapplySavedLook();
-                    Report(device, "heard again");
+                    Report(device, "heard again", "heard again");
                 }
 
                 continue;
@@ -389,7 +418,7 @@ internal sealed class WirelessDeviceTable {
 
             if (++device.MissedReads == WirelessDevice.MaximumMissedReads) {
                 device.IsLost = true;
-                Report(device, string.Format(
+                Report(device, "lost", string.Format(
                     CultureInfo.InvariantCulture, "not heard for {0} list reads; reading no speed until it is", WirelessDevice.MaximumMissedReads));
             }
         }
@@ -409,7 +438,7 @@ internal sealed class WirelessDeviceTable {
                 _droppedWhileBound.Add(device.MacText);
             }
 
-            Report(device, string.Format(
+            Report(device, "dropped", string.Format(
                 CultureInfo.InvariantCulture,
                 "not heard for {0} list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
                 WirelessDevice.MaximumMissedReads));
@@ -439,8 +468,8 @@ internal sealed class WirelessDeviceTable {
         }
     }
 
-    private void Report(WirelessDevice device, string what) {
-        if (device.IsBound) {
+    private void Report(WirelessDevice device, string line, string what) {
+        if (device.IsBound && _isLogged(device.MacText, line)) {
             _log.Write(string.Format(CultureInfo.InvariantCulture, "W{0}:{1} {2}", _index, device.MacText, what));
         }
     }

@@ -24,6 +24,27 @@ internal static class ChannelWriteDecision {
     public const int ResendQuietly = int.MaxValue;
 
     /// <summary>
+    /// The target a controller holds for a channel FanControl gives no speed - never given one, or
+    /// released: negative, so <see cref="ShouldWrite"/> writes nothing for it.
+    /// </summary>
+    public const int Unassigned = -1;
+
+    /// <summary>
+    /// The last-written duty a controller holds for a channel written nothing since it was set up, at
+    /// start or after a reconnect: negative, so the channel's next write is logged as its first speed.
+    /// </summary>
+    public const int NotWritten = -2;
+
+    /// <summary>
+    /// The last-written duty a controller records for a channel when the device comes back: a channel
+    /// with a speed is re-sent at once, quietly when the reconnect itself was not logged
+    /// (<paramref name="logged"/>), and a channel with none keeps its first speed logged, however
+    /// much later FanControl gives it one.
+    /// </summary>
+    public static int LastWrittenAfterReconnect(bool logged, int target)
+        => logged || target < 0 ? NotWritten : ResendQuietly;
+
+    /// <summary>
     /// Decide whether a channel should be written now.
     /// </summary>
     /// <param name="target">Commanded duty percent; negative means unassigned.</param>

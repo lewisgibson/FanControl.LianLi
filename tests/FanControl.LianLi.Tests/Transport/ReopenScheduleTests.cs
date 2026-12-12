@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
 using Xunit;
@@ -19,6 +21,19 @@ public sealed class ReopenScheduleTests {
     private readonly FakeLogger _log = new FakeLogger();
 
     private ReopenSchedule NewSchedule() => new ReopenSchedule(Path, _clock, _log);
+
+    // The generation is moved on by the worker thread and read by others too: a stand-in's rebuild
+    // thread raising its adoption asks a FLEX receiver which sensors it drives, which reads it. Like
+    // the fault flag, it is volatile, so such a reader sees the worker's latest write. A field's
+    // volatility cannot be raced into a failing test, so its declaration is what is checked.
+    [Fact]
+    public void Declaration_TheGenerationAndTheFaultFlagAreDeclaredVolatile() {
+        foreach (string name in new[] { "_generation", "_faulted" }) {
+            FieldInfo? field = typeof(ReopenSchedule).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(field);
+            Assert.Contains(typeof(IsVolatile), field.GetRequiredCustomModifiers());
+        }
+    }
 
     [Fact]
     public void Constructor_RejectsMissingParts() {
@@ -43,6 +58,24 @@ public sealed class ReopenScheduleTests {
         Assert.False(schedule.IsFaulted);
         Assert.Equal(1, schedule.Generation);
         Assert.Equal("  reopened " + Path + " after 1 faulted transfer(s)", Assert.Single(_log.Messages));
+    }
+
+    // The process keeps each device's reopen log (DeviceCallGate.ReopenLogOf), so the transport a
+    // refresh opens again on the device carries on the count: a fourth reopen in the hour, on a new
+    // schedule, is not logged.
+    [Fact]
+    public void SchedulesSharingADevicesReopenLog_CountItsReopensTogether() {
+        var gate = new DeviceCallGate(new FakeDeviceCallRunner(), _clock, _log);
+        for (int refresh = 0; refresh < 4; refresh++) {
+            var schedule = new ReopenSchedule(Path, _clock, _log, gate.ReopenLogOf(Path));
+            _clock.NowMilliseconds += 1000;
+            schedule.Fault();
+            Assert.True(schedule.ShouldReopen());
+            schedule.Reopened();
+        }
+
+        Assert.Equal(ReopenSchedule.LoggedPerHour, _log.Messages.Count);
+        Assert.Same(gate.ReopenLogOf(Path), gate.ReopenLogOf(Path.ToUpperInvariant()));
     }
 
     [Fact]

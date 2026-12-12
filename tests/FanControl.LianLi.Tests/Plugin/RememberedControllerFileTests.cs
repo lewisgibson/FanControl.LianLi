@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Logging;
 using FanControl.LianLi.Plugin;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
@@ -21,9 +22,7 @@ public sealed class RememberedControllerFileTests : IDisposable {
     private readonly FakeLogger _log = new FakeLogger();
 
     public void Dispose() {
-        if (Directory.Exists(_directory)) {
-            Directory.Delete(_directory, recursive: true);
-        }
+        TempDirectory.Delete(_directory);
     }
 
     private RememberedControllerFile File() => new RememberedControllerFile(_directory);
@@ -361,10 +360,11 @@ public sealed class RememberedControllerFileTests : IDisposable {
         Assert.Equal(2, entry.Controller.FanSpeeds.Count);
     }
 
+    // In the plugin's folder, which the test run has moved to one of its own (TestDataFolder).
     [Fact]
     public void Machine_IsBesideThePluginLog()
         => Assert.Equal(
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi", "remembered-controllers.json"),
+            Path.Combine(PluginDataFolder.Current, "remembered-controllers.json"),
             RememberedControllerFile.Machine.FilePath);
 
     [Fact]

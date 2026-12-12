@@ -838,7 +838,7 @@ public class HidTransportTests {
         Fault(transport);
         _hid.OnCall = call => {
             if (call.StartsWith("OpenStreamHandle", StringComparison.Ordinal)) {
-                Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the open was let return"); // held past the 2000 ms reopen bound
+                Assert.True(release.Wait(TestWait.Eventually, TestContext.Current.CancellationToken), "the open was let return"); // held past the 2000 ms reopen bound
             }
         };
 
@@ -847,7 +847,7 @@ public class HidTransportTests {
             IOException timedOut = Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
             Assert.Contains("timed out after 2000 ms", timedOut.Message);
             release.Release(); // the abandoned open returns, failing with 995
-            Assert.True(returned.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the abandoned open returned");
+            Assert.True(returned.Wait(TestWait.Eventually, TestContext.Current.CancellationToken), "the abandoned open returned");
             _clock.NowMilliseconds += DoublingBackoff.DeviceMaximumGapMilliseconds;
         }
 

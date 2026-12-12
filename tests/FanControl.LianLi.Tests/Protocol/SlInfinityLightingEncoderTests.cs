@@ -13,11 +13,9 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// 7-1 blanked, then port 0, no further frame) and the motherboard ARGB-sync hand-over (fan-quantity
 /// and merge order, then the sync register alone).
 /// </summary>
-public sealed class SlInfinityLightingEncoderTests
-{
+public sealed class SlInfinityLightingEncoderTests {
     [Fact]
-    public void Encode_StaticColor_EmitsQuantityThenColourEffectThenFrame()
-    {
+    public void Encode_StaticColor_EmitsQuantityThenColourEffectThenFrame() {
         // StaticColor (mode 26 -> wire 1) uses the 16-slot fan-group palette.
         var ports = new[]
         {
@@ -44,8 +42,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_Lottery_UsesLookedUpWireByteAndFanGroupPalette()
-    {
+    public void Encode_Lottery_UsesLookedUpWireByteAndFanGroupPalette() {
         // The hardware-verified user look: Lottery_Inner (46) and Lottery_Outer (79) both map
         // to wire 38 and both use the 16-slot fan-group palette (two colours per fan).
         var inner = Port(port: 0, mode: 46, speed: 1, direction: 0, brightness: 0, Rgb(0, 215, 255), Rgb(0, 8, 255));
@@ -63,8 +60,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_StaticColorInner_ExpandsToThirtyTwoLedsOnePerFan()
-    {
+    public void Encode_StaticColorInner_ExpandsToThirtyTwoLedsOnePerFan() {
         // StaticColor_Inner (mode 62 -> wire 1) fills 4 fans x 8 LEDs, one colour per fan.
         var ports = new[]
         {
@@ -78,8 +74,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_StaticColorOuter_ExpandsToFortyEightLedsOnePerFan()
-    {
+    public void Encode_StaticColorOuter_ExpandsToFortyEightLedsOnePerFan() {
         // StaticColor_Outer (mode 92 -> wire 1) fills 4 fans x 12 LEDs, one colour per fan.
         var ports = new[]
         {
@@ -92,8 +87,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_LowestBrightness_IsSentAsOff()
-    {
+    public void Encode_LowestBrightness_IsSentAsOff() {
         // NormalizeBrightness maps Brightness.Lowest (4) to Off on the wire. For the Uni fan family
         // Off is byte 8 (Ene6K77Fan LightingBrightness.Off), NOT the Strimer Plus value 255.
         var ports = new[]
@@ -107,8 +101,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_UnknownMode_SkipsThatPortButKeepsQuantityAndFrame()
-    {
+    public void Encode_UnknownMode_SkipsThatPortButKeepsQuantityAndFrame() {
         // A mode L-Connect's lookup does not contain leaves that port untouched.
         var ports = new[]
         {
@@ -123,8 +116,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_NullQuantity_DefaultsToThreePerGroup()
-    {
+    public void Encode_NullQuantity_DefaultsToThreePerGroup() {
         // L-Connect's SLInfinityController starts its fanQuantityList as four 3s and writes that
         // at Init; a controller with no saved FanQuantity keeps it, so the plugin sends the same.
         IReadOnlyList<LightingTransfer> transfers = SlInfinityLightingEncoder.Encode(
@@ -138,8 +130,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_WritesTheSavedMergeOrder_AndFallsBackToTheDefaultWhenItFailsValidation()
-    {
+    public void Encode_WritesTheSavedMergeOrder_AndFallsBackToTheDefaultWhenItFailsValidation() {
         // SLInfinityController.setMergeOrder: four entries each 0..4 go to SLInfinityDevice.SetMergeOrder
         // {E0,10,63,o0,o1,o2,o3,8}; anything else returns early and the default written at Init stands.
         // It follows the look and the frame (index 7 with one port: four quantities, colour, effect, frame).
@@ -152,8 +143,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_HonoursSavedQuantityPerGroup()
-    {
+    public void Encode_HonoursSavedQuantityPerGroup() {
         IReadOnlyList<LightingTransfer> transfers = SlInfinityLightingEncoder.Encode(
             new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 0, Rgb(1, 0, 0)) },
             new[] { 1, 2, 3, 4 });
@@ -174,8 +164,7 @@ public sealed class SlInfinityLightingEncoderTests
     [InlineData(108, 75)]  // Scan_Merge
     [InlineData(110, 73)]  // Stack_Merge
     [InlineData(113, 74)]  // Tide_Merge
-    public void Encode_MergeEffectOnPortZero_WritesTheDefaultLookAndAFrame_ThenBlanksPortsSevenToOneAndWritesPortZeroWithNoFrame(int mode, byte wire)
-    {
+    public void Encode_MergeEffectOnPortZero_WritesTheDefaultLookAndAFrame_ThenBlanksPortsSevenToOneAndWritesPortZeroWithNoFrame(int mode, byte wire) {
         // L-Connect's cold start: setupDefaultLightingConfig gives every port StaticColor_Inner
         // (even ports, wire 1, 32 LEDs) or StaticColor_Outer (odd, wire 1, 48 LEDs) in red, blue,
         // green and yellow at brightness Highest (0), and Init's setFanQuantity writes them 7..0
@@ -195,8 +184,7 @@ public sealed class SlInfinityLightingEncoderTests
         IReadOnlyList<LightingTransfer> transfers = SlInfinityLightingEncoder.Encode(ports, new[] { 4, 4, 4, 4 });
 
         Assert.Equal(31, transfers.Count); // 4x SetQuantity + 8 x (colour + effect) + SetFrame + merge order + 7 blanks + colour + effect
-        for (int port = 7; port >= 0; port--)
-        {
+        for (int port = 7; port >= 0; port--) {
             int at = 4 + ((7 - port) * 2);
             byte[] leds = (port & 1) == 0 ? PerFanLeds(8, defaultColours) : PerFanLeds(12, defaultColours);
             AssertTransfer(transfers[at], feature: false, ColorReport(port, leds));
@@ -205,8 +193,7 @@ public sealed class SlInfinityLightingEncoderTests
 
         AssertTransfer(transfers[20], feature: true, Feature(0xE0, 96, 0, 1));
         AssertTransfer(transfers[21], feature: true, MergeOrder(0, 1, 2, 3));
-        for (int port = 7; port >= 1; port--)
-        {
+        for (int port = 7; port >= 1; port--) {
             AssertTransfer(transfers[22 + (7 - port)], feature: true, Feature(0xE0, (byte)(0x10 | port), 0x32, 0, 0, 8));
         }
 
@@ -215,8 +202,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_MergeEffectOnAnotherPort_IsNotMergeMode()
-    {
+    public void Encode_MergeEffectOnAnotherPort_IsNotMergeMode() {
         // Only port 0 decides merge mode (L-Connect's isMergeMode reads port 0's saved mode), so a
         // merge mode saved on port 2 is replayed like any other port, frame latch and all.
         var ports = new[]
@@ -234,8 +220,7 @@ public sealed class SlInfinityLightingEncoderTests
     }
 
     [Fact]
-    public void Encode_MotherboardArgbSync_WritesQuantityThenTheSyncRegisterAndNoLook()
-    {
+    public void Encode_MotherboardArgbSync_WritesQuantityThenTheSyncRegisterAndNoLook() {
         // The controller's L-Connect "sync to motherboard" switch: the fan quantity and merge order
         // are still set, in that order, then register 97 is written 1 and nothing else (Init and
         // ResumeSuspend: setMergeOrder, then setMotherboardARGBSync). The saved look, merge mode or
@@ -261,8 +246,7 @@ public sealed class SlInfinityLightingEncoderTests
 
     private static RgbColor Rgb(byte r, byte g, byte b) => new RgbColor(r, g, b);
 
-    private static byte[] Feature(params byte[] head)
-    {
+    private static byte[] Feature(params byte[] head) {
         var report = new byte[7];
         System.Array.Copy(head, report, head.Length);
         return report;
@@ -271,8 +255,7 @@ public sealed class SlInfinityLightingEncoderTests
     // The merge-order report: {E0, 0x10, 0x63, o0, o1, o2, o3, 8}, 8 bytes (L-Connect's own length).
     private static byte[] MergeOrder(byte o0, byte o1, byte o2, byte o3) => new byte[] { 0xE0, 0x10, 0x63, o0, o1, o2, o3, 8 };
 
-    private static byte[] ColorReport(int port, byte[] leds)
-    {
+    private static byte[] ColorReport(int port, byte[] leds) {
         var report = new byte[353];
         report[0] = 0xE0;
         report[1] = (byte)(0x30 | port);
@@ -282,13 +265,10 @@ public sealed class SlInfinityLightingEncoderTests
 
     // The 16-slot fan-group palette as wire bytes: each fan shows the same 4 slots, slot j =
     // palette[j] (black past the end), emitted R, B, G.
-    private static byte[] FanGroupLeds(params RgbColor[] palette)
-    {
+    private static byte[] FanGroupLeds(params RgbColor[] palette) {
         var bytes = new List<byte>();
-        for (int fan = 0; fan < 4; fan++)
-        {
-            for (int slot = 0; slot < 4; slot++)
-            {
+        for (int fan = 0; fan < 4; fan++) {
+            for (int slot = 0; slot < 4; slot++) {
                 RgbColor c = slot < palette.Length ? palette[slot] : default;
                 bytes.Add(c.R);
                 bytes.Add(c.B);
@@ -301,14 +281,11 @@ public sealed class SlInfinityLightingEncoderTests
 
     // The inner/outer ring as wire bytes: fan i shows colours[i] across all its LEDs (black
     // past the end), emitted R, B, G.
-    private static byte[] PerFanLeds(int ledsPerFan, params RgbColor[] perFan)
-    {
+    private static byte[] PerFanLeds(int ledsPerFan, params RgbColor[] perFan) {
         var bytes = new List<byte>();
-        for (int fan = 0; fan < 4; fan++)
-        {
+        for (int fan = 0; fan < 4; fan++) {
             RgbColor c = fan < perFan.Length ? perFan[fan] : default;
-            for (int led = 0; led < ledsPerFan; led++)
-            {
+            for (int led = 0; led < ledsPerFan; led++) {
                 bytes.Add(c.R);
                 bytes.Add(c.B);
                 bytes.Add(c.G);
@@ -318,8 +295,7 @@ public sealed class SlInfinityLightingEncoderTests
         return bytes.ToArray();
     }
 
-    private static void AssertTransfer(LightingTransfer transfer, bool feature, byte[] report)
-    {
+    private static void AssertTransfer(LightingTransfer transfer, bool feature, byte[] report) {
         Assert.Equal(feature, transfer.IsFeature);
         Assert.Equal(report, transfer.Report);
     }
@@ -332,22 +308,19 @@ public sealed class SlInfinityLightingEncoderTests
     [InlineData(new[] { 4, 5, 4, 4 })]  // a group above the four fans a port can carry
     [InlineData(new[] { 4, -1, 4, 4 })] // a negative count
     [InlineData(new[] { 4, 4, 4 })]     // the wrong number of groups
-    public void Encode_ImplausibleSavedQuantity_FallsBackToThreePerGroup(int[] quantity)
-    {
+    public void Encode_ImplausibleSavedQuantity_FallsBackToThreePerGroup(int[] quantity) {
         // L-Connect's setFanQuantity returns early on such a list, so the 3s it wrote at Init stand.
         IReadOnlyList<LightingTransfer> transfers = SlInfinityLightingEncoder.Encode(
             new[] { Port(port: 0, mode: 26, speed: 0, direction: 0, brightness: 0, Rgb(1, 0, 0)) },
             quantity);
 
-        for (int group = 0; group < 4; group++)
-        {
+        for (int group = 0; group < 4; group++) {
             AssertTransfer(transfers[group], feature: true, Feature(0xE0, 16, 96, (byte)(group + 1), 3, 0));
         }
     }
 
     [Fact]
-    public void PortStateAndTransfer_RejectMissingData()
-    {
+    public void PortStateAndTransfer_RejectMissingData() {
         Assert.Throws<System.ArgumentNullException>(() => new LightingPortState(0, 0, 0, 0, 0, null!));
         Assert.Throws<System.ArgumentNullException>(() => new LightingTransfer(true, null!));
     }

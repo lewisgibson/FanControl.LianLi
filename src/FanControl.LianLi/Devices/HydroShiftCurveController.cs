@@ -21,8 +21,9 @@ namespace FanControl.LianLi.Devices;
 /// L-Connect's own pump control timer. The pump is taken off the motherboard's PWM header only
 /// together with a speed, as L-Connect takes it off only while that timer drives one: a pump
 /// FanControl gives no speed is left on the header, and one it drives is taken off again with its
-/// next speed after a reconnect, or at once when the status poll reports it back on the header. FanControl's duty spans 1600 to 2400
-/// rpm, the range every ordinary L-Connect pump mode drives, through
+/// next speed after a reconnect, or at once when the status poll reports it back on the header.
+/// FanControl's duty spans 1600 to 2400 rpm, the range every ordinary L-Connect pump mode drives,
+/// through
 /// <see cref="HydroShiftCurveProtocol.PumpRpmFromDuty"/>.
 /// </summary>
 internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource {
@@ -42,11 +43,10 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
 
     private readonly object _lock = new object();
     private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
-    private int _target = -1;                  // commanded duty %, -1 = unassigned
-    private int _lastWritten = -2;             // last duty written
+    private int _target = ChannelWriteDecision.Unassigned;      // commanded duty %
+    private int _lastWritten = ChannelWriteDecision.NotWritten; // last duty written
     private DateTime _lastWriteUtc = DateTime.MinValue;
-    private PolledReading _rpm;                 // last measured RPM and the poll that took it, nothing until one is read
-    private bool _rpmImplausible;              // last read rejected as garbage
+    private readonly RpmReading _rpm;           // last measured RPM, nothing until one is read
     private PolledReading _temperature;         // last measured liquid temperature and the poll that took it, nothing until read
 
     // Whether the last status reply said the pump follows the motherboard's PWM header, or null
@@ -64,16 +64,16 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     // at least one tick later that still reports the header shows the pump ignored the assert. Worker-thread only.
     private long _assertedAtPoll = -1;
 
-    // The transport generation this cooler was last set up under. A newer one means the transport
-    // lost its handle to the device after that; a re-enumerated MCU may have been power-cycled and
-    // handed the pump back to the motherboard header, so once the transport has reopened it,
-    // software control is asserted again (after any registered replay) and the duty re-sent before
-    // the next write. Worker-thread only; the replay is registered before the worker starts.
-    private int _setUpGeneration;
-    private readonly ReconnectReplay _reconnectReplay;
+    // A re-enumerated MCU may have been power-cycled and handed the pump back to the motherboard
+    // header, so once the transport has reopened it, software control is asserted again (after any
+    // registered replay) and the duty re-sent before the next write, the speed logged for the first
+    // three reconnects in an hour. Worker-thread only; the replay is registered before the worker starts.
+    private readonly ReconnectSetup _reconnect;
 
-    // Whether a reconnect is among the first three in an hour, and so logged with the speed it re-sends.
-    private readonly RepeatWindow _reconnects;
+    // Whether the first speeds of this build go unlogged: a build past the third of this controller
+    // in an hour, which only a FanControl refreshing again and again makes. A logged reconnect logs
+    // its speeds again. Worker-thread only after the constructor.
+    private bool _firstSpeedsQuiet;
 
     // Runs of the pump following the motherboard header, of implausible pump readings, of replies out of
     // turn, of data replies that echo another command and of set-pump or sync replies that do not come,
@@ -92,15 +92,16 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     // command's; once a data reply is missed or read out of turn, the next exchange drains the pipe first.
     private readonly StaleReplyDrain _drain;
 
-    public HydroShiftCurveController(int index, IDeviceTransport transport, IClock clock, ILog log) {
+    public HydroShiftCurveController(int index, IDeviceTransport transport, IClock clock, ILog log, LogBudgets? budgets = null) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _setUpGeneration = _transport.Generation;
-        _reconnectReplay = new ReconnectReplay(_clock);
-        _reconnects = new RepeatWindow(_clock);
-        _runs = new RunLog("H" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
+        string owner = "H" + index.ToString(CultureInfo.InvariantCulture);
+        _reconnect = new ReconnectSetup(_transport, _clock, LogBudgets.WindowOf(budgets, owner + " reconnects", _clock));
+        _rpm = new RpmReading(owner + ":pump");
+        _runs = new RunLog(owner, _log, _clock, budgets);
+        _firstSpeedsQuiet = !LogBudgets.WindowOf(budgets, owner + " builds", _clock).IsLogged();
         _drain = new StaleReplyDrain(_transport, HydroShiftCurveProtocol.ReplyLength);
     }
 
@@ -136,7 +137,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     }
 
     /// <inheritdoc />
-    public void ReplayOnReconnect(Func<bool> replay) => _reconnectReplay.Register(replay);
+    public void ReplayOnReconnect(Func<bool> replay) => _reconnect.Register(replay);
 
     // ---------- FanControl-thread methods (no I/O) ----------
 
@@ -150,7 +151,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// <summary>Release the pump so the keepalive stops asserting it (used by Reset).</summary>
     public void ReleaseChannel(int channel) {
         lock (_lock) {
-            _target = -1;
+            _target = ChannelWriteDecision.Unassigned;
         }
     }
 
@@ -209,7 +210,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
 
         // Only the first speed after the pump is set up (at start or after a reconnect) is logged, with
         // what was sent for it. Each later change and the re-send every two seconds are not.
-        if (lastWritten < 0) {
+        if (lastWritten < 0 && !_firstSpeedsQuiet) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "Set H{0}:pump = {1}% ({2} rpm, output {3})",
@@ -223,7 +224,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// <inheritdoc />
     public void ForgetReadings() {
         lock (_lock) {
-            _rpm = default;
+            _rpm.Forget();
             _temperature = default;
         }
     }
@@ -254,7 +255,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
             }
 
             if (rpm.HasValue) {
-                transition = UpdateRpm(rpm.Value);
+                transition = _rpm.Take(rpm.Value, _polls);
             }
         }
 
@@ -356,35 +357,26 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
             reply[0]));
     }
 
-    // A reopened transport means the MCU was re-enumerated and may have come back reset. Nothing is
-    // replayed while the handle is still faulted: the MCU is off the bus, and the next poll's
-    // request is what reopens it, on the backoff. Once it is back, replay the registered work (if
-    // any), owe software control again and forget the last-written duty so the loop that follows
-    // re-sends the pump now, taking it off the header with that speed; a pump with no speed is left
-    // where the MCU put it. A throw leaves the generation unrecorded, so the replay is retried on
-    // the next tick; registered work that reports failure stays owed and is tried again on its own.
+    // A reopened transport means the MCU was re-enumerated and may have come back reset (see
+    // ReconnectSetup; the next poll's request is what reopens it). Once it is back, replay the
+    // registered work (if any), owe software control again and forget the last-written duty so the
+    // loop that follows re-sends the pump now, taking it off the header with that speed; a pump with
+    // no speed is left where the MCU put it. A throw leaves the reconnect uncompleted, so the replay
+    // is retried on the next tick; registered work that reports failure stays owed and is tried
+    // again on its own.
     private void ReplaySetupIfReconnected() {
-        if (_transport.IsFaulted) {
+        if (_reconnect.Pending() is not int generation) {
             return;
         }
 
-        int generation = _transport.Generation;
-        if (generation == _setUpGeneration) {
-            _reconnectReplay.Apply();
-            return;
-        }
-
-        _reconnectReplay.Owe(generation);
-        _reconnectReplay.Apply();
+        _reconnect.Replay(generation);
         _softwareControlOwed = true;
-        bool logged = _reconnects.IsLogged();
+        bool logged = _reconnect.Complete(generation);
+        _firstSpeedsQuiet &= !logged;
         lock (_lock) {
-            // Only a speed being re-sent is re-sent quietly: a pump with none keeps its first speed
-            // logged, however much later FanControl gives it one.
-            _lastWritten = logged || _target < 0 ? -2 : ChannelWriteDecision.ResendQuietly;
+            _lastWritten = ChannelWriteDecision.LastWrittenAfterReconnect(logged, _target);
         }
 
-        _setUpGeneration = generation;
         if (logged) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -464,26 +456,4 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         }
     }
 
-    // Caller holds _lock. Mirrors Galahad2Controller: cache a plausible reading, keep the last good
-    // value on a garbage read, and return the onset (with what failed) or recovery (with none) for
-    // the pump's runs (_runs), or null.
-    private (string? Failure, string Line)? UpdateRpm(int rpm) {
-        if (ChannelReadDecision.IsPlausible(rpm)) {
-            _rpm = new PolledReading(rpm, _polls);
-            if (!_rpmImplausible) {
-                return null;
-            }
-
-            _rpmImplausible = false;
-            return (null, string.Format(CultureInfo.InvariantCulture, "H{0}:pump rpm recovered ({1})", _index, rpm));
-        }
-
-        if (_rpmImplausible) {
-            return null;
-        }
-
-        _rpmImplausible = true;
-        return (ChannelReadDecision.DescribeImplausible(rpm), string.Format(
-            CultureInfo.InvariantCulture, "H{0}:pump implausible rpm {1} ignored, keeping {2}", _index, rpm, ChannelReadDecision.Describe(_rpm.Last)));
-    }
 }

@@ -7,11 +7,9 @@ using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
 
-public sealed class LightingReplayTests
-{
+public sealed class LightingReplayTests {
     [Fact]
-    public void Apply_WritesEveryTransferInOrderRoutedByReportKind()
-    {
+    public void Apply_WritesEveryTransferInOrderRoutedByReportKind() {
         var transfers = new List<LightingTransfer>
         {
             new LightingTransfer(isFeature: true, new byte[] { 0xE0, 0x10, 0x60, 0x01, 0x04, 0x00, 0x00 }),  // SetQuantity
@@ -38,8 +36,7 @@ public sealed class LightingReplayTests
     }
 
     [Fact]
-    public void Apply_NullArguments_Throw()
-    {
+    public void Apply_NullArguments_Throw() {
         Assert.Throws<System.ArgumentNullException>(() => LightingReplay.Apply(null!, new List<LightingTransfer>()));
         Assert.Throws<System.ArgumentNullException>(() => LightingReplay.Apply(new FakeDeviceTransport(), null!));
     }

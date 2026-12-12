@@ -70,25 +70,26 @@ internal sealed class TlFanController : IFanDevice {
     private readonly RunLog _runs;
     private bool _handshakeAnswered;
 
-    // The transport generation this hub last took software control under. A newer one means the
-    // transport lost its handle to the device after that, and a re-enumerated hub may have been
-    // power-cycled and reverted to motherboard sync with its saved look lost, so once the transport
-    // has reopened it, both are replayed and every duty re-sent before the next write.
+    // A re-enumerated hub may have been power-cycled and reverted to motherboard sync with its saved
+    // look lost, so once the transport has reopened it, both are replayed and every duty re-sent
+    // before the next write, the speeds logged for the first three reconnects in an hour.
     // Worker-thread only; the replay is registered before the worker starts.
-    private int _setUpGeneration;
-    private readonly ReconnectReplay _reconnectReplay;
+    private readonly ReconnectSetup _reconnect;
 
-    // Whether a reconnect is among the first three in an hour, and so logged with the speeds it re-sends.
-    private readonly RepeatWindow _reconnects;
+    // Whether the first speeds of this build go unlogged: a build past the third of this controller
+    // in an hour, which only a FanControl refreshing again and again makes. A logged reconnect logs
+    // its speeds again. Worker-thread only after the constructor.
+    private bool _firstSpeedsQuiet;
 
-    public TlFanController(int index, IDeviceTransport transport, IClock clock, ILog log) {
+    public TlFanController(int index, IDeviceTransport transport, IClock clock, ILog log, LogBudgets? budgets = null) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _reconnectReplay = new ReconnectReplay(_clock);
-        _reconnects = new RepeatWindow(_clock);
-        _runs = new RunLog("T" + index.ToString(CultureInfo.InvariantCulture), _log, _clock);
+        string owner = "T" + index.ToString(CultureInfo.InvariantCulture);
+        RepeatWindow reconnects = LogBudgets.WindowOf(budgets, owner + " reconnects", _clock);
+        _runs = new RunLog(owner, _log, _clock, budgets);
+        _firstSpeedsQuiet = !LogBudgets.WindowOf(budgets, owner + " builds", _clock).IsLogged();
 
         // Discover the fans once. Order by (port, fan-index) so the channel order - and therefore the
         // sensor ids below - is deterministic regardless of the reply's record order.
@@ -120,7 +121,9 @@ internal sealed class TlFanController : IFanDevice {
         // Take software control of each fan once. L-Connect sets motherboard-RPM-sync separately
         // from the speed writes, so this is asserted here instead of before every speed write.
         TakeSoftwareControl();
-        _setUpGeneration = _transport.Generation;
+
+        // Last, so the generation it records is the one the hub was set up under above.
+        _reconnect = new ReconnectSetup(_transport, _clock, reconnects);
     }
 
     /// <summary>
@@ -165,7 +168,7 @@ internal sealed class TlFanController : IFanDevice {
     }
 
     /// <inheritdoc />
-    public void ReplayOnReconnect(Func<bool> replay) => _reconnectReplay.Register(replay);
+    public void ReplayOnReconnect(Func<bool> replay) => _reconnect.Register(replay);
 
     // ---------- FanControl-thread methods (no I/O) ----------
 
@@ -179,7 +182,7 @@ internal sealed class TlFanController : IFanDevice {
     /// <summary>Release a channel so the keepalive stops asserting it (used by Reset).</summary>
     public void ReleaseChannel(int channel) {
         lock (_lock) {
-            _channels[channel].Target = -1;
+            _channels[channel].Target = ChannelWriteDecision.Unassigned;
         }
     }
 
@@ -224,7 +227,7 @@ internal sealed class TlFanController : IFanDevice {
             // Only the first speed after the controller is set up (at start or after a reconnect) is
             // logged, to show it is being driven. Each later change and the 15-second keepalive
             // re-send are not: a curve moves the speed hundreds of times a day.
-            if (lastWritten < 0) {
+            if (lastWritten < 0 && !_firstSpeedsQuiet) {
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "Set T{0}:{1}/{2} = {3}%",
@@ -240,7 +243,7 @@ internal sealed class TlFanController : IFanDevice {
     public void ForgetReadings() {
         lock (_lock) {
             foreach (Channel channel in _channels) {
-                channel.Rpm = default;
+                channel.Rpm.Forget();
             }
         }
     }
@@ -397,44 +400,35 @@ internal sealed class TlFanController : IFanDevice {
     }
 
     private int AddChannel(int port, int fan) {
+        var rpm = new RpmReading(string.Format(CultureInfo.InvariantCulture, "T{0}:{1}/{2}", _index, port, fan));
         lock (_lock) {
-            _channels.Add(new Channel(port, fan));
+            _channels.Add(new Channel(port, fan, rpm));
             _channelByAddress[Address(port, fan)] = _channels.Count - 1;
             return _channels.Count - 1;
         }
     }
 
-    // A reopened transport means the hub was re-enumerated and may have come back reset. Nothing is
-    // replayed while the handle is still faulted: the hub is off the bus, and the next poll's
-    // handshake is what reopens it, on the backoff. Once it is back, redo what construction and
-    // Initialize did for it, in the same order - software control, then the saved look - and forget
-    // every last-written duty so the loop that follows re-sends each fan now. A throw leaves the
-    // generation unrecorded, so the replay is retried on the next tick; a look that reports failure
-    // stays owed and is tried again on its own.
+    // A reopened transport means the hub was re-enumerated and may have come back reset (see
+    // ReconnectSetup; the next poll's handshake is what reopens it). Once it is back, redo what
+    // construction and Initialize did for it, in the same order - software control, then the saved
+    // look - and forget every last-written duty so the loop that follows re-sends each fan now. A
+    // throw leaves the reconnect uncompleted, so the replay is retried on the next tick; a look that
+    // reports failure stays owed and is tried again on its own.
     private void ReplaySetupIfReconnected() {
-        if (_transport.IsFaulted) {
-            return;
-        }
-
-        int generation = _transport.Generation;
-        if (generation == _setUpGeneration) {
-            _reconnectReplay.Apply();
+        if (_reconnect.Pending() is not int generation) {
             return;
         }
 
         TakeSoftwareControl();
-        _reconnectReplay.Owe(generation);
-        _reconnectReplay.Apply();
-        bool logged = _reconnects.IsLogged();
+        _reconnect.Replay(generation);
+        bool logged = _reconnect.Complete(generation);
+        _firstSpeedsQuiet &= !logged;
         lock (_lock) {
-            // Only a speed being re-sent is re-sent quietly: a channel with none keeps its first
-            // speed logged, however much later FanControl gives it one.
             foreach (Channel channel in _channels) {
-                channel.LastWritten = logged || channel.Target < 0 ? -2 : ChannelWriteDecision.ResendQuietly;
+                channel.LastWritten = ChannelWriteDecision.LastWrittenAfterReconnect(logged, channel.Target);
             }
         }
 
-        _setUpGeneration = generation;
         if (logged) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -447,20 +441,11 @@ internal sealed class TlFanController : IFanDevice {
     private static int Address(int port, int fanIndex) => ((port & 0x0F) << 4) | (fanIndex & 0x0F);
 
     // Caller holds _lock. Mirrors FanController: cache plausible readings, keep the last good value
-    // on a garbage read, and return each onset/recovery transition for the fan's runs (_runs).
+    // on a garbage read, and collect each onset/recovery transition for the fan's runs (_runs).
     private void UpdateRpm(int index, int rpm, ref List<(string Key, string? Failure, string Line)>? transitions) {
         Channel channel = _channels[index];
-        if (ChannelReadDecision.IsPlausible(rpm)) {
-            channel.Rpm = new PolledReading(rpm, _polls);
-            if (channel.RpmImplausible) {
-                channel.RpmImplausible = false;
-                (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), null, string.Format(
-                    CultureInfo.InvariantCulture, "T{0}:{1}/{2} rpm recovered ({3})", _index, channel.Port, channel.Fan, rpm)));
-            }
-        } else if (!channel.RpmImplausible) {
-            channel.RpmImplausible = true;
-            (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), ChannelReadDecision.DescribeImplausible(rpm), string.Format(
-                CultureInfo.InvariantCulture, "T{0}:{1}/{2} implausible rpm {3} ignored, keeping {4}", _index, channel.Port, channel.Fan, rpm, ChannelReadDecision.Describe(channel.Rpm.Last))));
+        if (channel.Rpm.Take(rpm, _polls) is (var failure, var line)) {
+            (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(channel), failure, line));
         }
     }
 
@@ -469,23 +454,22 @@ internal sealed class TlFanController : IFanDevice {
 
     // One fan: its address, fixed, and its state, guarded by the controller's _lock.
     private sealed class Channel {
-        public Channel(int port, int fan) {
+        public Channel(int port, int fan, RpmReading rpm) {
             Port = port;
             Fan = fan;
+            Rpm = rpm;
         }
 
         public int Port { get; }
 
         public int Fan { get; }
 
-        public int Target { get; set; } = -1;          // commanded duty %, -1 = unassigned
+        public int Target { get; set; } = ChannelWriteDecision.Unassigned;      // commanded duty %
 
-        public int LastWritten { get; set; } = -2;     // last duty written
+        public int LastWritten { get; set; } = ChannelWriteDecision.NotWritten; // last duty written
 
         public DateTime LastWriteUtc { get; set; } = DateTime.MinValue;
 
-        public PolledReading Rpm { get; set; }          // last measured RPM and the poll that took it, nothing until one is read
-
-        public bool RpmImplausible { get; set; }       // last read rejected as garbage
+        public RpmReading Rpm { get; }                  // last measured RPM, nothing until one is read
     }
 }

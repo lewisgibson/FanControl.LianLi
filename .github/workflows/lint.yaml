@@ -35,6 +35,20 @@ jobs:
             - name: Verify Formatting
               run: dotnet format --verify-no-changes
 
+            # The ARGB and Lighting code sits in #if regions the step above cannot see. dotnet
+            # format takes no -p, but MSBuild reads an environment variable as a property. The
+            # released lighting encoders the tests keep verbatim as their oracle are left as they
+            # shipped (see .editorconfig).
+            - name: Verify Formatting (ARGB)
+              run: dotnet format --verify-no-changes --exclude tests/FanControl.LianLi.Tests/Protocol/Released
+              env:
+                  EnableArgb: 'true'
+
+            - name: Verify Formatting (Lighting)
+              run: dotnet format --verify-no-changes --exclude tests/FanControl.LianLi.Tests/Protocol/Released
+              env:
+                  EnableLighting: 'true'
+
     prettier:
         runs-on: ubuntu-latest
         steps:

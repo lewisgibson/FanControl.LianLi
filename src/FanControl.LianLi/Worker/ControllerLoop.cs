@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Threading;
 using FanControl.LianLi.Devices;
@@ -26,7 +25,8 @@ internal sealed class ControllerLoop : IDisposable {
     // shows nothing rather than the last speeds and temperature it was given: about half a minute at
     // one poll a second, the same count after which a wireless device that is not heard reads nothing
     // (WirelessDevice.MaximumMissedReads). A blip, or the reopen after a wake, stays well inside it.
-    internal const int ForgetReadingsAfterFailedPolls = 30;
+    // It is the count a reading stays current for (PolledReading.LifetimePolls), defined there.
+    internal const int ForgetReadingsAfterFailedPolls = (int)PolledReading.LifetimePolls;
 
     private readonly int _index;
     private readonly IFanDevice _controller;
@@ -46,6 +46,11 @@ internal sealed class ControllerLoop : IDisposable {
     // Under _tickGate.
     private readonly FailureLog _failures;
 
+    // What the loop has caught that a tick let out, each different message written once for the
+    // loop's life (at most FailureTexts.MaximumWritten), so a fault that repeats every tick writes a
+    // few lines, not one a second. The loop's thread only.
+    private readonly FailureTexts _loopFaults = new FailureTexts();
+
     // Polls that have failed in a row, for ForgetReadingsAfterFailedPolls; every poll that goes
     // through resets it, whatever the apply does. Under _tickGate.
     private int _failedPollsInARow;
@@ -59,7 +64,9 @@ internal sealed class ControllerLoop : IDisposable {
     private int _waited;
     private bool _signalDisposed;
 
-    public ControllerLoop(int index, IFanDevice controller, ILog log, int tickIntervalMs, IClock clock) {
+    // budgets: the process's, where the count of this controller's outages in the hour outlives the
+    // loop a refresh replaces; null for budgets of its own.
+    public ControllerLoop(int index, IFanDevice controller, ILog log, int tickIntervalMs, IClock clock, LogBudgets? budgets = null) {
         _index = index;
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _log = log ?? throw new ArgumentNullException(nameof(log));
@@ -72,7 +79,7 @@ internal sealed class ControllerLoop : IDisposable {
         }
 
         _tickIntervalMs = tickIntervalMs;
-        _failures = new FailureLog(index, log, clock);
+        _failures = new FailureLog(index, log, clock, budgets);
         _thread = new Thread(Loop) { IsBackground = true, Name = "LianLiController" + index.ToString(CultureInfo.InvariantCulture) };
     }
 
@@ -225,7 +232,19 @@ internal sealed class ControllerLoop : IDisposable {
     private void Loop() {
         try {
             while (!_stop) {
-                Tick();
+                try {
+                    Tick();
+                }
+#pragma warning disable CA1031 // resilience: this runs on a thread of the plugin's own, where an escaping exception ends FanControl's process; Tick isolates the device's apply and poll, so this is the last resort for its own bookkeeping
+                catch (Exception ex) {
+                    // Anything caught here is a bug in the plugin, which only the stack trace can
+                    // place: written in full, still once per text and at most FailureTexts' cap.
+                    if (_loopFaults.IsNew(ex.Message)) {
+                        _log.Write(string.Format(CultureInfo.InvariantCulture, "loop err C{0}: {1}", _index, ex));
+                    }
+                }
+#pragma warning restore CA1031
+
                 if (_stop) {
                     break;
                 }
@@ -247,7 +266,8 @@ internal sealed class ControllerLoop : IDisposable {
     // count as one, and a side that starts failing while the other is in its run, for the first time
     // in that outage, joins that run. The first RepeatWindow.LoggedPerHour
     // outages in any hour are logged in full: each different failure the first time it happens in the
-    // run, and the end of the run once, with how many ticks failed, so a controller that is gone for
+    // run (up to FailureTexts.MaximumWritten of them, so a message carrying a byte that changes every
+    // tick writes a few lines, not one a tick), and the end of the run once, with how many ticks failed, so a controller that is gone for
     // an hour writes a few lines, not one a second. The next outage inside that hour is not logged at
     // all when it starts: from it the controller is failing on and off, nothing is logged per failure
     // or recovery while its outages keep coming that often, and one line an hour, the first an hour
@@ -255,7 +275,7 @@ internal sealed class ControllerLoop : IDisposable {
     // with nothing to sum up. Whatever is still to be summed up when the loop stops is written then.
     private sealed class FailureLog {
         // How often a controller failing on and off is summed up.
-        private static readonly TimeSpan SummaryInterval = TimeSpan.FromHours(1);
+        private static readonly TimeSpan SummaryInterval = LogVolume.Hour;
 
         // Twice the keepalive re-send interval (ChannelWriteDecision.RefreshInterval).
         private static readonly TimeSpan RunEndsAfter = TimeSpan.FromSeconds(30);
@@ -274,9 +294,7 @@ internal sealed class ControllerLoop : IDisposable {
         private readonly bool[] _summedUp = new bool[2];
         private readonly int[] _failedTicks = new int[2];
         private readonly DateTime[] _sideFailedUtc = new DateTime[2];
-        private readonly HashSet<string>[] _seen = {
-            new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal),
-        };
+        private readonly FailureTexts[] _seen = { new FailureTexts(), new FailureTexts() };
 
         // Which outage is going on, or went on last: a new one begins on a tick where a side starts
         // failing with neither in its run. Each side's is the outage it last failed in.
@@ -295,11 +313,11 @@ internal sealed class ControllerLoop : IDisposable {
         private int _failedTickCount;
         private string _lastFailure = string.Empty;
 
-        public FailureLog(int index, ILog log, IClock clock) {
+        public FailureLog(int index, ILog log, IClock clock, LogBudgets? budgets) {
             _index = index;
             _log = log;
             _clock = clock;
-            _runs = new RepeatWindow(clock);
+            _runs = LogBudgets.WindowOf(budgets, "C" + index.ToString(CultureInfo.InvariantCulture) + " outages", clock);
         }
 
         // One tick's outcome: each side's failure, or null where it went through. An hour that is due
@@ -394,7 +412,7 @@ internal sealed class ControllerLoop : IDisposable {
                 return;
             }
 
-            if (_seen[side].Add(failure)) {
+            if (_seen[side].IsNew(failure)) {
                 _log.Write(string.Format(CultureInfo.InvariantCulture, "{0} err C{1}: {2}", Names[side], _index, failure));
             }
         }

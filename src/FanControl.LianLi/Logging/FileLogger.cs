@@ -28,6 +28,15 @@ internal sealed class FileLogger : ILog {
     // attach to an issue.
     private const long DefaultMaximumBytes = 4 * 1024 * 1024;
 
+    // The most of one message a line carries. A real line is a few hundred characters and an
+    // exception with its stack a few thousand; text from a file in L-Connect's folder, which any
+    // local account can write, can be anything.
+    internal const int MaximumMessageLength = 8 * 1024;
+
+    // What a line break inside a message becomes: a break and this indent, so every line of the
+    // file that starts at its first column is one this logger started, with its timestamp.
+    private const string ContinuationIndent = "    ";
+
     private readonly string _filePath;
     private readonly long _maximumBytes;
 
@@ -35,8 +44,7 @@ internal sealed class FileLogger : ILog {
     private bool _rotationFailed;
 
     public FileLogger()
-        : this(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi")) {
+        : this(PluginDataFolder.Current) {
     }
 
     /// <summary>Log to <c>plugin.log</c> in <paramref name="directory"/>, or in TEMP if it cannot be created.</summary>
@@ -72,7 +80,7 @@ internal sealed class FileLogger : ILog {
     public void Write(string message) {
         try {
             string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
-                + "  " + message + Environment.NewLine;
+                + "  " + Contained(message) + Environment.NewLine;
             lock (Gate) {
                 // A rotation that fails (the file held open without delete sharing, say) must not
                 // cost the line: it is written to the current file, which keeps growing until a later
@@ -111,6 +119,35 @@ internal sealed class FileLogger : ILog {
             // Swallowed here: a logging failure must never disrupt fan control.
         }
 #pragma warning restore CA1031
+    }
+
+    // The message as one entry of the log: cut at MaximumMessageLength with a note of how much was
+    // cut, each line break in it followed by an indent, and every other control character but a tab
+    // written as its code, so nothing a message carries can pass for a line of its own.
+    internal static string Contained(string message) {
+        int length = Math.Min(message.Length, MaximumMessageLength);
+        var contained = new StringBuilder(length + 64);
+        for (int i = 0; i < length; i++) {
+            char c = message[i];
+            if (c == '\r' && i + 1 < length && message[i + 1] == '\n') {
+                continue;
+            }
+
+            if (c == '\r' || c == '\n') {
+                contained.Append(Environment.NewLine).Append(ContinuationIndent);
+            } else if (char.IsControl(c) && c != '\t') {
+                contained.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+            } else {
+                contained.Append(c);
+            }
+        }
+
+        if (message.Length > MaximumMessageLength) {
+            contained.Append(string.Format(
+                CultureInfo.InvariantCulture, " ... ({0} more characters cut)", message.Length - MaximumMessageLength));
+        }
+
+        return contained.ToString();
     }
 
     // Where the full file waits while the previous one is replaced.

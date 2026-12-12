@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Threading;
+using FanControl.LianLi.Devices;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Worker;
 using Xunit;
@@ -47,7 +48,7 @@ public sealed class ControllerLoopTests {
         var device = new FakeFanDevice("c0");
         var loop = new ControllerLoop(0, device, new FakeLogger(), 1000, _clock);
         loop.Start();
-        Assert.True(SpinWait.SpinUntil(() => device.PollCount >= 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => device.PollCount >= 1, TestWait.Eventually));
 
         loop.Dispose();
 
@@ -176,6 +177,37 @@ public sealed class ControllerLoopTests {
 
         expected.Add("C0 is failing on and off: 357 more failure(s), 357 recovery(ies) and 357 failed tick(s) in the last hour, the last poll: handle faulted 1");
         Assert.Equal(expected, logger.Messages);
+    }
+
+    // A device whose refusal carries a byte that changes on every reply, all day: the run writes a
+    // few of its texts, not one a tick, since the seen-set of a run is capped.
+    [Fact]
+    public void Tick_AFailureWhoseTextChangesEveryTick_WritesAFewLinesForTheRun_NotOneATick() {
+        var device = new FakeFanDevice("c0");
+        var logger = new FakeLogger();
+        using var loop = new ControllerLoop(0, device, logger, 1000, _clock);
+
+        LongRun.Run(loop, _clock, LongRun.Day, tick => device.ApplyFault = new System.IO.IOException(
+            string.Format(System.Globalization.CultureInfo.InvariantCulture, "refused the speed write: reply 13 {0:x2}", tick & 0xff)));
+
+        Assert.Equal(FailureTexts.MaximumWritten, logger.Messages.Count);
+        Assert.All(logger.Messages, line => Assert.StartsWith("apply err C0: refused the speed write: reply 13 ", line, System.StringComparison.Ordinal));
+    }
+
+    // With the process's budgets, a loop a refresh builds again for the same controller carries on
+    // the count of its outages in the hour: a fourth outage on a new loop is summed up, not logged.
+    [Fact]
+    public void WithTheProcesssBudgets_AFourthOutageOnALoopARefreshBuilt_IsNotLoggedInFull() {
+        var budgets = new LogBudgets();
+        var logger = new FakeLogger();
+        for (int refresh = 0; refresh < 4; refresh++) {
+            var device = new FakeFanDevice("c0");
+            using var loop = new ControllerLoop(0, device, logger, 1000, _clock, budgets);
+            LongRun.Run(loop, _clock, 2, tick => device.ApplyFault = tick == 0 ? new InvalidOperationException("refused") : null);
+        }
+
+        Assert.Equal(3, logger.Messages.Count(m => m == "apply err C0: refused"));
+        Assert.Equal("C0 is failing on and off: 1 more failure(s), 1 recovery(ies) and 1 failed tick(s) before the loop stopped, the last apply: refused", logger.Messages[^1]);
     }
 
     // An apply that fails on its own, one tick a minute: its outages count against the hour as the
@@ -462,12 +494,83 @@ public sealed class ControllerLoopTests {
         var logger = new FakeLogger();
         var loop = new ControllerLoop(2, device, logger, 1000, _clock);
         loop.Start();
-        Assert.True(SpinWait.SpinUntil(() => device.PollCount >= 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => device.PollCount >= 1, TestWait.Eventually));
 
         loop.Dispose();
 
-        Assert.True(loop.HasStopped);
+        // Dispose waits a bounded time for the loop; on a loaded machine its thread can still be on
+        // its way out after that, so its end is waited for rather than assumed.
+        Assert.True(SpinWait.SpinUntil(() => loop.HasStopped, TestWait.Eventually));
         Assert.Contains("release err C2: handle gone", logger.Messages);
+    }
+
+    // The loop's thread is one the plugin starts, where an exception that escapes ends FanControl's
+    // whole process. Tick isolates the device's apply and poll; anything else a tick throws (here the
+    // controller forgetting its readings, called after thirty failed polls) is caught by the loop,
+    // logged once per different message with its type and stack trace, since only those can place
+    // a bug in a user's log, and the loop carries on ticking.
+    [Fact]
+    public void AnExceptionATickLetsOut_IsLoggedOnceWithItsStackTrace_AndTheLoopCarriesOn() {
+        var device = new ForgetThrowsDevice();
+        var logger = new FakeLogger();
+        var loop = new ControllerLoop(5, device, logger, 1, _clock);
+        loop.Start();
+
+        // Two streaks of thirty failed polls, each ending in a throwing forget, and ticks after them.
+        Assert.True(SpinWait.SpinUntil(() => device.Forgets >= 2 && device.Polls >= 2 * ForgetThrowsDevice.PollsPerStreak + 5, TestWait.Eventually));
+        loop.Dispose();
+
+        Assert.True(SpinWait.SpinUntil(() => loop.HasStopped, TestWait.Eventually));
+        string line = Assert.Single(logger.Messages, m => m.StartsWith("loop err C5: ", StringComparison.Ordinal));
+        Assert.StartsWith("loop err C5: System.InvalidOperationException: forget failed" + Environment.NewLine + "   at ", line, StringComparison.Ordinal);
+        Assert.Contains(nameof(ForgetThrowsDevice.ForgetReadings), line, StringComparison.Ordinal);
+    }
+
+    // A controller whose polls fail in streaks of thirty, each followed by one that goes through, and
+    // whose forgetting of its readings throws.
+    private sealed class ForgetThrowsDevice : FanControl.LianLi.Devices.IFanDevice {
+        public const int PollsPerStreak = ControllerLoop.ForgetReadingsAfterFailedPolls + 1;
+
+        private int _polls;
+        private int _forgets;
+
+        public int Polls => Volatile.Read(ref _polls);
+
+        public int Forgets => Volatile.Read(ref _forgets);
+
+        public int ChannelCount => 0;
+
+        public bool IsChannelPopulated(int channel) => true;
+
+        public FanControl.LianLi.Devices.ChannelDescriptor Describe(int channel) => throw new NotSupportedException();
+
+        public void SetTarget(int channel, int duty) {
+        }
+
+        public void ReleaseChannel(int channel) {
+        }
+
+        public float? GetRpm(int channel) => null;
+
+        public void ApplyPending() {
+        }
+
+        public void PollRpm() {
+            if (Interlocked.Increment(ref _polls) % PollsPerStreak != 0) {
+                throw new InvalidOperationException("device gone");
+            }
+        }
+
+        public void ForgetReadings() {
+            _ = Interlocked.Increment(ref _forgets);
+            throw new InvalidOperationException("forget failed");
+        }
+
+        public void ReplayOnReconnect(Func<bool> replay) {
+        }
+
+        public void Dispose() {
+        }
     }
 
     [Fact]
@@ -553,7 +656,7 @@ public sealed class ControllerLoopTests {
         var logger = new FakeLogger();
         var loop = new ControllerLoop(3, device, logger, 1000, _clock);
         loop.Start();
-        Assert.True(device.Entered.Wait(5000, TestContext.Current.CancellationToken));
+        Assert.True(device.Entered.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
 
         loop.SignalStop();
         loop.WaitForStop(20);
