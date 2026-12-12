@@ -365,7 +365,7 @@ public class LianLiPluginCopyGuardTests {
 
         // FanControl no longer listening: asking is harmless.
         plugin.RefreshRequested -= counted;
-        clock.Advance(LianLiPlugin.ClaimRefreshInterval);
+        clock.Advance(PluginCopyGuard.TakeOverAskInterval);
         plugin.Update();
         Assert.Equal(1 + 4, refreshes);
 
@@ -373,6 +373,95 @@ public class LianLiPluginCopyGuardTests {
         plugin.Close();
         Assert.Equal(4, PluginFixture.Load(plugin).ControlSensors.Count);
         Assert.True(_claim.Held);
+        plugin.Close();
+    }
+
+    // FanControl makes a new plugin object on every refresh. One that still finds the claim free
+    // (the refresh it asked for has come, and this copy is still waiting) neither asks again inside
+    // thirty seconds of the last ask nor writes the line again: the bounds are the process's, not
+    // the object's, so no state of the copies can make FanControl refresh as fast as it can.
+    [Fact]
+    public void ANewPluginObjectStillWaiting_DoesNotAskAgainInsideThirtySeconds_NorLogTheAskAgain() {
+        _claim.HeldElsewhere = true;
+        var clock = new FakeClock();
+        int refreshes = 0;
+        using LianLiPlugin first = PluginFixture.NewPlugin(new FakeEnumerator(Sli(0)), _runtime, _log, clock, guard: _guard);
+        first.RefreshRequested += () => refreshes++;
+        PluginFixture.Load(first);
+        _claim.HeldElsewhere = false;
+        int lines = _log.Messages.Count;
+        clock.Advance(PluginCopyGuard.ClaimLookInterval);
+        first.Update();
+        Assert.Equal(1, refreshes);
+
+        // The refresh: the claim is held again as the new object initialises, so it waits too, and
+        // the claim frees straight after.
+        first.Close();
+        _claim.HeldElsewhere = true;
+        using LianLiPlugin second = PluginFixture.NewPlugin(new FakeEnumerator(Sli(0)), _runtime, _log, clock, guard: _guard);
+        second.RefreshRequested += () => refreshes++;
+        Assert.IsType<WaitingSensor>(Assert.Single(PluginFixture.Load(second).TempSensors));
+        _claim.HeldElsewhere = false;
+        for (int tick = 0; tick < 29; tick++) {
+            second.Update();
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1, refreshes);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        second.Update();
+        Assert.Equal(2, refreshes);
+        Assert.Single(_log.Messages.Skip(lines), message => message.StartsWith("requesting a FanControl refresh", StringComparison.Ordinal));
+        second.Close();
+    }
+
+    // The look at the claim creates a named semaphore, which can throw. It runs on FanControl's
+    // Update thread, and FanControl stops a plugin after five exceptions from Update, looked up by
+    // name, which a driving copy of the same build shares: so nothing leaves Update, the waiting
+    // copy keeps waiting, each failure's text is logged once for the life of the process, and the
+    // end of a logged failure is logged with how many looks failed.
+    [Fact]
+    public void ALookAtTheClaimThatThrows_NeverLeavesUpdate_IsLoggedOncePerText_AndTheCopyStillTakesOver() {
+        _claim.HeldElsewhere = true;
+        var clock = new FakeClock();
+        int refreshes = 0;
+        using LianLiPlugin plugin = PluginFixture.NewPlugin(new FakeEnumerator(Sli(0)), _runtime, _log, clock, guard: _guard);
+        plugin.RefreshRequested += () => refreshes++;
+        PluginFixture.Load(plugin);
+        int lines = _log.Messages.Count;
+
+        void Seconds(int count) {
+            for (int second = 0; second < count; second++) {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                plugin.Update();
+            }
+        }
+
+        _claim.TakeFailure = new UnauthorizedAccessException("denied");
+        Seconds(60);
+        _claim.TakeFailure = new IOException("no handles");
+        Seconds(10);
+        Assert.Equal(0, refreshes);
+
+        // Working again while another copy still holds it: the end of the failure, no ask.
+        _claim.TakeFailure = null;
+        Seconds(5);
+        Assert.Equal(0, refreshes);
+
+        // The first text again: not logged a second time, and so neither is its end.
+        _claim.TakeFailure = new UnauthorizedAccessException("denied");
+        Seconds(20);
+        _claim.TakeFailure = null;
+        _claim.HeldElsewhere = false;
+        Seconds(5);
+        Assert.Equal(1, refreshes);
+
+        string[] written = _log.Messages.Skip(lines).ToArray();
+        Assert.Equal(4, written.Length);
+        Assert.StartsWith("could not look whether the other copy of the plugin has let the fans go, so this copy keeps waiting: System.UnauthorizedAccessException: denied", written[0], StringComparison.Ordinal);
+        Assert.StartsWith("could not look whether the other copy of the plugin has let the fans go, so this copy keeps waiting: System.IO.IOException: no handles", written[1], StringComparison.Ordinal);
+        Assert.Equal("looking whether the other copy of the plugin has let the fans go works again, after 14 failed looks", written[2]);
+        Assert.Equal("requesting a FanControl refresh: the other copy of the plugin has let the fans go, so this copy takes them over", written[3]);
         plugin.Close();
     }
 }

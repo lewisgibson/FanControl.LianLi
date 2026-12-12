@@ -1,3 +1,4 @@
+using System;
 using FanControl.LianLi.Plugin;
 
 namespace FanControl.LianLi.Tests.Fakes;
@@ -25,7 +26,14 @@ internal sealed class FakePluginCopyClaim : IPluginCopyClaim {
 
     public int Releases { get; private set; }
 
+    /// <summary>An exception taking the claim throws, as creating the named semaphore can; null for none.</summary>
+    public Exception? TakeFailure { get; set; }
+
     public bool TryTake() {
+        if (TakeFailure != null) {
+            throw TakeFailure;
+        }
+
         if (HeldElsewhere || (_slot.Holder != null && !Held)) {
             return false;
         }

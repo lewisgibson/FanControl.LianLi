@@ -78,20 +78,6 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // claim up with a device still open. Under _sync.
     private object? _releaseOwedFor;
 
-    // An idle instance waiting for another copy to let the claim go (PluginCopyGuard.ClaimFreed):
-    // when it last looked, and when it last asked FanControl for the refresh that hands it the fans,
-    // so it looks every ClaimProbeInterval and asks at most once every ClaimRefreshInterval. Reset
-    // by Initialize; read and written by Update, which FanControl never runs beside Initialize.
-    private DateTime _lastClaimProbeUtc = DateTime.MinValue;
-    private DateTime? _claimRefreshUtc;
-
-    // Often enough that the fans are without a driver for a few seconds at most; the claim is a
-    // named semaphore, so a look costs a kernel call.
-    internal static readonly TimeSpan ClaimProbeInterval = TimeSpan.FromSeconds(5);
-
-    // Longer than a refresh takes, so a refresh already on its way is not asked for again.
-    internal static readonly TimeSpan ClaimRefreshInterval = TimeSpan.FromSeconds(30);
-
     // Where L-Connect's saved documents are: the machine's own in the host, a fixture in a test.
     private readonly LConnectLocations _lConnect;
 
@@ -184,8 +170,6 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     public void Initialize() {
         lock (_sync) {
             _claimToken = new object();
-            _lastClaimProbeUtc = DateTime.MinValue;
-            _claimRefreshUtc = null;
             _idle = !Activate();
             if (_idle) {
                 Reset();
@@ -1573,26 +1557,13 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // An instance left idle because another copy held the claim asks FanControl for a refresh once
     // the claim is free, which a copy whose loops were still inside a device call at its Close gives
     // up only when they return, with nothing then to refresh FanControl: the fans would otherwise be
-    // driven by no copy until the next refresh. The first request is logged; one that brought no
-    // refresh is asked for again, without a line.
+    // driven by no copy until the next refresh. How often it looks and asks, and the one line it
+    // writes, are kept by the process-wide guard (PluginCopyGuard.TakeOverDue), so the new plugin
+    // object each refresh makes neither looks nor asks sooner.
     private void TakeOverOnceTheClaimFrees() {
-        DateTime now = _clock.UtcNow;
-        if ((_claimRefreshUtc is DateTime asked && ClockSpan.Since(now, asked) < ClaimRefreshInterval)
-            || ClockSpan.Since(now, _lastClaimProbeUtc) < ClaimProbeInterval) {
-            return;
+        if (_guard.TakeOverDue(_claimToken, _clock.UtcNow, _log)) {
+            RefreshRequested?.Invoke();
         }
-
-        _lastClaimProbeUtc = now;
-        if (!_guard.ClaimFreed(_claimToken)) {
-            return;
-        }
-
-        if (_claimRefreshUtc is null) {
-            _log.Write("requesting a FanControl refresh: the other copy of the plugin has let the fans go, so this copy takes them over");
-        }
-
-        _claimRefreshUtc = now;
-        RefreshRequested?.Invoke();
     }
 
     /// <summary>Stop the worker and release the controllers, and the claim on driving them, if this instance is the one running them.</summary>

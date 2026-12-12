@@ -58,6 +58,7 @@ public class PluginCopyGuardTests {
     public void TryActivate_RejectsNullArguments() {
         Assert.Throws<ArgumentNullException>(() => _guard.TryActivate(null!, _log));
         Assert.Throws<ArgumentNullException>(() => _guard.TryActivate(_owner, null!));
+        Assert.Throws<ArgumentNullException>(() => _guard.TakeOverDue(_owner, DateTime.UtcNow, null!));
     }
 
     [Fact]
@@ -754,5 +755,22 @@ public class PluginCopyGuardTests {
         Assert.True(lightingGuard.TryActivate(new object(), _log));
         Assert.Equal(new[] { old + " -> " + Removed(old), standard + " -> " + Removed(standard) }, files.Moves);
     }
-}
 
+    // A look that throws a new text each time logs only the first MaximumLookFailuresLogged of them,
+    // so even a failure whose message changed on every look could not fill the log.
+    [Fact]
+    public void TakeOverDue_LogsAtMostTheMaximumOfFailureTexts() {
+        _claim.HeldElsewhere = true;
+        Assert.False(Activate());
+        Assert.True(_guard.WaitsForClaim(_owner));
+        int lines = _log.Messages.Count;
+        DateTime now = Later;
+        for (int look = 0; look < PluginCopyGuard.MaximumLookFailuresLogged + 4; look++) {
+            _claim.TakeFailure = new IOException("failure " + look);
+            now += PluginCopyGuard.ClaimLookInterval;
+            Assert.False(_guard.TakeOverDue(_owner, now, _log));
+        }
+
+        Assert.Equal(PluginCopyGuard.MaximumLookFailuresLogged, _log.Messages.Count - lines);
+    }
+}
